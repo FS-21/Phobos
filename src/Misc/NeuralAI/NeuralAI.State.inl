@@ -3735,9 +3735,10 @@ namespace
 	// Unpack pacing (user, 2026-11-25, «A y B»: 240 of 264 sites refused over 40 matches were "the engine
 	// never unfolded it", most with three unpack orders spent within 150 frames of the pick). A refused
 	// unpack puts the deployer on Guard at once, so the next order came on the next pass. An unpack order
-	// counts as a try only DeployerUnpackGapFrames after the one before, and McvUnfoldRetryFrames while
-	// the deploy space clearing of ExtendedBuildingPlacing retries it by itself (the house's deploying
-	// units, its timer running).
+	// counts as a try only DeployerUnpackGapFrames after the one before, and not while the deploy space
+	// clearing timer of ExtendedBuildingPlacing runs. That clearing retries the unpack only for a human
+	// house (user, 2026-11-28, «arregla lo de los Nanocores que pasan a Hunt»: a computer house waited
+	// McvUnfoldRetryFrames between orders on a clear foundation).
 	constexpr int DeployerUnpackGapFrames = 120;
 	// Escort:a trip with known enemies on the way (DeployerTripRisk: their value near the site and the
 	// midpoint, DeployerTripRiskDefense for a known enemy defense that reaches the site) weighs going now

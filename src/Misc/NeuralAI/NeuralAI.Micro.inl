@@ -2181,8 +2181,10 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			return true;
 		};
 
-		// The deploy space clearing of ExtendedBuildingPlacing retries this deployer by itself: the house
-		// lists it among its deploying units while the units on its foundation step aside.
+		// The deploy space clearing of ExtendedBuildingPlacing: the house lists the deployer among its
+		// deploying units while the units on its foundation step aside. Only a human house gets its unpack
+		// retried when the clearing timer ends (HouseClass_Update_CheckHangUpBuilding), and the entry stays
+		// in the list of a computer house after the foundation is clear.
 		auto const clearingDeploySpace = [&]() -> bool
 		{
 			auto const pHouseExt = HouseExt::Fetch(pHouse);
@@ -2204,6 +2206,9 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			const int h = pBld->GetFoundationHeight(false);
 			const CellStruct topLeft = here + ((w > 2 || h > 2) ? CellStruct { -1, -1 } : CellStruct { 0, 0 });
 			int unitsOn = 0;
+			// Cells the clearing still counts as taken with nobody on them: occupation flags with no
+			// unit or infantry in the cell (the deployer's own vehicle flag is masked on its cell).
+			int flagsOnly = 0;
 			std::vector<FootClass*> cellFoots;
 
 			for (auto pFoundCell = pBld->GetFoundationData(true); *pFoundCell != CellStruct { 0x7FFF, 0x7FFF }; ++pFoundCell)
@@ -2221,18 +2226,23 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 					if (pFoot != pUnit)
 						++unitsOn;
 				}
+
+				const int occupationMask = pUnit->CurrentMapCoords == pFC->MapCoords ? 0x1F : 0x3F;
+
+				if (cellFoots.empty() && (pFC->OccupationFlags & occupationMask))
+					++flagsOnly;
 			}
 
 			auto const pUnitExt = UnitExt::Fetch(pUnit);
 			char text[384];
 			sprintf_s(text, "mission %d queued %d step %d, deploying %d/%d, destination %d, turning %d facing %d of %d, moving %d, "
-				"clearing %d timer %d, foundation %s with %d units on it",
+				"clearing %d timer %d, foundation %s with %d units on it and %d cells flagged with nobody",
 				static_cast<int>(pUnit->CurrentMission), static_cast<int>(pUnit->QueuedMission), pUnit->MissionStatus,
 				pUnit->IsDeploying ? 1 : 0, pUnit->Deploying ? 1 : 0, pUnit->Destination ? 1 : 0,
 				pUnit->PrimaryFacing.IsRotating() ? 1 : 0, static_cast<int>(pUnit->PrimaryFacing.Current().GetFacing<256>()),
 				pBld->DeployFacing, pUnit->Locomotor->Is_Moving_Now() ? 1 : 0, clearingDeploySpace() ? 1 : 0,
 				pUnitExt ? pUnitExt->UnitAutoDeployTimer.GetTimeLeft() : -1,
-				UnitExt::CanDeployIntoBuilding(pUnit) ? "legal" : "refused", unitsOn);
+				UnitExt::CanDeployIntoBuilding(pUnit) ? "legal" : "refused", unitsOn, flagsOnly);
 
 			return text;
 		};
@@ -2660,13 +2670,15 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 		if ((here == order.Site || (siteDist <= 1.5 && !driving)) && CanDeployerUnpackHere(pHouse, pBld, pUnit))
 		{
-			// The next order once the engine had time to answer the last one: a refusal puts the deployer
-			// on Guard at once, and the deploy space clearing retries it by itself meanwhile.
-			if (order.Tries > 0 && now >= order.TryFrame
-				&& now - order.TryFrame < (clearingDeploySpace() ? McvUnfoldRetryFrames : DeployerUnpackGapFrames))
-			{
+			// The next order once the engine had time to answer the last one, and not while the clearing
+			// timer of its foundation runs (an order then is refused again). A refusal puts a computer
+			// house's deployer on Hunt at once, which does not move it, and nothing else retries it, so
+			// the next order is ours.
+			auto const pUnitExt = UnitExt::Fetch(pUnit);
+			const bool clearingNow = pUnitExt && pUnitExt->UnitAutoDeployTimer.InProgress() && clearingDeploySpace();
+
+			if (order.Tries > 0 && now >= order.TryFrame && (now - order.TryFrame < DeployerUnpackGapFrames || clearingNow))
 				return;
-			}
 
 			if (order.Tries >= DeployerSiteMostTries)
 			{
