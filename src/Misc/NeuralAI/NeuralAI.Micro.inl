@@ -2335,6 +2335,57 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			return text + tail;
 		};
 
+		// TEMP diagnostic: the foundation cells under the deployer that the engine refuses
+		// (CellClass::CanThisExistHere with the deployer left out, as UnitExt::CanDeployIntoBuilding asks),
+		// each with its overlay, its land type and what stands on it.
+		auto const describeRefusedFoundation = [&]() -> std::string
+		{
+			const int w = pBld->GetFoundationWidth();
+			const int h = pBld->GetFoundationHeight(false);
+			const CellStruct topLeft = here + ((w > 2 || h > 2) ? CellStruct { -1, -1 } : CellStruct { 0, 0 });
+			std::string text;
+
+			for (auto pFoundCell = pBld->GetFoundationData(true); *pFoundCell != CellStruct { 0x7FFF, 0x7FFF }; ++pFoundCell)
+			{
+				const CellStruct cell = topLeft + *pFoundCell;
+				auto const pFC = MapClass::Instance.TryGetCellAt(cell);
+
+				if (!pFC)
+				{
+					char item[48];
+					sprintf_s(item, "%s(%d,%d) off the map", text.empty() ? "" : "; ", cell.X, cell.Y);
+					text += item;
+					continue;
+				}
+
+				UnitExt::Deployer = pUnit;
+				const bool canExist = pFC->CanThisExistHere(pBld->SpeedType, pBld, pHouse);
+				UnitExt::Deployer = nullptr;
+
+				if (canExist)
+					continue;
+
+				auto const pOverlay = OverlayTypeClass::Array.GetItemOrDefault(pFC->OverlayTypeIndex);
+				char item[128];
+				sprintf_s(item, "%s(%d,%d) overlay %s, land %d", text.empty() ? "" : "; ", cell.X, cell.Y,
+					pOverlay ? pOverlay->ID : "none", static_cast<int>(pFC->LandType));
+				text += item;
+
+				for (ObjectClass* pObj = pFC->FirstObject; pObj; pObj = pObj->NextObject)
+				{
+					if (pObj == pUnit)
+						continue;
+
+					auto const pObjType = pObj->GetType();
+					auto const pTechno = abstract_cast<TechnoClass*>(pObj);
+					sprintf_s(item, ", %s (house %d)", pObjType ? pObjType->ID : "?", pTechno && pTechno->Owner ? pTechno->Owner->ArrayIndex : -1);
+					text += item;
+				}
+			}
+
+			return text.empty() ? std::string { "no cell refused" } : text;
+		};
+
 		// The safe route to the site (user, 2026-11-21: waypoints as the transports have; PlanOpRoute: the
 		// cheapest way over the danger map of the known enemy defenses and units, on its own movement zone),
 		// kept while a new one is not OpRouteKeepPercent cheaper. False with none: straight there, or across
@@ -2668,7 +2719,14 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			return;
 		}
 
-		if ((here == order.Site || (siteDist <= 1.5 && !driving)) && CanDeployerUnpackHere(pHouse, pBld, pUnit))
+		// Still rolling (user, 2026-11-29, «Sí, A, B y C»: 255 of 284 unpack orders were given on the move,
+		// and 12 of their 21 refusals came one cell further): an unpack order drops the destination, but
+		// the locomotor ends its track in the next cell and the engine unfolds it there or refuses it
+		// there (Mission_Unload waits on ILocomotion::Is_Moving). The order comes once it stands still:
+		// on its site it stops there, next to it it goes on to the site.
+		const bool rolling = pUnit->Locomotor && pUnit->Locomotor->Is_Moving();
+
+		if (!rolling && (here == order.Site || (siteDist <= 1.5 && !driving)) && CanDeployerUnpackHere(pHouse, pBld, pUnit))
 		{
 			// The next order once the engine had time to answer the last one, and not while the clearing
 			// timer of its foundation runs (an order then is refused again). A refusal puts a computer
@@ -2704,12 +2762,15 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// to it: it fails only when that lasts McvIdleArriveFrames.
 		if (siteDist <= McvIdleNearCells && !driving)
 		{
-			// On the site and the engine refuses the foundation: what refuses it there (a building, an
-			// aircraft, an enemy, the ground) does not step aside, so the site fails at once (user,
-			// 2026-11-28, «arregla lo del sitio rechazado, que lo abandone al momento»).
-			if (here == order.Site && !UnitExt::CanDeployIntoBuilding(pUnit))
+			// Standing on the site and the engine refuses the foundation: what refuses it there (a
+			// building, an aircraft, an enemy, the ground) does not step aside, so the site fails at once
+			// (user, 2026-11-28, «arregla lo del sitio rechazado, que lo abandone al momento»). Not while
+			// it rolls through (user, 2026-11-29, «Sí, A, B y C»).
+			if (here == order.Site && !rolling && !UnitExt::CanDeployIntoBuilding(pUnit))
 			{
-				failSite("the engine refuses the foundation");
+				// TEMP diagnostic: what refuses each foundation cell.
+				const std::string refused = std::string { "the engine refuses the foundation (" } + describeRefusedFoundation() + ")";
+				failSite(refused.c_str());
 				return;
 			}
 
@@ -2733,7 +2794,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				return;
 			}
 
-			if (here == order.Site)
+			// Rolling on its site towards another cell (a scatter, the trip's last move): it stops there.
+			if (here == order.Site && !rolling)
 				return;
 
 			if (auto const pSiteCell = MapClass::Instance.TryGetCellAt(order.Site); pSiteCell && pUnit->Destination != pSiteCell)
