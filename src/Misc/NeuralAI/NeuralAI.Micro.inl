@@ -2704,6 +2704,15 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// to it: it fails only when that lasts McvIdleArriveFrames.
 		if (siteDist <= McvIdleNearCells && !driving)
 		{
+			// On the site and the engine refuses the foundation: what refuses it there (a building, an
+			// aircraft, an enemy, the ground) does not step aside, so the site fails at once (user,
+			// 2026-11-28, «arregla lo del sitio rechazado, que lo abandone al momento»).
+			if (here == order.Site && !UnitExt::CanDeployIntoBuilding(pUnit))
+			{
+				failSite("the engine refuses the foundation");
+				return;
+			}
+
 			if (order.NearSince < 0)
 				order.NearSince = now;
 
