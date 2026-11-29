@@ -1060,7 +1060,10 @@ namespace
 		bool OffensiveBank { false };
 
 		// Inputs NeuralEconomyInputFirst + 0 to + 49, in this order. Flags are +80 / -80 like inputs
-		// 128 to 137; counts and amounts are scaled to stay inside -127..127 in normal play.
+		// 128 to 137; counts and amounts are scaled to stay inside -127..127 in normal play, which for
+		// these houses means a refinery on every reachable field and dozens of power plants and tech
+		// buildings late in the game: up to 31 refineries, 42 harvesters, 31 tech structures or anti-air
+		// defenses, a room difference of 25, 126 cells to free ore (127 is none), 3810 power surplus.
 		std::array<int8_t, NeuralEconomyPickInputs> Pack() const
 		{
 			auto const flag = [](bool value) { return static_cast<int8_t>(value ? 80 : -80); };
@@ -1071,11 +1074,11 @@ namespace
 			const bool yardFactory = pInYard && !yardRefinery && !yardPower && pInYard->Factory != AbstractType::None;
 
 			return {
-				ClampInt8(this->Refineries * 12),
-				ClampInt8(this->Harvesters * 8),
-				ClampInt8((this->FieldRefineryRoom - this->Refineries) * 20),
+				ClampInt8(this->Refineries * 4),
+				ClampInt8(this->Harvesters * 3),
+				ClampInt8((this->FieldRefineryRoom - this->Refineries) * 5),
 				flag(this->ReachedNewOreField),
-				ClampInt8(this->FreeOreDistance >= 9999 ? 127 : this->FreeOreDistance * 2),
+				ClampInt8(this->FreeOreDistance >= 9999 ? 127 : std::min(126, this->FreeOreDistance)),
 				flag(this->YardWithoutRefinery),
 				flag(this->NewFieldSlot),
 				flag(this->RefineryCapReached),
@@ -1086,10 +1089,10 @@ namespace
 				flag(this->BuildingIncome),
 				flag(this->CoreEconomy),
 				flag(this->TechCenter),
-				ClampInt8(this->TechStructures * 15),
+				ClampInt8(this->TechStructures * 4),
 				ClampInt8(this->GroundDefenses * 6),
-				ClampInt8(this->AntiAirDefenses * 10),
-				ClampInt8(this->PowerSurplus / 10),
+				ClampInt8(this->AntiAirDefenses * 4),
+				ClampInt8(this->PowerSurplus / 30),
 				ClampInt8(this->PowerCushion / 10),
 				flag(yardRefinery),
 				flag(yardPower),
