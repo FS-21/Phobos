@@ -989,5 +989,46 @@ void NeuralAI::ExtractFogFilteredFeatures(HouseClass* pHouse, std::array<int8_t,
 
 	// An enemy fleet is about to sail through the gap of a broken low bridge toward us.
 	features[137] = bridgeState.FleetBlockSpan >= 0 ? 80 : 0;
+
+	// Economy inputs (NeuralEconomyInputs): the block the last structure pick packed, one AI tick old,
+	// then what the house state gives directly. Wider ranges than inputs 0 to 36, which saturate early
+	// (8 harvesters, 6 refineries, 31750 credits, minute 63). The trainer zeroed the first-layer weights
+	// of these inputs before a DLL that writes them plays (economy_inputs_v1).
+	auto& econMacro = GetMacroState(pHouse);
+	std::copy(econMacro.EconomyInputs.begin(), econMacro.EconomyInputs.end(), features.begin() + NeuralEconomyInputFirst);
+
+	int ownPowerPlants = 0;
+
+	for (auto const pOwnBld : pHouse->Buildings)
+	{
+		if (pOwnBld && pOwnBld->IsAlive && !pOwnBld->InLimbo && pOwnBld->Type && pOwnBld->Type->PowerBonus > pOwnBld->Type->PowerDrain)
+			ownPowerPlants++;
+	}
+
+	int ownMcvs = 0;
+
+	for (auto const pOwnUnit : UnitClass::Array)
+	{
+		if (pOwnUnit && pOwnUnit->Owner == pHouse && pOwnUnit->IsAlive && !pOwnUnit->InLimbo && pOwnUnit->Type
+			&& pOwnUnit->Type->DeploysInto && pOwnUnit->Type->DeploysInto->ConstructionYard)
+		{
+			ownMcvs++;
+		}
+	}
+
+	constexpr int econDirect = NeuralEconomyInputFirst + NeuralEconomyPickInputs;
+	features[econDirect + 0] = ClampInt8(credits / 1000);
+	features[econDirect + 1] = ClampInt8(std::max(0, econMacro.BankIncomeRate) / 40);
+	features[econDirect + 2] = econMacro.IncomeFalling ? 80 : -80;
+	features[econDirect + 3] = ClampInt8(econMacro.BankSurplus / 2000);
+	features[econDirect + 4] = ClampInt8(ownPowerPlants * 12);
+	features[econDirect + 5] = econMacro.IslandExpansionUrgent ? 80 : -80;
+	features[econDirect + 6] = ClampInt8(econMacro.ConsecutivePlacementFailures * 30);
+	features[econDirect + 7] = ClampInt8(ownMcvs * 40);
+	features[econDirect + 8] = ClampInt8(pHouse->OwnedBuildings / 2);
+	features[econDirect + 9] = ClampInt8(pHouse->OwnedUnits * 2);
+	features[econDirect + 10] = ClampInt8(pHouse->OwnedInfantry);
+	features[econDirect + 11] = ClampInt8(Unsorted::CurrentFrame / 900);
+	static_assert(econDirect + 11 < InputVectorSize, "the economy inputs must fit in the input vector");
 }
 

@@ -1000,6 +1000,131 @@ namespace
 		bool Parallel { false };
 	};
 
+	// Economy inputs: the network inputs from NeuralEconomyInputFirst on, the house state the production
+	// rules read (before them those inputs were never written). The structure pick fills a
+	// NeuralEconomyInputs as it goes and stores the packed block in the house's macro state; the next
+	// feature extraction copies it, one AI tick later, and writes the inputs after it itself. The trainer
+	// zeroes the first-layer columns of these inputs once before a DLL that writes them plays
+	// (economy_inputs_v1), so they start with no effect and the network learns their use.
+	constexpr int NeuralEconomyInputFirst = 146;
+	constexpr int NeuralEconomyPickInputs = 50;
+
+	struct NeuralEconomyInputs
+	{
+		int Refineries { 0 };
+		int Harvesters { 0 };
+		int FieldRefineryRoom { 0 };
+		bool ReachedNewOreField { false };
+		int FreeOreDistance { 9999 };
+		bool YardWithoutRefinery { false };
+		bool NewFieldSlot { false };
+		bool RefineryCapReached { false };
+		bool HeldFieldRefinery { false };
+		bool SavingForRefinery { false };
+		bool OrphanRefineryZone { false };
+		bool HarvesterViaRefinery { false };
+		bool BuildingIncome { false };
+		bool CoreEconomy { false };
+		bool TechCenter { false };
+		int TechStructures { 0 };
+		int GroundDefenses { 0 };
+		int AntiAirDefenses { 0 };
+		int PowerSurplus { 0 };
+		int PowerCushion { 0 };
+		int InYardIdx { -1 };
+		bool DefenseInProgress { false };
+		bool TechStepOpen { false };
+		bool TechStepInProgress { false };
+		int TechStepWaited { 0 };
+		bool TechFloorWanted { false };
+		bool ArmyFirst { false };
+		bool FirstFactoryPending { false };
+		bool NavalFirst { false };
+		bool McvWanted { false };
+		bool McvBuildable { false };
+		int McvMissing { 0 };
+		bool CrossingWanted { false };
+		bool CrossingBuildable { false };
+		bool CrawlToOre { false };
+		bool OffensiveCrawl { false };
+		bool FrontNeedsBarracks { false };
+		bool FrontNeedsWarFactory { false };
+		bool CaptureSiteWaiting { false };
+		bool YardsThreatened { false };
+		bool FrontlineThreat { false };
+		bool UnderInfantryAttack { false };
+		bool UnderVehicleAttack { false };
+		bool UnderAirAttack { false };
+		bool BankGovernor { false };
+		int BankSteps { 0 };
+		bool OffensiveBank { false };
+
+		// Inputs NeuralEconomyInputFirst + 0 to + 49, in this order. Flags are +80 / -80 like inputs
+		// 128 to 137; counts and amounts are scaled to stay inside -127..127 in normal play.
+		std::array<int8_t, NeuralEconomyPickInputs> Pack() const
+		{
+			auto const flag = [](bool value) { return static_cast<int8_t>(value ? 80 : -80); };
+			auto const pInYard = (this->InYardIdx >= 0 && this->InYardIdx < BuildingTypeClass::Array.Count)
+				? BuildingTypeClass::Array.GetItem(this->InYardIdx) : nullptr;
+			const bool yardRefinery = pInYard && (pInYard->Refinery || pInYard->ResourceDestination);
+			const bool yardPower = pInYard && !yardRefinery && pInYard->PowerBonus > pInYard->PowerDrain;
+			const bool yardFactory = pInYard && !yardRefinery && !yardPower && pInYard->Factory != AbstractType::None;
+
+			return {
+				ClampInt8(this->Refineries * 12),
+				ClampInt8(this->Harvesters * 8),
+				ClampInt8((this->FieldRefineryRoom - this->Refineries) * 20),
+				flag(this->ReachedNewOreField),
+				ClampInt8(this->FreeOreDistance >= 9999 ? 127 : this->FreeOreDistance * 2),
+				flag(this->YardWithoutRefinery),
+				flag(this->NewFieldSlot),
+				flag(this->RefineryCapReached),
+				flag(this->HeldFieldRefinery),
+				flag(this->SavingForRefinery),
+				flag(this->OrphanRefineryZone),
+				flag(this->HarvesterViaRefinery),
+				flag(this->BuildingIncome),
+				flag(this->CoreEconomy),
+				flag(this->TechCenter),
+				ClampInt8(this->TechStructures * 15),
+				ClampInt8(this->GroundDefenses * 6),
+				ClampInt8(this->AntiAirDefenses * 10),
+				ClampInt8(this->PowerSurplus / 10),
+				ClampInt8(this->PowerCushion / 10),
+				flag(yardRefinery),
+				flag(yardPower),
+				flag(yardFactory),
+				flag(pInYard && !yardRefinery && !yardPower && !yardFactory),
+				flag(this->DefenseInProgress),
+				flag(this->TechStepOpen),
+				flag(this->TechStepInProgress),
+				ClampInt8(this->TechStepWaited / 450),
+				flag(this->TechFloorWanted),
+				flag(this->ArmyFirst),
+				flag(this->FirstFactoryPending),
+				flag(this->NavalFirst),
+				flag(this->McvWanted),
+				flag(this->McvBuildable),
+				ClampInt8(this->McvMissing * 30),
+				flag(this->CrossingWanted),
+				flag(this->CrossingBuildable),
+				flag(this->CrawlToOre),
+				flag(this->OffensiveCrawl),
+				flag(this->FrontNeedsBarracks),
+				flag(this->FrontNeedsWarFactory),
+				flag(this->CaptureSiteWaiting),
+				flag(this->YardsThreatened),
+				flag(this->FrontlineThreat),
+				flag(this->UnderInfantryAttack),
+				flag(this->UnderVehicleAttack),
+				flag(this->UnderAirAttack),
+				flag(this->BankGovernor),
+				ClampInt8(this->BankSteps * 20),
+				flag(this->OffensiveBank)
+			};
+		}
+	};
+
 	struct NeuralHouseMacroState
 	{
 		CellStruct PendingClearanceCell { CellStruct::Empty };
@@ -1136,6 +1261,8 @@ namespace
 		std::vector<int> IncomePerGathererWindows {};
 		int IncomeLowWindows { 0 };
 		bool IncomeFalling { false };
+		// The network's economy inputs the last structure pick packed (NeuralEconomyInputs).
+		std::array<int8_t, NeuralEconomyPickInputs> EconomyInputs {};
 		// The ore of the fields we hold (GetHeldOreBlocks, UpdateIslandOreOutlook): its value, its drain
 		// per 900 frames, the frames it lasts at that pace (-1 unknown) and the key of the held blocks
 		// it was counted on.
@@ -2110,6 +2237,7 @@ namespace
 			this->IncomePerGathererWindows.clear();
 			this->IncomeLowWindows = 0;
 			this->IncomeFalling = false;
+			this->EconomyInputs.fill(0);
 			this->HeldOre = 0;
 			this->HeldOreDrain = -1;
 			this->HeldOreRunway = -1;
