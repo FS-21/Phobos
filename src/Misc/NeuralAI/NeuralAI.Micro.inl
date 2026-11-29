@@ -2386,6 +2386,48 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			return text.empty() ? std::string { "no cell refused" } : text;
 		};
 
+		// TEMP diagnostic: what keeps the foundation under the deployer out of our exit corridors
+		// (CellClearedOfExitCorridors): the buildings on it, ours and our allies' a street from it, the
+		// defenses of ours and our allies too near a defense, a land way it cuts, else a land passage it closes.
+		auto const describeCorridorRefusal = [&]() -> std::string
+		{
+			const int w = pBld->GetFoundationWidth();
+			const int h = pBld->GetFoundationHeight(false);
+			const CellStruct topLeft = here + ((w > 2 || h > 2) ? CellStruct { -1, -1 } : CellStruct { 0, 0 });
+			std::string text;
+
+			for (auto const pOther : BuildingClass::Array)
+			{
+				if (!pOther || pOther->InLimbo || !pOther->IsAlive || !pOther->Type || pOther->Type->InvisibleInGame)
+					continue;
+
+				const CellStruct otherCell = pOther->GetMapCoords();
+				const int otherW = pOther->Type->GetFoundationWidth();
+				const int otherH = pOther->Type->GetFoundationHeight(false);
+				const bool ours = pOther->Owner == pHouse || (pOther->Owner && pHouse->IsAlliedWith(pOther->Owner));
+				const bool overlaps = topLeft.X < otherCell.X + otherW && topLeft.X + w > otherCell.X
+					&& topLeft.Y < otherCell.Y + otherH && topLeft.Y + h > otherCell.Y;
+				const bool street = ours && !pBld->IsBaseDefense && !pOther->Type->IsBaseDefense && pBld->Adjacent >= 2
+					&& topLeft.X < otherCell.X + otherW + 1 && topLeft.X + w > otherCell.X - 1
+					&& topLeft.Y < otherCell.Y + otherH + 1 && topLeft.Y + h > otherCell.Y - 1;
+				const bool turrets = ours && pBld->IsBaseDefense && pOther->Type->IsBaseDefense
+					&& std::abs(topLeft.X - otherCell.X) + std::abs(topLeft.Y - otherCell.Y) < 4;
+
+				if (!overlaps && !street && !turrets)
+					continue;
+
+				char item[96];
+				sprintf_s(item, "%s%s (house %d) at (%d,%d)%s", text.empty() ? "" : ", ", pOther->Type->ID,
+					pOther->Owner ? pOther->Owner->ArrayIndex : -1, otherCell.X, otherCell.Y, overlaps ? " on it" : "");
+				text += item;
+			}
+
+			if (!pBld->Naval && !pBld->Gate && FootprintCutsLandWay(topLeft, w, h, true))
+				text += text.empty() ? "it cuts the land way" : "; it cuts the land way";
+
+			return text.empty() ? std::string { "a land passage" } : text;
+		};
+
 		// The safe route to the site (user, 2026-11-21: waypoints as the transports have; PlanOpRoute: the
 		// cheapest way over the danger map of the known enemy defenses and units, on its own movement zone),
 		// kept while a new one is not OpRouteKeepPercent cheaper. False with none: straight there, or across
@@ -2772,6 +2814,24 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				const std::string refused = std::string { "the engine refuses the foundation (" } + describeRefusedFoundation() + ")";
 				failSite(refused.c_str());
 				return;
+			}
+
+			// Standing on the site and an exit corridor of ours refuses it: that check sees only buildings
+			// and the ground, which do not step aside, so the site fails at once and not McvIdleArriveFrames
+			// later (34 sites in the matches of 02c6d3394, user, 2026-11-29: «Sí, hazlo»).
+			if (here == order.Site && !rolling)
+			{
+				const int w = pBld->GetFoundationWidth();
+				const int h = pBld->GetFoundationHeight(false);
+				const CellStruct topLeft = here + ((w > 2 || h > 2) ? CellStruct { -1, -1 } : CellStruct { 0, 0 });
+
+				if (!NeuralAI::IsCellClearedOfExitCorridors(pHouse, pBld, topLeft))
+				{
+					// TEMP diagnostic: what refuses the foundation.
+					const std::string refused = std::string { "an exit corridor of ours (" } + describeCorridorRefusal() + ")";
+					failSite(refused.c_str());
+					return;
+				}
 			}
 
 			if (order.NearSince < 0)
