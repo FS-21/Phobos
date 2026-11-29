@@ -1286,6 +1286,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		int bestBldScore = -32000;
 		int bestPowerPlantIdx = -1;
 		int bestPowerPlantScore = -32000;
+		// The house state the rules below read, for the network's economy inputs (stored at the end).
+		NeuralEconomyInputs econ {};
 
 		// Count current owned macro & defense structures so the AI builds a
 		// balanced macro base (Power -> Refinery -> Barracks -> War Factory -> 2nd
@@ -3125,6 +3127,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			// once rich, refineries still win normally by score without overriding War Factories, Tech or Defenses.
 			const bool urgentRefinerySave = money < 8500
 				&& (ownedRefineries < 6 || conYardWithNoRefineryInZone || GetMacroState(pHouse).IncomeFalling);
+			econ.SavingForRefinery = reachedNewOreField && !permanentRefineryCapReached && urgentRefinerySave;
 
 			if (reachedNewOreField && !permanentRefineryCapReached && urgentRefinerySave)
 			{
@@ -3621,6 +3624,9 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 			if (!mcvBuildable)
 				mcvPrerequisites = std::move(missing);
+
+			econ.McvWanted = true;
+			econ.McvBuildable = mcvBuildable;
 		}
 
 		// A crossing our units wait for that only a transport we cannot build yet makes (NoteCrossingNeed):
@@ -3673,6 +3679,9 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 			if (crossingBuildable)
 				crossingPrerequisites.clear();
+
+			econ.CrossingWanted = true;
+			econ.CrossingBuildable = crossingBuildable;
 		}
 
 		// The island expansion's saving hold lets these buildings through (UpdateEconomyCrisis).
@@ -5572,6 +5581,51 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				keptMacro.HoldKeptBuildingIdx = keptNow;
 			}
 		}
+
+		// The network's economy inputs: what the rules above read, for the next feature extraction.
+		econ.Refineries = ownedRefineries;
+		econ.Harvesters = ownedHarvestersCount;
+		econ.FieldRefineryRoom = fieldRefineryRoom;
+		econ.ReachedNewOreField = reachedNewOreField;
+		econ.FreeOreDistance = minAnchorDistToUncolonizedOre;
+		econ.YardWithoutRefinery = conYardWithNoRefineryInZone;
+		econ.NewFieldSlot = newFieldRefinerySlot;
+		econ.RefineryCapReached = permanentRefineryCapReached;
+		econ.HeldFieldRefinery = heldFieldRefinery;
+		econ.OrphanRefineryZone = orphanRefineryZoneNeedsReplacement >= 0;
+		econ.HarvesterViaRefinery = wantsSecondHarvesterViaRefinery || wantsHarvesterRecoveryViaRefinery;
+		econ.BuildingIncome = hasActiveBuildingIncome;
+		econ.CoreEconomy = hasCoreEconomyAndProduction;
+		econ.TechCenter = hasTechCenter;
+		econ.TechStructures = ownedTechStructures;
+		econ.GroundDefenses = totalGroundDefenses;
+		econ.AntiAirDefenses = totalAntiAirDefenses;
+		econ.PowerSurplus = realPowerSurplus;
+		econ.PowerCushion = requiredPowerCushion;
+		econ.InYardIdx = inProgressBldIdx;
+		econ.DefenseInProgress = inProgressDefIdx >= 0;
+		econ.TechStepOpen = bestTechStepIdx >= 0;
+		econ.TechStepInProgress = techStepInProgress;
+		econ.TechStepWaited = techStepWaited;
+		econ.TechFloorWanted = techFloorWanted;
+		econ.ArmyFirst = armyFirstShort;
+		econ.FirstFactoryPending = firstFactoryPending;
+		econ.NavalFirst = navalFirst;
+		econ.McvMissing = static_cast<int>(mcvPrerequisites.size());
+		econ.CrawlToOre = needsSteppingStoneCrawlToOre;
+		econ.OffensiveCrawl = bankOffensiveCrawl;
+		econ.FrontNeedsBarracks = frontNeedsBarracks;
+		econ.FrontNeedsWarFactory = frontNeedsWarFactory;
+		econ.CaptureSiteWaiting = captureSiteNeedsBarracks;
+		econ.YardsThreatened = !ownYardsQuiet;
+		econ.FrontlineThreat = frontlineThreatActive;
+		econ.UnderInfantryAttack = underInfantryAttack;
+		econ.UnderVehicleAttack = underVehicleAttack;
+		econ.UnderAirAttack = underAirAttack;
+		econ.BankGovernor = bankGovernorBuilds;
+		econ.BankSteps = bankSteps;
+		econ.OffensiveBank = HasOffensiveBank(pHouse);
+		GetMacroState(pHouse).EconomyInputs = econ.Pack();
 
 		pExt->NeuralAI_NextBuildingTarget = bestBldIdx;
 
