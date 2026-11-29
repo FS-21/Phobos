@@ -993,7 +993,9 @@ void NeuralAI::ExtractFogFilteredFeatures(HouseClass* pHouse, std::array<int8_t,
 	// Economy inputs (NeuralEconomyInputs): the block the last structure pick packed, one AI tick old,
 	// then what the house state gives directly. Wider ranges than inputs 0 to 36, which saturate early
 	// (8 harvesters, 6 refineries, 31750 credits, minute 63). The trainer zeroed the first-layer weights
-	// of these inputs before a DLL that writes them plays (economy_inputs_v1).
+	// of these inputs before a DLL that writes them plays (economy_inputs_v1). The income is credits per
+	// 1000 frames (UpdateBankGovernor): 99% of the samples stay under 19000, so /150 keeps them inside;
+	// the power plants fit up to 31 like the refineries.
 	auto& econMacro = GetMacroState(pHouse);
 	std::copy(econMacro.EconomyInputs.begin(), econMacro.EconomyInputs.end(), features.begin() + NeuralEconomyInputFirst);
 
@@ -1018,10 +1020,10 @@ void NeuralAI::ExtractFogFilteredFeatures(HouseClass* pHouse, std::array<int8_t,
 
 	constexpr int econDirect = NeuralEconomyInputFirst + NeuralEconomyPickInputs;
 	features[econDirect + 0] = ClampInt8(credits / 1000);
-	features[econDirect + 1] = ClampInt8(std::max(0, econMacro.BankIncomeRate) / 40);
+	features[econDirect + 1] = ClampInt8(std::max(0, econMacro.BankIncomeRate) / 150);
 	features[econDirect + 2] = econMacro.IncomeFalling ? 80 : -80;
 	features[econDirect + 3] = ClampInt8(econMacro.BankSurplus / 2000);
-	features[econDirect + 4] = ClampInt8(ownPowerPlants * 12);
+	features[econDirect + 4] = ClampInt8(ownPowerPlants * 4);
 	features[econDirect + 5] = econMacro.IslandExpansionUrgent ? 80 : -80;
 	features[econDirect + 6] = ClampInt8(econMacro.ConsecutivePlacementFailures * 30);
 	features[econDirect + 7] = ClampInt8(ownMcvs * 40);
