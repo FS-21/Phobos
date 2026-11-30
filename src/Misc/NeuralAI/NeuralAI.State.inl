@@ -1008,7 +1008,8 @@ namespace
 	// Rule advice and rule state: the network inputs from NeuralRuleAdviceFirst to the last one, what the
 	// production rules prefer and what they decide on (user, 2026-11-30: the network learns from the
 	// rules and takes more of the decisions, step by step). First, for each class of NeuralRuleAdviceSlots,
-	// the points of its best candidate without what the network itself added (NeuralRuleAdvice); then the
+	// how many points its best candidate is behind that of the best class of its queue, without what the
+	// network itself added (NeuralRuleAdvice); then the
 	// state the rules of the buildings and of the vehicles read, our warships by what they can do, and what
 	// the house knows of its enemies. The last NeuralRuleSpareInputs stay free.
 	// The production loops store their part as they go; the next feature extraction writes the inputs,
@@ -1053,11 +1054,13 @@ namespace
 	{
 		static constexpr int Slots = 40;
 		static constexpr int StaleFrames = 900;
-		static constexpr int PointsPerStep = 32;
+		static constexpr int PointsPerStep = 16;
 		static constexpr int NoCandidate = INT_MIN;
 
 		std::array<int, Slots> Total {};
 		std::array<int, Slots> Points {};
+		// The queue of that candidate (PickEvalQueues).
+		std::array<int, Slots> Queue {};
 		// The frame after the one of the last pass, 0 before the first.
 		std::array<int, Slots> PassEnd {};
 
@@ -1072,17 +1075,34 @@ namespace
 			}
 		}
 
-		// The input of a class: its points in steps of PointsPerStep, -127 when no candidate passed the
-		// rules, 0 when its loop has not run for StaleFrames.
+		bool IsStale(int slot) const
+		{
+			return this->PassEnd[slot] == 0 || Unsorted::CurrentFrame + 1 - this->PassEnd[slot] > StaleFrames;
+		}
+
+		// The input of a class: 127 for the one the rules give the most points among the classes of its
+		// queue, and one less for each PointsPerStep it is behind; -127 when no candidate passed the rules,
+		// 0 when its loop has not run for StaleFrames. The points themselves hid what matters: rules with
+		// high floors and bonuses put two building classes at the limit of the input (4064) most of the
+		// time. In 33 of the 95 open building starts under 1200 points apart, the winner and the runner-up
+		// were both at the limit (the first matches of 4dbf1c56b, 2831 steps).
 		int8_t Input(int slot) const
 		{
-			if (this->PassEnd[slot] == 0 || Unsorted::CurrentFrame + 1 - this->PassEnd[slot] > StaleFrames)
+			if (this->IsStale(slot))
 				return 0;
 
 			if (this->Total[slot] == NoCandidate)
 				return -127;
 
-			return static_cast<int8_t>(std::clamp(this->Points[slot] / PointsPerStep, -126, 127));
+			int best = this->Points[slot];
+
+			for (int other = 0; other < Slots; ++other)
+			{
+				if (!this->IsStale(other) && this->Total[other] != NoCandidate && this->Queue[other] == this->Queue[slot])
+					best = std::max(best, this->Points[other]);
+			}
+
+			return static_cast<int8_t>(127 - std::min((best - this->Points[slot]) / PointsPerStep, 253));
 		}
 	};
 
@@ -3097,10 +3117,11 @@ namespace
 		return MacroStates[idx];
 	}
 
-	// Notes a scored candidate of a production loop for the rule advice. free: its total holds the
+	// Notes a scored candidate of a production loop for the rule advice. queue: that of its pick
+	// (PickEvalQueues). free: its total holds the
 	// output of its class. When it does not, a rule's floor or fixed score took its place, except
 	// that a main battle tank (24) then holds the output of the light vehicles (25).
-	void NoteRuleAdvice(const HouseClass* pHouse, int slot, bool free, int total)
+	void NoteRuleAdvice(const HouseClass* pHouse, int queue, int slot, bool free, int total)
 	{
 		if (slot < 0 || slot >= NeuralRuleAdvice::Slots)
 			return;
@@ -3113,6 +3134,7 @@ namespace
 		const int learned = free ? macro.LearnedScores[slot] : (slot == 24 ? macro.LearnedScores[25] : 0);
 		macro.RuleAdvice.Total[slot] = total;
 		macro.RuleAdvice.Points[slot] = total - learned;
+		macro.RuleAdvice.Queue[slot] = queue;
 	}
 
 	// Our gatherers out on the map (harvesters and slave miners, not one a factory still holds): the
