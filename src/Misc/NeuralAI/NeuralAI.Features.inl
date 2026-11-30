@@ -1056,7 +1056,7 @@ void NeuralAI::ExtractFogFilteredFeatures(HouseClass* pHouse, std::array<int8_t,
 	features[ruleInput++] = ClampInt8(fleet.HitsUnderwater * 6);
 	features[ruleInput++] = ClampInt8(fleet.GoesUnderwater * 6);
 
-	features[ruleInput++] = ClampInt8(std::max(0, econMacro.AirThreatValue - econMacro.OwnAACapacity) / 2);
+	features[ruleInput++] = ClampInt8(std::max(0, econMacro.AirThreatValue - econMacro.OwnAACapacity) / 8);
 
 	for (const EnemyForceCategory category : { EnemyForceCategory::Infantry, EnemyForceCategory::Vehicle, EnemyForceCategory::Artillery,
 		EnemyForceCategory::Naval, EnemyForceCategory::Air })
