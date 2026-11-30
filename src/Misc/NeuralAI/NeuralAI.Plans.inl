@@ -1529,8 +1529,9 @@ namespace
 	// group takes the next target when one falls and pulls back to the rally point once it is down
 	// to 40% of its starting value; capital units built meanwhile gather for the next group.
 	// The ground group also takes a building in the water it fires at from the shore
-	// (ShoreFiringCell), with as many units as enemy ships were seen by it (CapitalShore*). With no
-	// target for CapitalNoTargetFrames the ground units go with the waves until there is one.
+	// (ShoreFiringCell), with as many units as enemy ships were seen by it (CapitalShore*). The ground
+	// units of each zone with no target for CapitalNoTargetFrames go with the waves, and those that left
+	// are held again only once back near home (CapitalHomeCells).
 	// Units in strategic plans or on repair trips are left out. Every 90 frames.
 	void UpdateCapitalGroups(HouseClass* pHouse)
 	{
@@ -1673,12 +1674,37 @@ namespace
 			std::vector<UnitClass*> attackers;
 			std::vector<UnitClass*> others;
 
+			// The list of those that went with the waves outlives a plan, a transport or a repair trip that
+			// takes one of them meanwhile: only the dead leave it.
+			if (!group.WithWaves.empty())
+			{
+				std::unordered_set<DWORD> alive;
+
+				for (auto const pUnit : UnitClass::Array)
+				{
+					if (pUnit && pUnit->Owner == pHouse && pUnit->IsAlive)
+						alive.insert(pUnit->UniqueID);
+				}
+
+				std::erase_if(group.WithWaves, [&alive](DWORD uid) { return !alive.contains(uid); });
+			}
+
+			const std::unordered_set<DWORD> wereWithWaves = group.WithWaves;
+
 			for (auto const pUnit : units)
 			{
-				if (group.Attacking && std::find(group.Members.begin(), group.Members.end(), pUnit->UniqueID) != group.Members.end())
+				const DWORD uid = pUnit->UniqueID;
+
+				if (group.Attacking && std::find(group.Members.begin(), group.Members.end(), uid) != group.Members.end())
+				{
 					attackers.push_back(pUnit);
-				else
+				}
+				else if (!group.WithWaves.contains(uid)
+					|| (pUnit->GetMapCoords().DistanceFrom(home) <= CapitalHomeCells && !IsOnWaveMarch(pHouse, pUnit)))
+				{
+					group.WithWaves.erase(uid);
 					others.push_back(pUnit);
+				}
 			}
 
 			int value = 0;
@@ -1709,12 +1735,11 @@ namespace
 
 				for (auto const pUnit : others)
 				{
-					if (pUnit->GetMapCoords().DistanceFrom(home) <= 12.0 && pUnit->GetHealthPercentage() >= 0.6)
+					if (pUnit->GetMapCoords().DistanceFrom(home) <= CapitalHomeCells && pUnit->GetHealthPercentage() >= 0.6)
 						ready.push_back(pUnit);
 				}
 
 				BuildingClass* pLaunchTarget = nullptr;
-				bool hasTarget = false;
 
 				if (ready.size() >= need)
 				{
@@ -1722,7 +1747,6 @@ namespace
 					const bool waitOver = shoreWait >= CapitalShoreWaitFrames;
 					bool shipsHold = false;
 					pLaunchTarget = pickTarget(domain, ready, waitOver ? nullptr : &shipsHold);
-					hasTarget = pLaunchTarget || shipsHold;
 
 					if (pLaunchTarget && domain == 0 && IsBuildingInWater(pLaunchTarget) && MayLogShoreFire())
 					{
@@ -1737,15 +1761,6 @@ namespace
 					else if (group.ShoreWaitSince < 0 || group.ShoreWaitSince > now)
 						group.ShoreWaitSince = now;
 				}
-				else if (domain == 0 && !others.empty())
-				{
-					hasTarget = pickTarget(domain, ready.empty() ? others : ready) != nullptr;
-				}
-
-				if (domain != 0 || hasTarget || others.empty())
-					group.NoTargetSince = -1;
-				else if (group.NoTargetSince < 0 || group.NoTargetSince > now)
-					group.NoTargetSince = now;
 
 				if (pLaunchTarget)
 				{
@@ -1766,24 +1781,58 @@ namespace
 				}
 			}
 
-			const bool letGo = group.NoTargetSince >= 0 && now - group.NoTargetSince >= CapitalNoTargetFrames;
-
-			if (letGo != group.LetGo)
+			// The held ground units with no target they reach for CapitalNoTargetFrames go with the waves.
+			// Each ground is asked on its own: a target one island's units reach is none for another's.
+			if (domain == 0)
 			{
-				group.LetGo = letGo;
+				std::map<std::pair<int, int>, std::vector<UnitClass*>> grounds;
 
-				if (MayLogShoreFire())
+				for (auto const pUnit : others)
 				{
-					Debug::Log("[NeuralAI] House %d capital ground units (TEMP): %d %s, frame %d.\n", pHouse->ArrayIndex,
-						static_cast<int>(others.size()), letGo ? "go with the waves, no target they reach" : "are held again", now);
+					const MovementZone movementZone = pUnit->Type->MovementZone;
+					grounds[std::make_pair(static_cast<int>(movementZone), ObjectZone(pUnit, movementZone))].push_back(pUnit);
+				}
+
+				std::erase_if(group.NoTargetSince, [&grounds](auto const& entry) { return !grounds.contains(entry.first); });
+
+				for (auto const& [ground, groundUnits] : grounds)
+				{
+					const int since = group.NoTargetSince.try_emplace(ground, now).first->second;
+					const bool waited = now - since >= CapitalNoTargetFrames;
+
+					if (pickTarget(domain, groundUnits))
+					{
+						if (waited && MayLogShoreFire())
+						{
+							Debug::Log("[NeuralAI] House %d capital ground units (TEMP): a target again for zone %d, %d held, %d stay "
+								"with the waves, frame %d.\n", pHouse->ArrayIndex, ground.second, static_cast<int>(groundUnits.size()),
+								static_cast<int>(group.WithWaves.size()), now);
+						}
+
+						group.NoTargetSince.erase(ground);
+					}
+					else if (waited)
+					{
+						int newlyGone = 0;
+
+						for (auto const pUnit : groundUnits)
+						{
+							newlyGone += wereWithWaves.contains(pUnit->UniqueID) ? 0 : 1;
+							group.WithWaves.insert(pUnit->UniqueID);
+							others.erase(std::find(others.begin(), others.end(), pUnit));
+						}
+
+						if (newlyGone > 0 && MayLogShoreFire())
+						{
+							Debug::Log("[NeuralAI] House %d capital ground units (TEMP): %d of zone %d go with the waves, no target they "
+								"reach, frame %d.\n", pHouse->ArrayIndex, newlyGone, ground.second, now);
+						}
+					}
 				}
 			}
 
-			if (!letGo)
-			{
-				for (auto const pUnit : others)
-					gather(pUnit);
-			}
+			for (auto const pUnit : others)
+				gather(pUnit);
 
 			if (!group.Attacking)
 				continue;
