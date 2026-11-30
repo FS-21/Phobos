@@ -299,7 +299,10 @@ namespace
 	// MovementZone=Amphibious) stalled again and again in 53 match logs have a crushable fence in the map
 	// files. Its type's movement rules, its cell, the eight around it clockwise from the north (zone/class),
 	// the site (its zone as our rules ask it and as the path finder does, by the bridge flag of the cell), its
-	// orders and the answer of its last route plan. It only reads: no route or path is searched here.
+	// orders, whether it is held for a carryall or under EMP (two Nanocores of match #25821 were on
+	// Mission::Sleep, one of them while a carryall was coming for it) and the answer of its last route plan.
+	// It only reads: no route or path is searched here, and IsAwaitingAirlift is not called, as it drops
+	// the holds that ran out.
 	std::string DescribeDeployerStall(UnitClass* pUnit, const CellStruct& site, int routeAnswer, int routeFrame)
 	{
 		if (!pUnit || !pUnit->Type)
@@ -373,6 +376,33 @@ namespace
 			{
 				text += ", no order noted";
 			}
+		}
+
+		std::snprintf(part, sizeof(part), "; EMP %d (%d frames left), deactivated %d", pUnit->IsUnderEMP() ? 1 : 0,
+			static_cast<int>(pUnit->EMPLockRemaining), pUnit->Deactivated ? 1 : 0);
+		text += part;
+
+		// The hold keeps the orders of the other rules off it while the same conditions as in
+		// IsAwaitingAirlift are met ("waits" below).
+		if (auto const itHold = AirliftCargoHolds.find(pUnit->UniqueID); itHold == AirliftCargoHolds.end())
+		{
+			text += ", no carryall hold";
+		}
+		else if (auto const itJob = AirliftJobs.find(itHold->second); itJob == AirliftJobs.end())
+		{
+			std::snprintf(part, sizeof(part), ", held for carryall %u with no job", itHold->second);
+			text += part;
+		}
+		else
+		{
+			auto const& job = itJob->second;
+			const int age = job.OrderFrame >= 0 ? now - job.OrderFrame : -1;
+			const bool waits = job.CargoID == pUnit->UniqueID && !job.Lifted && age >= 0 && age <= CarryallPickupTimeoutFrames;
+			std::snprintf(part, sizeof(part), ", held for carryall %u (waits %d, its cargo %u, kind %d, drop (%d,%d), job %d frames old, "
+				"pickup order %d frames ago, lifted %d, retries %d)",
+				itHold->second, waits ? 1 : 0, job.CargoID, static_cast<int>(job.Kind), job.Drop.X, job.Drop.Y,
+				job.Frame >= 0 ? now - job.Frame : -1, age, job.Lifted ? 1 : 0, job.Retries);
+			text += part;
 		}
 
 		const char* const answer = routeAnswer == 0 ? "a route"
