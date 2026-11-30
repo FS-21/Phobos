@@ -562,6 +562,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 	// the end of this tick are looked at when it is over.
 	UpdateOrderChurn(pHouse);
 	const NeuralOrderChurnTickEnd orderChurnTickEnd { pHouse };
+	// TEMP diagnostic (transport log): looks at the units when the tick begins and when it is over.
+	const TransportLogTick transportLogTick { pHouse };
 
 	{
 		const NeuralSectionTimer sectionTimer { pHouse->ArrayIndex, NeuralSection::Features };
@@ -1238,6 +1240,9 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 	// Transport operations last: they have the final word over their units and transports.
 	UpdateTransportOperations(pHouse);
 	}
+
+	// TEMP diagnostic (transport log): the members of the operations with the seats of this tick.
+	LogTransportWaits(pHouse);
 
 	// Production: from here to the end of the tick.
 	const NeuralSectionTimer productionTimer { pHouse->ArrayIndex, NeuralSection::Production };
@@ -6978,6 +6983,9 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				"far short %d, crossing penalty %d, score %d, money %d, frame %d.\n", pHouse->ArrayIndex, pCandidate->ID, fittingDemandSize,
 				unfitDemandSize, ownedForLimit, targetFleet, ownedCapForLimit, idleEmptyForLimit, fleetFarShort ? 1 : 0, crossingPenalty,
 				ferryScore, money, Unsorted::CurrentFrame);
+			// TEMP diagnostic (transport log): what the new rules would say.
+			LogTransportFleet(pHouse, pCandidate, { candPassCap, candSizeLimit, fittingDemandSize, ownedForLimit, ownedCapForLimit,
+				idleEmptyForLimit, targetFleet, fleetFarShort, crossingPenalty, money });
 		}
 
 		return ferryScore;
