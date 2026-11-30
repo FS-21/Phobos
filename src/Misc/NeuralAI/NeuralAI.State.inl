@@ -1000,6 +1000,87 @@ namespace
 		bool Parallel { false };
 	};
 
+	// Rule advice and rule state: the network inputs from NeuralRuleAdviceFirst to the last one, what the
+	// production rules prefer and what they decide on (user, 2026-11-30: the network learns from the
+	// rules and takes more of the decisions, step by step). First, for each class of NeuralRuleAdviceSlots,
+	// the points of its best candidate without what the network itself added (NeuralRuleAdvice); then the
+	// state the rules of the buildings and of the vehicles read, our warships by what they can do, and what
+	// the house knows of its enemies. The last NeuralRuleSpareInputs stay free.
+	// The production loops store their part as they go; the next feature extraction writes the inputs,
+	// one AI tick later. The trainer zeroed the first-layer columns 146 to 255 (economy_inputs_v1), so
+	// these too start with no effect and the network learns their use.
+	constexpr int NeuralRuleAdviceFirst = 208;
+	// The structures without the service depot, the superweapons and the silos, the infantry, the
+	// vehicles and the ships (29, the best warship). The aircraft queue seldom has two classes to
+	// choose from.
+	constexpr std::array<int, 22> NeuralRuleAdviceSlots { 0, 1, 2, 3, 4, 5, 6, 7, 8, 16, 17, 18, 19, 20, 24, 25, 26, 27, 28, 29,
+		30, 31 };
+	constexpr int NeuralRuleBuildingInputs = 6;
+	constexpr int NeuralRuleVehicleInputs = 6;
+	constexpr int NeuralRuleNavalInputs = 6;
+	constexpr int NeuralRuleEnemyInputs = 6;
+	constexpr int NeuralRuleSpareInputs = 2;
+
+	// What a warship can do, one bit for each (NavalAbilitiesOf). A hybrid has several: they are no
+	// classes (user, 2026-11-30).
+	enum NavalAbility : int
+	{
+		ShellsFromAfar = 1,
+		HitsLand = 2,
+		HitsAir = 4,
+		HitsUnderwater = 8,
+		GoesUnderwater = 16
+	};
+
+	// Our warships, and how many of them have each ability (UpdateSeaControl).
+	struct NeuralFleetCount
+	{
+		int Warships { 0 };
+		int ShellsFromAfar { 0 };
+		int HitsLand { 0 };
+		int HitsAir { 0 };
+		int HitsUnderwater { 0 };
+		int GoesUnderwater { 0 };
+	};
+
+	// What the rules gave the best candidate of each class in the last pass of its production loop.
+	struct NeuralRuleAdvice
+	{
+		static constexpr int Slots = 40;
+		static constexpr int StaleFrames = 900;
+		static constexpr int PointsPerStep = 32;
+		static constexpr int NoCandidate = INT_MIN;
+
+		std::array<int, Slots> Total {};
+		std::array<int, Slots> Points {};
+		// The frame after the one of the last pass, 0 before the first.
+		std::array<int, Slots> PassEnd {};
+
+		// A loop starts a pass over the classes from first to last.
+		void Begin(int first, int last)
+		{
+			for (int slot = first; slot <= last; ++slot)
+			{
+				this->Total[slot] = NoCandidate;
+				this->Points[slot] = 0;
+				this->PassEnd[slot] = Unsorted::CurrentFrame + 1;
+			}
+		}
+
+		// The input of a class: its points in steps of PointsPerStep, -127 when no candidate passed the
+		// rules, 0 when its loop has not run for StaleFrames.
+		int8_t Input(int slot) const
+		{
+			if (this->PassEnd[slot] == 0 || Unsorted::CurrentFrame + 1 - this->PassEnd[slot] > StaleFrames)
+				return 0;
+
+			if (this->Total[slot] == NoCandidate)
+				return -127;
+
+			return static_cast<int8_t>(std::clamp(this->Points[slot] / PointsPerStep, -126, 127));
+		}
+	};
+
 	// Economy inputs: the network inputs from NeuralEconomyInputFirst on, the house state the production
 	// rules read (before them those inputs were never written). The structure pick fills a
 	// NeuralEconomyInputs as it goes and stores the packed block in the house's macro state; the next
@@ -1266,6 +1347,15 @@ namespace
 		bool IncomeFalling { false };
 		// The network's economy inputs the last structure pick packed (NeuralEconomyInputs).
 		std::array<int8_t, NeuralEconomyPickInputs> EconomyInputs {};
+		// What the network itself gave each output at the last decision (the base, the LoRA, the output
+		// bias and the memory of the backpack), before the exploration, the hand-written points and the
+		// match style.
+		std::array<int16_t, NeuralAI::OutputVectorSize> LearnedScores {};
+		// The rule advice and the rule state of the last production passes (NeuralRuleAdviceFirst).
+		NeuralRuleAdvice RuleAdvice {};
+		std::array<int8_t, NeuralRuleBuildingInputs> RuleBuildingInputs {};
+		std::array<int8_t, NeuralRuleVehicleInputs> RuleVehicleInputs {};
+		NeuralFleetCount FleetCount {};
 		// The ore of the fields we hold (GetHeldOreBlocks, UpdateIslandOreOutlook): its value, its drain
 		// per 900 frames, the frames it lasts at that pace (-1 unknown) and the key of the held blocks
 		// it was counted on.
@@ -2241,6 +2331,11 @@ namespace
 			this->IncomeLowWindows = 0;
 			this->IncomeFalling = false;
 			this->EconomyInputs.fill(0);
+			this->LearnedScores.fill(0);
+			this->RuleAdvice = NeuralRuleAdvice {};
+			this->RuleBuildingInputs.fill(0);
+			this->RuleVehicleInputs.fill(0);
+			this->FleetCount = NeuralFleetCount {};
 			this->HeldOre = 0;
 			this->HeldOreDrain = -1;
 			this->HeldOreRunway = -1;
@@ -2995,6 +3090,24 @@ namespace
 		const int idx = pHouse ? std::clamp(pHouse->ArrayIndex, 0, 31) : 0;
 
 		return MacroStates[idx];
+	}
+
+	// Notes a scored candidate of a production loop for the rule advice. free: its total holds the
+	// output of its class. When it does not, a rule's floor or fixed score took its place, except
+	// that a main battle tank (24) then holds the output of the light vehicles (25).
+	void NoteRuleAdvice(const HouseClass* pHouse, int slot, bool free, int total)
+	{
+		if (slot < 0 || slot >= NeuralRuleAdvice::Slots)
+			return;
+
+		auto& macro = GetMacroState(pHouse);
+
+		if (total <= macro.RuleAdvice.Total[slot])
+			return;
+
+		const int learned = free ? macro.LearnedScores[slot] : (slot == 24 ? macro.LearnedScores[25] : 0);
+		macro.RuleAdvice.Total[slot] = total;
+		macro.RuleAdvice.Points[slot] = total - learned;
 	}
 
 	// Our gatherers out on the map (harvesters and slave miners, not one a factory still holds): the

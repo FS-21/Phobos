@@ -796,6 +796,9 @@ void NeuralAI::RunDeterministicMoE(HouseClass* pHouse, const std::array<int8_t, 
 		}
 	}
 
+	// The network's own part, which the rule advice takes off the points of each class.
+	GetMacroState(pHouse).LearnedScores = outScores;
+
 	// Mid-Match Adaptive Strategy Pivot: If our current strategy is stalled (e.g.
 	// high frame count, low army vs strong enemy), pivot to the strongest
 	// alternative Archetype (weighted by Slots 48..52) to surprise the opponent!

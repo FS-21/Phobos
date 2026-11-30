@@ -3800,6 +3800,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			ResetPickEval(pHouse, PickEvalDefenses, pExt->NeuralAI_ActiveExpert);
 		}
 
+		GetMacroState(pHouse).RuleAdvice.Begin(0, 11);
+
 		for (auto const pBld : BuildingTypeClass::Array)
 		{
 			if (!pBld || pBld->Wall || pBld->FirestormWall || pBld->Gate || pBld->LaserFence || pBld->LaserFencePost
@@ -4972,6 +4974,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				NotePickCandidate(pHouse, pBld->BuildCat == BuildCat::Combat ? PickEvalDefenses : PickEvalStructures,
 					candSlot, candFree, pBld->ArrayIndex, score);
 
+			NoteRuleAdvice(pHouse, candSlot, candFree, score);
+
 			if (score > bestBldScore)
 			{
 				bestBldScore = score;
@@ -5626,6 +5630,16 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		econ.BankSteps = bankSteps;
 		econ.OffensiveBank = HasOffensiveBank(pHouse);
 		GetMacroState(pHouse).EconomyInputs = econ.Pack();
+
+		// The network's rule state inputs of the buildings (NeuralRuleAdviceFirst).
+		GetMacroState(pHouse).RuleBuildingInputs = {
+			ClampInt8(airDefenseDeficit * 12),
+			ClampInt8(groundThreatDefenseDeficit * 15),
+			ClampInt8(frontlineDefenseDeficit * 30),
+			static_cast<int8_t>(enemyCloseToOurBuildings ? 80 : -80),
+			static_cast<int8_t>(wasRecentlyAttacked ? 80 : -80),
+			ClampInt8((maxEnemyWarFactories - ownedWarFactories) * 20)
+		};
 
 		pExt->NeuralAI_NextBuildingTarget = bestBldIdx;
 
@@ -7143,6 +7157,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		ResetPickEval(pHouse, 3, pExt->NeuralAI_ActiveExpert);
 	}
 
+	GetMacroState(pHouse).RuleAdvice.Begin(24, 31);
+
 	for (auto const pUnit : UnitTypeClass::Array)
 	{
 		if (!pUnit || !CanBuildUnderHumanRules(pHouse, pUnit))
@@ -7561,9 +7577,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 				if (remnantHunt || GetMacroState(pHouse).SubThreatUntil > Unsorted::CurrentFrame)
 				{
-					const auto targeting = pUnit->NavalTargeting;
-					const bool hitsUnderwater = targeting == NavalTargetingType::Underwater_Secondary
-						|| targeting == NavalTargetingType::Underwater_Only || targeting == NavalTargetingType::Organic_Secondary;
+					const bool hitsUnderwater = HitsUnderwaterType(pUnit);
 
 					score += remnantHunt ? ((hitsUnderwater ? 900 : -600) + (pUnit->Sensors ? 400 : 0))
 										 : ((hitsUnderwater ? 500 : 0) + (pUnit->Sensors ? 250 : 0));
@@ -7595,6 +7609,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 			if (NeuralAI::HeadlessMode)
 				NotePickCandidate(pHouse, 3, candSlot, candFree, pUnit->ArrayIndex, score);
+
+			NoteRuleAdvice(pHouse, candSlot, candFree, score);
 
 			if (score > bestNavalScore)
 			{
@@ -7885,6 +7901,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 			if (NeuralAI::HeadlessMode)
 				NotePickCandidate(pHouse, 2, candSlot, candFree, pUnit->ArrayIndex, score);
+
+			NoteRuleAdvice(pHouse, candSlot, candFree, score);
 
 			if (score > bestUnitScore)
 			{
@@ -8258,6 +8276,16 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		holdMacro.EconomyHoldLineCancels = 0;
 	}
 
+	// The network's rule state inputs of the vehicles (NeuralRuleAdviceFirst).
+	GetMacroState(pHouse).RuleVehicleInputs = {
+		ClampInt8(ownedMainTanks * 3),
+		ClampInt8(ownedLightVehicles * 6),
+		ClampInt8(ownedAntiAirVehicles * 6),
+		ClampInt8(ownedArtilleryVehicles * 4),
+		ClampInt8((artilleryAllowance - ownedArtilleryVehicles) * 8),
+		ClampInt8((tankFloor - ownedMainTanks) * 6)
+	};
+
 	pExt->NeuralAI_NextUnitTarget = bestUnitIdx;
 
 	if (pHouse->ArrayIndex >= 0 && pHouse->ArrayIndex < 32)
@@ -8442,6 +8470,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 	if (NeuralAI::HeadlessMode)
 		ResetPickEval(pHouse, 1, pExt->NeuralAI_ActiveExpert);
+
+	GetMacroState(pHouse).RuleAdvice.Begin(16, 20);
 
 	for (auto const pInf : InfantryTypeClass::Array)
 	{
@@ -8674,6 +8704,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 		if (NeuralAI::HeadlessMode)
 			NotePickCandidate(pHouse, 1, candSlot, candFree, pInf->ArrayIndex, score);
+
+		NoteRuleAdvice(pHouse, candSlot, candFree, score);
 
 		if (score > bestInfScore)
 		{
