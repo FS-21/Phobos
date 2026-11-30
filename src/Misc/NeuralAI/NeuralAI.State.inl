@@ -146,6 +146,12 @@ namespace
 		// look for their own targets.
 		std::map<DWORD, int> WaitSince {};
 		std::unordered_set<DWORD> LetGo {};
+		// The units whose wait for more is over, until they set out with the least number or are held again
+		// for that: they do not wait again, and can set out with too few. And the members that set out so,
+		// for a building no known defense reached: when it falls, they ask that again of the next one,
+		// until they are in a party of the least number.
+		std::unordered_set<DWORD> Waited {};
+		std::unordered_set<DWORD> Few {};
 	};
 
 	// The value the next group of a plan against an enemy house must set out with after a group of it was
@@ -4385,15 +4391,22 @@ namespace
 	constexpr int CapitalShoreWaitFrames = 2700;
 	// Off their group, capital ground units with no building they can attack for this long go with the
 	// waves, and so do those with too few units to set out with; ships with too few look for their own
-	// targets (user approved, 2026-11-30: «Sí, añade C»). One let go is held again only within
-	// CapitalHomeCells of home, where a capital group sets out from, off a wave march and once a group can
-	// set out with it: a building that turns up, often the one its wave found, does not call it back across
-	// the map. The wait for more units does not start on the way home, except for one that has stood still
-	// for CapitalStillFrames. Once started it goes on wherever the unit is: held ships swing away from home
-	// and back, 10 to 20 cells from the yard, and each time their wait started again, so none was ever let
-	// go (scene c_barcos_pocos_pueden). It does not run while fewer than the least number of their domain
-	// are held: those wait for more to be built, as the user prefers big groups. Out with the group, the
-	// same time is the most that one on a cell of no zone waits before it goes home.
+	// targets (user approved, 2026-11-30: «Sí, añade C»). Those with too few first set out anyway, even
+	// a single one, when no known enemy defense reaches the building (user, 2026-11-30: «Salir si no hay
+	// defensas»), with the others ready near home that have too few too and can attack it. Let go, or
+	// back home from there, they still do once such a building turns up, with no new wait: with the
+	// tanks that can attack nothing let go meanwhile, fewer than the least number may be held, and that
+	// wait would not run. In scene c_pocas_pueden, 2 of the 4 heavy tanks could reach a building with no
+	// defenses, and they were let go with no wave to join. One let go is held again only within
+	// CapitalHomeCells of home, where a capital group sets out from, off a wave march and once a group
+	// can set out with it: a building that turns up, often the one its wave found, does not call it back
+	// across the map. The wait for more units does not start on the way home, except for one that has
+	// stood still for CapitalStillFrames. Once started it goes on wherever the unit is: held ships swing
+	// away from home and back, 10 to 20 cells from the yard, and each time their wait started again, so
+	// none was ever let go (scene c_barcos_pocos_pueden). It does not run while fewer than the least
+	// number of their domain are held: those wait for more to be built, as the user prefers big groups.
+	// Out with the group, the same time is the most that one on a cell of no zone waits before it goes
+	// home.
 	constexpr int CapitalNoTargetFrames = 1800;
 	constexpr double CapitalHomeCells = 12.0;
 	constexpr int CapitalStillFrames = 450;
