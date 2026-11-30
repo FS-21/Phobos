@@ -12,8 +12,13 @@ namespace
 {
 	constexpr int TransportLogSampleFrames = 900;
 	constexpr int TransportLogSummaryFrames = 9000;
-	// A member let go that joins no other operation in this time is done waiting.
+	// A member let go that joins no other operation in this time is done waiting. Not an MCV or another
+	// deployer: for them, only landing, unpacking, a loss or a new owner ends the wait.
 	constexpr int TransportLogForgetFrames = 18000;
+	// Frames between two looks of a house that still counts them (one out of the match has no ticks).
+	constexpr int TransportLogGapMost = 450;
+	// A deployer that is gone unpacked when a newer building of its kind stands this near.
+	constexpr double TransportLogUnpackCells = 5.0;
 	// The members without a seat wait up to this far from the staging cell (UpdateTransportOperation).
 	constexpr double TransportLogBeachCells = 2.0 * (OpBerthRingCells + OpBerthWaitCells);
 	// The new rules: the income that counts as rich, and the losses in crossings within a time that
@@ -143,16 +148,21 @@ namespace
 		return 3;
 	}
 
-	// How a member of the operations has waited, until it lands, dies or stays let go for long: the
+	// How a member of the operations has waited, until it lands, unpacks, is lost, has a new owner or stays
+	// let go for long (deployers never do, TransportLogForgetFrames): the
 	// frames with no seat, those of them near the staging cell of its operation (not walking to it),
-	// and those in an operation with no transport. Was*: how the last look found it.
+	// and those in an operation with no transport. Target: where its last operation takes it, a cell and
+	// no zone number, as they change. Cell: where it was last seen on the map. Building: what it
+	// deploys into. Was*: how the last look found it.
 	struct TransportLogMember
 	{
 		NeuralOpClient Client { NeuralOpClient::Wave };
 		int Kind { 0 };
 		const char* TypeId { "" };
 		int OpId { -1 };
-		int TargetZone { -1 };
+		CellStruct Target { CellStruct::Empty };
+		CellStruct Cell { CellStruct::Empty };
+		const BuildingTypeClass* Building { nullptr };
 		int Operations { 0 };
 		int FirstFrame { 0 };
 		int SeenFrame { -1 };
@@ -172,15 +182,18 @@ namespace
 	{
 		Landed,
 		LetGo,
-		Lost
+		Lost,
+		Unpacked,
+		Taken
 	};
 
-	constexpr const char* TransportLogOutcomeNames[] = { "landed", "let go", "lost" };
+	constexpr const char* TransportLogOutcomeNames[] = { "landed", "let go", "lost", "unpacked", "new owner" };
+	constexpr size_t TransportLogOutcomes = 5;
 
 	// The members of one client and kind that are done waiting.
 	struct TransportLogWaits
 	{
-		std::array<int, 3> Outcomes {};
+		std::array<int, TransportLogOutcomes> Outcomes {};
 		std::vector<int> NoSeat {};
 		std::vector<int> AtBeach {};
 		std::vector<int> NoTransport {};
@@ -330,6 +343,10 @@ namespace
 		int SummaryFrame { 0 };
 		std::map<DWORD, TransportLogMember> Members {};
 		std::map<std::pair<int, int>, TransportLogWaits> Waits {};
+		// The rides over, by MCVs (0) and other deployers (1) and by outcome: each wait without a seat by
+		// the beach, over all the operations from when the unit began to look for a ride until it
+		// landed, unpacked, was lost or had a new owner.
+		std::array<std::array<TransportLogSteps, TransportLogOutcomes>, 2> Rides {};
 		// The operations open now by Id; those that ended in this tick, and whether well (with landed
 		// members and no failure); and the totals by client and end.
 		std::map<int, TransportLogOpWaits> OpWaits {};
@@ -628,6 +645,11 @@ namespace
 			TransportLogTypeLines, Unsorted::CurrentFrame);
 	}
 
+	void AddTransportLogStep(TransportLogSteps& steps, int frames)
+	{
+		steps[std::min(steps.size() - 1, static_cast<size_t>((std::max(0, frames) + 449) / 450))]++;
+	}
+
 	void FinishTransportLogMember(HouseClass* pHouse, TransportLogHouse& log, DWORD uid, const TransportLogMember& entry,
 		TransportLogOutcome outcome)
 	{
@@ -637,6 +659,9 @@ namespace
 		waits.NoSeat.push_back(entry.NoSeat);
 		waits.AtBeach.push_back(entry.AtBeach);
 		waits.NoTransport.push_back(entry.NoTransport);
+
+		if (entry.Kind <= 1)
+			AddTransportLogStep(log.Rides[static_cast<size_t>(entry.Kind)][result], entry.AtBeach);
 
 		// The MCVs and the other deployers one by one.
 		if (entry.Kind > 1 || log.WaitLines >= TransportLogWaitLines)
@@ -650,6 +675,43 @@ namespace
 			entry.NoSeat, entry.AtBeach, entry.NoTransport, Unsorted::CurrentFrame);
 	}
 
+	// On the ground it was going to, by the zones of now.
+	bool HasTransportLogMemberLanded(FootClass* pFoot, const TransportLogMember& entry)
+	{
+		if (pFoot->InLimbo || entry.Target == CellStruct::Empty)
+			return false;
+
+		const int zone = OpFootGroundZone(pFoot);
+
+		return zone >= 0 && zone == OpCellGroundZone(entry.Target, false);
+	}
+
+	// How an MCV or another deployer that is gone ended.
+	TransportLogOutcome EndOfTransportLogDeployer(HouseClass* pHouse, DWORD uid, const TransportLogMember& entry)
+	{
+		for (auto const pUnit : UnitClass::Array)
+		{
+			if (pUnit && pUnit->UniqueID == uid)
+			{
+				if (pUnit->IsAlive && pUnit->Health > 0 && pUnit->Owner != pHouse)
+					return TransportLogOutcome::Taken;
+
+				break;
+			}
+		}
+
+		for (auto const pBld : pHouse->Buildings)
+		{
+			if (pBld && pBld->IsAlive && !pBld->InLimbo && pBld->Type && pBld->Type == entry.Building && pBld->UniqueID > uid
+				&& pBld->GetMapCoords().DistanceFrom(entry.Cell) <= TransportLogUnpackCells)
+			{
+				return TransportLogOutcome::Unpacked;
+			}
+		}
+
+		return TransportLogOutcome::Lost;
+	}
+
 	void NoteTransportLogOpWait(TransportLogOpWaits& waits, const TransportLogMember& entry)
 	{
 		const int here = entry.AtBeach - entry.BeachBefore;
@@ -661,11 +723,6 @@ namespace
 			waits.McvHere = std::max(waits.McvHere, here);
 			waits.McvAll = std::max(waits.McvAll, entry.AtBeach);
 		}
-	}
-
-	void AddTransportLogStep(TransportLogSteps& steps, int frames)
-	{
-		steps[std::min(steps.size() - 1, static_cast<size_t>((std::max(0, frames) + 449) / 450))]++;
 	}
 
 	// An operation ends (endOp, before its members go): well when it landed members and did not fail.
@@ -709,7 +766,7 @@ namespace
 
 		auto const addFrames = [now, lastLook](TransportLogMember& entry)
 		{
-			if (lastLook < 0 || entry.SeenFrame != lastLook || entry.LeftFrame >= 0)
+			if (lastLook < 0 || now - lastLook > TransportLogGapMost || entry.SeenFrame != lastLook || entry.LeftFrame >= 0)
 				return;
 
 			const int frames = now - lastLook;
@@ -761,7 +818,12 @@ namespace
 				entry.Kind = TransportLogKindOf(pType);
 				entry.TypeId = pType->ID;
 				entry.OpId = op.Id;
-				entry.TargetZone = op.TargetZone;
+				entry.Target = member.Target;
+				entry.Building = pType->DeploysInto;
+
+				if (!itFoot->second->InLimbo)
+					entry.Cell = itFoot->second->GetMapCoords();
+
 				entry.SeenFrame = now;
 				entry.LeftFrame = -1;
 				entry.WasNoSeat = !member.Aboard && !member.Transport && member.Work == NeuralShuttleWork::None;
@@ -772,8 +834,8 @@ namespace
 			}
 		}
 
-		// Out of the operations: on the land it went to, gone, or let go (a seat may come with its next
-		// operation). The zone it went to is the one of the last look.
+		// Out of the operations: on the ground it went to, gone, or let go (a seat may come with its next
+		// operation). A deployer let go is looked at until its wait is over.
 		for (auto it = log.Members.begin(); it != log.Members.end();)
 		{
 			auto& entry = it->second;
@@ -795,17 +857,23 @@ namespace
 				entry.LeftFrame = now;
 			}
 
+			const bool deployer = entry.Kind <= 1;
+
+			if (pFoot && !pFoot->InLimbo)
+				entry.Cell = pFoot->GetMapCoords();
+
 			if (!pFoot)
 			{
-				FinishTransportLogMember(pHouse, log, it->first, entry, leaves ? TransportLogOutcome::Lost : TransportLogOutcome::LetGo);
+				FinishTransportLogMember(pHouse, log, it->first, entry, deployer ? EndOfTransportLogDeployer(pHouse, it->first, entry)
+					: (leaves ? TransportLogOutcome::Lost : TransportLogOutcome::LetGo));
 				it = log.Members.erase(it);
 			}
-			else if (leaves && !pFoot->InLimbo && entry.TargetZone >= 0 && OpFootGroundZone(pFoot) == entry.TargetZone)
+			else if ((leaves || deployer) && HasTransportLogMemberLanded(pFoot, entry))
 			{
 				FinishTransportLogMember(pHouse, log, it->first, entry, TransportLogOutcome::Landed);
 				it = log.Members.erase(it);
 			}
-			else if (now - entry.LeftFrame >= TransportLogForgetFrames)
+			else if (!deployer && now - entry.LeftFrame >= TransportLogForgetFrames)
 			{
 				FinishTransportLogMember(pHouse, log, it->first, entry, TransportLogOutcome::LetGo);
 				it = log.Members.erase(it);
@@ -1712,12 +1780,52 @@ namespace
 			auto const itOpen = open.find(key);
 			const std::pair<int, int> still = itOpen != open.end() ? itOpen->second : std::pair<int, int> { 0, 0 };
 
-			Debug::Log("[NeuralAI] House %d transport log (TEMP) waits, %s of %s: %d landed, %d let go, %d lost; without a seat: %s; of it, by "
-				"the beach: %s; with no transport in the operation: %s; %d in operations now (%d over 1800 by the beach), frame %d.\n",
+			Debug::Log("[NeuralAI] House %d transport log (TEMP) waits, %s of %s: %d landed, %d let go, %d lost, %d unpacked, "
+				"%d with a new owner; without a seat: %s; of it, by the beach: %s; "
+				"with no transport in the operation: %s; %d in operations now (%d over 1800 by the beach), frame %d.\n",
 				house, TransportLogKindNames[key.second], OpClientName(static_cast<NeuralOpClient>(key.first)), waits.Outcomes[0],
-				waits.Outcomes[1], waits.Outcomes[2], DescribeTransportLogWaits(waits.NoSeat).c_str(),
+				waits.Outcomes[1], waits.Outcomes[2], waits.Outcomes[3], waits.Outcomes[4],
+				DescribeTransportLogWaits(waits.NoSeat).c_str(),
 				DescribeTransportLogWaits(waits.AtBeach).c_str(), DescribeTransportLogWaits(waits.NoTransport).c_str(), still.first,
 				still.second, now);
+		}
+
+		// The rides that deployers look for. Those not over have waited at least this long.
+		for (size_t kind = 0; kind < log.Rides.size(); ++kind)
+		{
+			auto const& rides = log.Rides[kind];
+			TransportLogSteps waiting {};
+			int waitingNow = 0;
+
+			for (auto const& [uid, entry] : log.Members)
+			{
+				if (entry.Kind != static_cast<int>(kind))
+					continue;
+
+				AddTransportLogStep(waiting, entry.AtBeach);
+				waitingNow++;
+			}
+
+			auto const of = [&rides](TransportLogOutcome outcome) -> const TransportLogSteps&
+				{ return rides[static_cast<size_t>(outcome)]; };
+			auto const count = [&of](TransportLogOutcome outcome)
+			{
+				int total = 0;
+
+				for (const int step : of(outcome))
+					total += step;
+
+				return total;
+			};
+
+			Debug::Log("[NeuralAI] House %d transport log (TEMP) rides of %s, wait without a seat by the beach in steps of 450 frames "
+				"(step:rides): landed %d:%s; unpacked %d:%s; lost %d:%s; new owner %d:%s; not over, at least, %d:%s; frame %d.\n", house,
+				TransportLogKindNames[kind], count(TransportLogOutcome::Landed),
+				DescribeTransportLogSteps(of(TransportLogOutcome::Landed)).c_str(), count(TransportLogOutcome::Unpacked),
+				DescribeTransportLogSteps(of(TransportLogOutcome::Unpacked)).c_str(), count(TransportLogOutcome::Lost),
+				DescribeTransportLogSteps(of(TransportLogOutcome::Lost)).c_str(), count(TransportLogOutcome::Taken),
+				DescribeTransportLogSteps(of(TransportLogOutcome::Taken)).c_str(), waitingNow,
+				DescribeTransportLogSteps(waiting).c_str(), now);
 		}
 
 		for (auto const& [key, totals] : log.OpTotals)
@@ -1819,15 +1927,20 @@ namespace
 		if (!NeuralAI::HeadlessMode)
 			return;
 
-		for (size_t i = 0; i < TransportLogHouses.size(); ++i)
+		for (auto const pHouse : HouseClass::Array)
 		{
-			auto& log = TransportLogHouses[i];
+			if (!pHouse || pHouse->ArrayIndex < 0 || pHouse->ArrayIndex >= 32)
+				continue;
+
+			auto& log = TransportLogHouses[static_cast<size_t>(pHouse->ArrayIndex)];
 
 			if (log.MatchSerial != NeuralMatchSerial || log.Ticks == 0 || log.Ended)
 				continue;
 
+			// The units lost since the last tick of a house out of the match end their waits here.
 			log.Ended = true;
-			LogTransportLogSummary(static_cast<int>(i), log);
+			FollowTransportLogMembers(pHouse, log);
+			LogTransportLogSummary(pHouse->ArrayIndex, log);
 		}
 	}
 
