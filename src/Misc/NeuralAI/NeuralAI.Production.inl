@@ -7196,7 +7196,11 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			continue;
 
 		if (!isUnitInProgress && !IsUnitTierAllowed(pHouse, pUnit))
+		{
+			// TEMP diagnostic (transport log): a transport that the tier holds back.
+			NoteTransportLogTier(pHouse, pUnit);
 			continue;
+		}
 
 		// Repairers are support (Repairer*): 1 per 10 armed ground vehicles of ours, plus up to 1 base
 		// repairer when >= 10 structures stand and a building is damaged if the type also repairs buildings.

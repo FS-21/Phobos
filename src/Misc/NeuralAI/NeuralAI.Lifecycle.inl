@@ -1490,10 +1490,18 @@ void NeuralAI::OnScenarioStart()
 	}
 }
 
+namespace
+{
+	// TEMP diagnostic, defined in NeuralAI.TransportLog.inl.
+	void LogTransportLogAtEnd();
+}
+
 void NeuralAI::OnScenarioEnd(bool playerWon)
 {
 	if (SessionClass::IsCampaign())
 		return;
+
+	LogTransportLogAtEnd();
 
 	int bestHouseIdx = -1;
 	int bestScore = -1;

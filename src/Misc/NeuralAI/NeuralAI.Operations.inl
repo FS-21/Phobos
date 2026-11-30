@@ -15,6 +15,8 @@ namespace
 	// Defined in NeuralAI.Micro.inl and NeuralAI.Scouting.inl.
 	bool MoveTransportToLoadingCell(HouseClass* pHouse, UnitClass* pTransport, const CellStruct& from, int landZone, bool passengersWaiting);
 	bool IsActiveScout(HouseClass* pHouse, DWORD uid);
+	// TEMP diagnostic, defined in NeuralAI.TransportLog.inl.
+	void NoteTransportLogOpEnd(HouseClass* pHouse, const NeuralTransportOperation& op, bool failed);
 
 	// How a transport of an operation carries: passengers aboard on the ground (a hovercraft, an
 	// amphibious or burrowing APC) or flying (a jumpjet or flying transport, which comes down on a
@@ -2314,6 +2316,7 @@ namespace
 				OpClientName(op.Client), reason, now - op.CreatedFrame, op.Landed, op.Lost, op.Released, static_cast<int>(op.Members.size()) - aboard,
 				aboard, op.Joined, op.Trips, op.FailedTrips, op.TransportsTaken, op.TransportsLost, op.Interferences, op.RouteChanges, op.Replans,
 				op.LandingMoves, op.DangerHolds, op.LandingSwitches, now);
+			NoteTransportLogOpEnd(pHouse, op, failed);
 
 			op.Members.clear();
 			op.Transports.clear();

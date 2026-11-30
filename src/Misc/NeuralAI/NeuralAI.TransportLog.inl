@@ -159,6 +159,8 @@ namespace
 		int LeftFrame { -1 };
 		int NoSeat { 0 };
 		int AtBeach { 0 };
+		// AtBeach when it joined its operation.
+		int BeachBefore { 0 };
 		int NoTransport { 0 };
 		bool WasNoSeat { false };
 		bool WasAtBeach { false };
@@ -181,6 +183,54 @@ namespace
 		std::vector<int> NoSeat {};
 		std::vector<int> AtBeach {};
 		std::vector<int> NoTransport {};
+	};
+
+	// Waits in steps of 450 frames: [0] counts those of none, [n] those over 450 (n - 1) frames and up to
+	// 450 n, and the last one all the longer ones. They add up over many matches, unlike percentiles.
+	using TransportLogSteps = std::array<int, 41>;
+
+	// The longest wait without a seat by the beach of a member of an operation: in the operation (Here) and
+	// with its earlier ones (All). Mcv*: of its MCVs (-1: none).
+	struct TransportLogOpWaits
+	{
+		NeuralOpClient Client { NeuralOpClient::Wave };
+		int Here { 0 };
+		int All { 0 };
+		int McvHere { -1 };
+		int McvAll { -1 };
+	};
+
+	// The operations of one client and end.
+	struct TransportLogOpTotals
+	{
+		int Operations { 0 };
+		int WithMcv { 0 };
+		TransportLogSteps Here {};
+		TransportLogSteps All {};
+		TransportLogSteps McvHere {};
+		TransportLogSteps McvAll {};
+	};
+
+	// The transport types scored in one sample of the fleet, of those that could serve an operation
+	// without a transport for OpStarvedFrames: whether one of them says to build by the rule of today
+	// and by the new ones, and whether nothing free could take a member of such an operation.
+	struct TransportLogSample
+	{
+		int Frame { -1 };
+		bool Serves { false };
+		bool NoneFree { false };
+		bool Today { false };
+		bool New { false };
+	};
+
+	// A type the house could build but for its tier (IsUnitTierAllowed), once every TransportLogSampleFrames
+	// at most: the times, and those a member without a seat, or one of a starved operation, needed it.
+	struct TransportLogTier
+	{
+		int Frame { -1 };
+		int Times { 0 };
+		int Needed { 0 };
+		int Starved { 0 };
 	};
 
 	// A carrier type no operation takes, over the samples: the most of them at once, and the samples with
@@ -228,11 +278,28 @@ namespace
 		int SummaryFrame { 0 };
 		std::map<DWORD, TransportLogMember> Members {};
 		std::map<std::pair<int, int>, TransportLogWaits> Waits {};
+		// The operations open now by Id; those that ended in this tick, and whether well (with landed
+		// members and no failure); and the totals by client and end.
+		std::map<int, TransportLogOpWaits> OpWaits {};
+		std::map<int, bool> OpEnds {};
+		std::map<std::pair<int, bool>, TransportLogOpTotals> OpTotals {};
 		// What the operations asked for at the end of the last tick: the demand of this one holds it.
 		std::array<int, 16> AskedBefore {};
 		// Transport types scored in the samples, by what the rule of today says and the new ones say
 		// (0: do not build, 1: build).
 		std::array<std::array<int, 2>, 2> Builds {};
+		// The samples of the fleet (one for the house every TransportLogSampleFrames), those with an
+		// operation without a transport for OpStarvedFrames, and of these, those with no type scored and
+		// with none that could serve it. The others by nothing free (1) or something free for each such
+		// operation (0), then as Builds.
+		int FleetSamples { 0 };
+		int StarvedSamples { 0 };
+		int StarvedNotScored { 0 };
+		int StarvedNoType { 0 };
+		std::array<std::array<std::array<int, 2>, 2>, 2> StarvedBuilds {};
+		TransportLogSample Sample {};
+		std::map<std::string, TransportLogTier> Tiers {};
+		bool Ended { false };
 		int CarrierSamples { 0 };
 		int WaitingSamples { 0 };
 		std::map<std::string, TransportLogRefused> Refused {};
@@ -527,6 +594,33 @@ namespace
 			entry.NoSeat, entry.AtBeach, entry.NoTransport, Unsorted::CurrentFrame);
 	}
 
+	void NoteTransportLogOpWait(TransportLogOpWaits& waits, const TransportLogMember& entry)
+	{
+		const int here = entry.AtBeach - entry.BeachBefore;
+		waits.Here = std::max(waits.Here, here);
+		waits.All = std::max(waits.All, entry.AtBeach);
+
+		if (entry.Kind == 0)
+		{
+			waits.McvHere = std::max(waits.McvHere, here);
+			waits.McvAll = std::max(waits.McvAll, entry.AtBeach);
+		}
+	}
+
+	void AddTransportLogStep(TransportLogSteps& steps, int frames)
+	{
+		steps[std::min(steps.size() - 1, static_cast<size_t>((std::max(0, frames) + 449) / 450))]++;
+	}
+
+	// An operation ends (endOp, before its members go): well when it landed members and did not fail.
+	void NoteTransportLogOpEnd(HouseClass* pHouse, const NeuralTransportOperation& op, bool failed)
+	{
+		auto const pLog = GetTransportLog(pHouse);
+
+		if (pLog && op.Client != NeuralOpClient::Shuttle)
+			pLog->OpEnds[op.Id] = !failed && op.Landed > 0;
+	}
+
 	// Follows every member of the operations of the house, but for the shuttles of harvesters. Frames since
 	// the last look count as that look found the member.
 	void FollowTransportLogMembers(HouseClass* pHouse, TransportLogHouse& log)
@@ -536,7 +630,7 @@ namespace
 		const int lastLook = log.LookFrame;
 		log.LookFrame = now;
 
-		if (macro.TransportOps.empty() && log.Members.empty())
+		if (macro.TransportOps.empty() && log.Members.empty() && log.OpEnds.empty())
 			return;
 
 		// Key access only.
@@ -568,10 +662,18 @@ namespace
 			entry.NoTransport += entry.WasNoTransport ? frames : 0;
 		};
 
+		auto const noteWait = [&log](const TransportLogMember& entry)
+		{
+			if (auto const itWaits = log.OpWaits.find(entry.OpId); itWaits != log.OpWaits.end())
+				NoteTransportLogOpWait(itWaits->second, entry);
+		};
+
 		for (auto const& op : macro.TransportOps)
 		{
 			if (op.Over || op.Client == NeuralOpClient::Shuttle)
 				continue;
+
+			log.OpWaits[op.Id].Client = op.Client;
 
 			for (auto const& member : op.Members)
 			{
@@ -590,7 +692,14 @@ namespace
 					addFrames(entry);
 
 				if (entry.OpId != op.Id || entry.LeftFrame >= 0)
+				{
+					// From one operation straight to another, with the wait of the last look in the old one.
+					if (entry.LeftFrame < 0)
+						noteWait(entry);
+
 					entry.Operations++;
+					entry.BeachBefore = entry.AtBeach;
+				}
 
 				entry.Client = member.Client;
 				entry.Kind = TransportLogKindOf(pType);
@@ -603,6 +712,7 @@ namespace
 				entry.WasAtBeach = entry.WasNoSeat && op.Staging != CellStruct::Empty
 					&& itFoot->second->GetMapCoords().DistanceFrom(op.Staging) <= TransportLogBeachCells;
 				entry.WasNoTransport = entry.WasNoSeat && op.Transports.empty();
+				noteWait(entry);
 			}
 		}
 
@@ -625,6 +735,7 @@ namespace
 			if (leaves)
 			{
 				addFrames(entry);
+				noteWait(entry);
 				entry.LeftFrame = now;
 			}
 
@@ -648,6 +759,31 @@ namespace
 				++it;
 			}
 		}
+
+		for (auto const& [id, well] : log.OpEnds)
+		{
+			auto const itWaits = log.OpWaits.find(id);
+
+			if (itWaits == log.OpWaits.end())
+				continue;
+
+			auto const& waits = itWaits->second;
+			auto& totals = log.OpTotals[{ static_cast<int>(waits.Client), well }];
+			totals.Operations++;
+			AddTransportLogStep(totals.Here, waits.Here);
+			AddTransportLogStep(totals.All, waits.All);
+
+			if (waits.McvHere >= 0)
+			{
+				totals.WithMcv++;
+				AddTransportLogStep(totals.McvHere, waits.McvHere);
+				AddTransportLogStep(totals.McvAll, waits.McvAll);
+			}
+
+			log.OpWaits.erase(itWaits);
+		}
+
+		log.OpEnds.clear();
 	}
 
 	// The carriers no operation takes, and what the armed ones do, against the members with no seat.
@@ -866,6 +1002,69 @@ namespace
 		return static_cast<int>(berths.size());
 	}
 
+	// Whether the house could build one of this type that takes a member without a seat of this operation
+	// across: it comes to the beach from its factory, makes the crossing and has room for the member.
+	bool CouldTransportLogTypeServe(HouseClass* pHouse, const TechnoTypeClass* pType, int seats, int sizeLimit,
+		const TransportLogOperation& operation)
+	{
+		auto const& op = *operation.Op;
+		auto const pAirType = abstract_cast<const AircraftTypeClass*>(pType);
+
+		return CanTransportTypeLink(pType, op.Staging, op.Landing) && CanTransportTypeComeTo(pHouse, pType, op.Staging)
+			&& std::any_of(operation.Waiting.begin(), operation.Waiting.end(), [&](FootClass* pMember)
+				{
+					auto const pMemberType = pMember->GetTechnoType();
+
+					if (pAirType && pAirType->Carryall)
+						return CarryallTypeCanLiftType(pType, pMemberType);
+
+					const int size = std::max(1, static_cast<int>(pMemberType->Size));
+
+					return size <= sizeLimit && size <= seats;
+				});
+	}
+
+	// A vehicle type the house could build now, but for its tier (the pick of the vehicles): a transport it
+	// holds back, and whether someone without a seat could use it.
+	void NoteTransportLogTier(HouseClass* pHouse, const UnitTypeClass* pType)
+	{
+		auto const pLog = GetTransportLog(pHouse);
+
+		if (!pLog || !pType)
+			return;
+
+		const TransportLogTimer timer { *pLog };
+		auto const& facts = TransportLogTypeOf(pType);
+
+		if (!facts.Carrier || !facts.Crosses)
+			return;
+
+		const int now = Unsorted::CurrentFrame;
+		auto& tier = pLog->Tiers[pType->ID];
+
+		if (tier.Frame >= 0 && now - tier.Frame < TransportLogSampleFrames)
+			return;
+
+		const TransportLogView view = LookAtTransports(pHouse);
+		bool needed = false;
+		bool starved = false;
+
+		for (auto const& operation : view.Operations)
+		{
+			if ((!needed || (operation.Starved && !starved))
+				&& CouldTransportLogTypeServe(pHouse, pType, pType->Passengers, static_cast<int>(pType->SizeLimit), operation))
+			{
+				needed = true;
+				starved = starved || operation.Starved;
+			}
+		}
+
+		tier.Frame = now;
+		tier.Times++;
+		tier.Needed += needed ? 1 : 0;
+		tier.Starved += starved ? 1 : 0;
+	}
+
 	// What the score of a transport type worked out (scoreFerryTransport).
 	struct TransportLogScore
 	{
@@ -908,24 +1107,10 @@ namespace
 			: loads;
 		const int wantedBySeats = std::max(1, std::min((score.Demand + loads - 1) / loads + 10,
 			(score.Demand + richLoads - 1) / richLoads));
-		auto const pCandidateAir = abstract_cast<const AircraftTypeClass*>(pCandidate);
 
 		auto const couldServe = [&](const TransportLogOperation& operation)
 		{
-			auto const& op = *operation.Op;
-
-			return CanTransportTypeLink(pCandidate, op.Staging, op.Landing) && CanTransportTypeComeTo(pHouse, pCandidate, op.Staging)
-				&& std::any_of(operation.Waiting.begin(), operation.Waiting.end(), [&](FootClass* pMember)
-					{
-						auto const pMemberType = pMember->GetTechnoType();
-
-						if (pCandidateAir && pCandidateAir->Carryall)
-							return CarryallTypeCanLiftType(pCandidate, pMemberType);
-
-						const int size = std::max(1, static_cast<int>(pMemberType->Size));
-
-						return size <= score.SizeLimit && size <= score.Seats;
-					});
+			return CouldTransportLogTypeServe(pHouse, pCandidate, score.Seats, score.SizeLimit, operation);
 		};
 
 		int neededOneByOne = 0;
@@ -1019,6 +1204,21 @@ namespace
 		const bool buildsNew = score.Owned < wantedNew && !idleHoldsNew;
 		pLog->Builds[buildsToday ? 1 : 0][buildsNew ? 1 : 0]++;
 
+		if (pLog->Sample.Frame != now)
+		{
+			pLog->Sample = TransportLogSample {};
+			pLog->Sample.Frame = now;
+		}
+
+		if (starvedServed > 0)
+		{
+			auto& sample = pLog->Sample;
+			sample.Serves = true;
+			sample.NoneFree = sample.NoneFree || starvedServed > starvedWithFree;
+			sample.Today = sample.Today || buildsToday;
+			sample.New = sample.New || buildsNew;
+		}
+
 		// Every time the answers differ, and every fifth sample.
 		if (pLog->FleetLines >= TransportLogFleetLines || (buildsToday == buildsNew && !IsAITickWindow(5 * TransportLogSampleFrames, 0)))
 			return;
@@ -1031,6 +1231,40 @@ namespace
 			score.Capacity, score.Idle, score.Money, macro.BankIncomeRate, score.Wanted, score.FarShort ? 1 : 0, buildsToday ? 1 : 0,
 			wantedBySeats, wantedByOperation, starved, starvedServed, starvedWithFree, neededOneByOne, missing, lost, score.Penalty,
 			wantedNew, idleThatServe, farShortNew ? 1 : 0, buildsNew ? 1 : 0, now);
+	}
+
+	// Counts a sample of the fleet when its tick is over, in the same ticks as the DIAG line. An operation
+	// with members without a seat and without a transport for OpStarvedFrames makes it a starved one.
+	void CountTransportLogSample(HouseClass* pHouse, TransportLogHouse& log)
+	{
+		if (!IsAITickWindow(TransportLogSampleFrames, 0))
+			return;
+
+		auto const& macro = GetMacroState(pHouse);
+		const int now = Unsorted::CurrentFrame;
+		log.FleetSamples++;
+
+		const bool starved = std::any_of(macro.TransportOps.begin(), macro.TransportOps.end(),
+			[now](const NeuralTransportOperation& op)
+			{
+				return !op.Over && op.Client != NeuralOpClient::Shuttle && op.Staging != CellStruct::Empty
+					&& op.Landing != CellStruct::Empty && op.Transports.empty() && now - op.LastTransportFrame >= OpStarvedFrames
+					&& std::any_of(op.Members.begin(), op.Members.end(), [](const NeuralOpMember& member)
+						{ return !member.Aboard && !member.Transport && member.Work == NeuralShuttleWork::None; });
+			});
+
+		if (!starved)
+			return;
+
+		auto const& sample = log.Sample;
+		log.StarvedSamples++;
+
+		if (sample.Frame != now)
+			log.StarvedNotScored++;
+		else if (!sample.Serves)
+			log.StarvedNoType++;
+		else
+			log.StarvedBuilds[sample.NoneFree ? 1 : 0][sample.Today ? 1 : 0][sample.New ? 1 : 0]++;
 	}
 
 	// Where a unit heads, as UpdateStuckUnits reads it (Empty: nowhere).
@@ -1208,10 +1442,26 @@ namespace
 		return text;
 	}
 
-	// The totals of the match so far.
-	void LogTransportLogSummary(HouseClass* pHouse, TransportLogHouse& log)
+	std::string DescribeTransportLogSteps(const TransportLogSteps& steps)
 	{
-		const int house = pHouse->ArrayIndex;
+		std::string list;
+
+		for (size_t i = 0; i < steps.size(); ++i)
+		{
+			if (steps[i] == 0)
+				continue;
+
+			char item[32];
+			std::snprintf(item, sizeof(item), " %d:%d", static_cast<int>(i), steps[i]);
+			AddToTransportLogList(list, item);
+		}
+
+		return list.empty() ? " none" : list;
+	}
+
+	// The totals of the match so far.
+	void LogTransportLogSummary(int house, TransportLogHouse& log)
+	{
 		const int now = Unsorted::CurrentFrame;
 		// Members in operations now, and of those, the ones that have waited over 1800 frames by the beach.
 		std::map<std::pair<int, int>, std::pair<int, int>> open;
@@ -1243,6 +1493,34 @@ namespace
 				waits.Outcomes[1], waits.Outcomes[2], DescribeTransportLogWaits(waits.NoSeat).c_str(),
 				DescribeTransportLogWaits(waits.AtBeach).c_str(), DescribeTransportLogWaits(waits.NoTransport).c_str(), still.first,
 				still.second, now);
+		}
+
+		for (auto const& [key, totals] : log.OpTotals)
+		{
+			const int client = key.first;
+			const int opened = static_cast<int>(std::count_if(log.OpWaits.begin(), log.OpWaits.end(),
+				[client](const auto& entry) { return static_cast<int>(entry.second.Client) == client; }));
+
+			Debug::Log("[NeuralAI] House %d transport log (TEMP) operation waits, %s that ended %s: %d, %d of them with MCVs, %d open now; "
+				"longest wait without a seat by the beach, in steps of 450 frames (step:operations): in the operation%s; with the "
+				"earlier ones%s; of the MCVs, in the operation%s; with the earlier ones%s; frame %d.\n", house,
+				OpClientName(static_cast<NeuralOpClient>(client)), key.second ? "well" : "badly", totals.Operations, totals.WithMcv,
+				opened, DescribeTransportLogSteps(totals.Here).c_str(), DescribeTransportLogSteps(totals.All).c_str(),
+				DescribeTransportLogSteps(totals.McvHere).c_str(), DescribeTransportLogSteps(totals.McvAll).c_str(), now);
+		}
+
+		auto const& noneFree = log.StarvedBuilds[1];
+		auto const& withFree = log.StarvedBuilds[0];
+		Debug::Log("[NeuralAI] House %d transport log (TEMP) starved samples: %d of %d; no type scored %d, none that could serve %d; "
+			"nothing free: both build %d, only today %d, only the new rules %d, neither %d; with a free one: both build %d, only today %d, "
+			"only the new rules %d, neither %d, frame %d.\n", house, log.StarvedSamples, log.FleetSamples, log.StarvedNotScored,
+			log.StarvedNoType, noneFree[1][1], noneFree[1][0], noneFree[0][1], noneFree[0][0], withFree[1][1], withFree[1][0],
+			withFree[0][1], withFree[0][0], now);
+
+		for (auto const& [type, tier] : log.Tiers)
+		{
+			Debug::Log("[NeuralAI] House %d transport log (TEMP) held by the tier, %s: %d times, needed by a member without a seat in %d, "
+				"by a starved operation in %d, frame %d.\n", house, type.c_str(), tier.Times, tier.Needed, tier.Starved, now);
 		}
 
 		Debug::Log("[NeuralAI] House %d transport log (TEMP) fleet totals: both build %d, only today %d, only the new rules %d, neither %d, "
@@ -1299,6 +1577,25 @@ namespace
 		std::erase_if(log.Spots, [now](const auto& entry) { return now - entry.second.SeenFrame > 2 * TransportLogSpotFrames; });
 	}
 
+	// The totals of every house when the match is over, once: those since the last ones would be lost. A
+	// house out of the match has no ticks, but keeps its totals.
+	void LogTransportLogAtEnd()
+	{
+		if (!NeuralAI::HeadlessMode)
+			return;
+
+		for (size_t i = 0; i < TransportLogHouses.size(); ++i)
+		{
+			auto& log = TransportLogHouses[i];
+
+			if (log.MatchSerial != NeuralMatchSerial || log.Ticks == 0 || log.Ended)
+				continue;
+
+			log.Ended = true;
+			LogTransportLogSummary(static_cast<int>(i), log);
+		}
+	}
+
 	// Looks at the house when its AI tick begins and when it is over.
 	struct TransportLogTick
 	{
@@ -1331,11 +1628,12 @@ namespace
 				const TransportLogTimer timer { *pLog };
 				const int now = Unsorted::CurrentFrame;
 				FollowTransportLogSpots(this->House, *pLog, true);
+				CountTransportLogSample(this->House, *pLog);
 
 				if (now - pLog->SummaryFrame >= TransportLogSummaryFrames)
 				{
 					pLog->SummaryFrame = now;
-					LogTransportLogSummary(this->House, *pLog);
+					LogTransportLogSummary(this->House->ArrayIndex, *pLog);
 				}
 			}
 
