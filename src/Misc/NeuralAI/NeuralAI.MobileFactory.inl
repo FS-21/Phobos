@@ -293,16 +293,53 @@ namespace
 		return static_cast<int>(MapClass::Instance.LevelAndPassability[index].CellPassability);
 	}
 
+	// TEMP diagnostic: whether a deployer that does not get to its site is under EMP, deactivated or held
+	// for a carryall. Two Nanocores of match #25821 were on Mission::Sleep, one of them while a carryall
+	// was coming for it. The hold keeps the orders of the other rules off it while "waits" is 1, under the
+	// same conditions as in IsAwaitingAirlift. That one is not called, as it drops the holds that ran out:
+	// this only reads.
+	std::string DescribeDeployerHold(UnitClass* pUnit)
+	{
+		if (!pUnit)
+			return {};
+
+		char part[256];
+		std::snprintf(part, sizeof(part), "EMP %d (%d frames left), deactivated %d", pUnit->IsUnderEMP() ? 1 : 0,
+			static_cast<int>(pUnit->EMPLockRemaining), pUnit->Deactivated ? 1 : 0);
+		std::string text { part };
+		auto const itHold = AirliftCargoHolds.find(pUnit->UniqueID);
+
+		if (itHold == AirliftCargoHolds.end())
+			return text + ", no carryall hold";
+
+		auto const itJob = AirliftJobs.find(itHold->second);
+
+		if (itJob == AirliftJobs.end())
+		{
+			std::snprintf(part, sizeof(part), ", held for carryall %u with no job", itHold->second);
+			return text + part;
+		}
+
+		auto const& job = itJob->second;
+		const int now = Unsorted::CurrentFrame;
+		const int age = job.OrderFrame >= 0 ? now - job.OrderFrame : -1;
+		const bool waits = job.CargoID == pUnit->UniqueID && !job.Lifted && age >= 0 && age <= CarryallPickupTimeoutFrames;
+		std::snprintf(part, sizeof(part), ", held for carryall %u (waits %d, its cargo %u, kind %d, drop (%d,%d), job %d frames old, "
+			"pickup order %d frames ago, lifted %d, retries %d)",
+			itHold->second, waits ? 1 : 0, job.CargoID, static_cast<int>(job.Kind), job.Drop.X, job.Drop.Y,
+			job.Frame >= 0 ? now - job.Frame : -1, age, job.Lifted ? 1 : 0, job.Retries);
+
+		return text + part;
+	}
+
 	// TEMP diagnostic (user, 2026-11-30: «Registrar y probar reglas»): why a deployer does not get to its
 	// site. The path finder answers "no path", with no line in the log, when the zones of the unit and of
 	// the goal differ (AStarClass::Find_Path, 0x42CB2A), and the five cells where four Nanocores (Crusher=yes,
 	// MovementZone=Amphibious) stalled again and again in 53 match logs have a crushable fence in the map
 	// files. Its type's movement rules, its cell, the eight around it clockwise from the north (zone/class),
 	// the site (its zone as our rules ask it and as the path finder does, by the bridge flag of the cell), its
-	// orders, whether it is held for a carryall or under EMP (two Nanocores of match #25821 were on
-	// Mission::Sleep, one of them while a carryall was coming for it) and the answer of its last route plan.
-	// It only reads: no route or path is searched here, and IsAwaitingAirlift is not called, as it drops
-	// the holds that ran out.
+	// orders, what may hold it (DescribeDeployerHold) and the answer of its last route plan. It only reads:
+	// no route or path is searched here.
 	std::string DescribeDeployerStall(UnitClass* pUnit, const CellStruct& site, int routeAnswer, int routeFrame)
 	{
 		if (!pUnit || !pUnit->Type)
@@ -378,32 +415,8 @@ namespace
 			}
 		}
 
-		std::snprintf(part, sizeof(part), "; EMP %d (%d frames left), deactivated %d", pUnit->IsUnderEMP() ? 1 : 0,
-			static_cast<int>(pUnit->EMPLockRemaining), pUnit->Deactivated ? 1 : 0);
-		text += part;
-
-		// The hold keeps the orders of the other rules off it while the same conditions as in
-		// IsAwaitingAirlift are met ("waits" below).
-		if (auto const itHold = AirliftCargoHolds.find(pUnit->UniqueID); itHold == AirliftCargoHolds.end())
-		{
-			text += ", no carryall hold";
-		}
-		else if (auto const itJob = AirliftJobs.find(itHold->second); itJob == AirliftJobs.end())
-		{
-			std::snprintf(part, sizeof(part), ", held for carryall %u with no job", itHold->second);
-			text += part;
-		}
-		else
-		{
-			auto const& job = itJob->second;
-			const int age = job.OrderFrame >= 0 ? now - job.OrderFrame : -1;
-			const bool waits = job.CargoID == pUnit->UniqueID && !job.Lifted && age >= 0 && age <= CarryallPickupTimeoutFrames;
-			std::snprintf(part, sizeof(part), ", held for carryall %u (waits %d, its cargo %u, kind %d, drop (%d,%d), job %d frames old, "
-				"pickup order %d frames ago, lifted %d, retries %d)",
-				itHold->second, waits ? 1 : 0, job.CargoID, static_cast<int>(job.Kind), job.Drop.X, job.Drop.Y,
-				job.Frame >= 0 ? now - job.Frame : -1, age, job.Lifted ? 1 : 0, job.Retries);
-			text += part;
-		}
+		text += "; ";
+		text += DescribeDeployerHold(pUnit);
 
 		const char* const answer = routeAnswer == 0 ? "a route"
 			: (routeAnswer == 1 ? "the site on another zone" : (routeAnswer == 2 ? "no route" : "none asked"));

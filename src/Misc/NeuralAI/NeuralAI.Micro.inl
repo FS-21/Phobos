@@ -2754,10 +2754,10 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			if (deployerLog())
 			{
 				Debug::Log("[NeuralAI] House %d deployer not moving: %s %u (%s) at (%d,%d) for %d frames, site (%d,%d) %d cells away, mission %d, "
-					"around it %s, frame %d.\n",
+					"around it %s; %s, frame %d.\n",
 					pHouse->ArrayIndex, pType->ID, pUnit->UniqueID, buildingName, here.X, here.Y, now - order.LastCellFrame,
 					order.Site.X, order.Site.Y, static_cast<int>(siteDist), static_cast<int>(pUnit->CurrentMission),
-					DescribeCellsAround(pUnit, here).c_str(), now);
+					DescribeCellsAround(pUnit, here).c_str(), DescribeDeployerHold(pUnit).c_str(), now);
 			}
 
 			order.FailedSites.push_back(order.Site);
