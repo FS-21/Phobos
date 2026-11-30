@@ -95,8 +95,67 @@ namespace
 		int PickFrame { -100000 };
 		int PickSamples { 0 };
 		int PickOverRefinery { 0 };
-		int SlotSamples { 0 };
-		int SlotThereOthersWait { 0 };
+		// The chances of a case and how often it came up in them. "There" is an enemy's landmass.
+		// Vehicles made with a usable factory of theirs there and another elsewhere; those of them that came
+		// out there. The last entry is for the carriers of the shipyards.
+		std::array<int, static_cast<size_t>(BeachheadLogUnit::Count) + 1> Choice {};
+		std::array<int, static_cast<size_t>(BeachheadLogUnit::Count) + 1> ChoiceThere {};
+		// The product under way (0 vehicles, 1 infantry, 2 ships), the factory that holds it and whether it
+		// was counted as one with both choices. Then the counts of each queue.
+		std::array<DWORD, 3> ProductID {};
+		std::array<DWORD, 3> HolderID {};
+		std::array<bool, 3> HolderThere {};
+		std::array<bool, 3> ProductCounted {};
+		std::array<int, 3> ProductChoices {};
+		std::array<int, 3> ProductMoves {};
+		std::array<int, 3> ProductMovesThere {};
+		// The remote yards that want a refinery in the building pick of SlotFrame, in its order.
+		std::vector<CellStruct> SlotYards {};
+		int SlotFrame { -1 };
+		int SlotChoices { 0 };
+		int SlotChoicesThere { 0 };
+		// 0 refinery, 1 war factory, 2 barracks (as BeachheadLogBuilding): whether the first base ever had
+		// one, how many were placed with none left there and a building of ours on enemy land, and those
+		// that went to enemy land.
+		std::array<bool, 3> HomeHad {};
+		std::array<int, 3> HomeLost {};
+		std::array<int, 3> HomeLostThere {};
+		// The gates an MCV type goes through before its score.
+		int GateFrame { -100000 };
+		int GateSamples { 0 };
+		int GateCrossing { 0 };
+		int SizeOnly { 0 };
+		int SizeOnlyBuildings { 0 };
+		int SizeOnlyUnits { 0 };
+		int SizeChances { 0 };
+		int SizeThere { 0 };
+		int CapChances { 0 };
+		int CapThere { 0 };
+		// The yards there at the last tick, and the last one destroyed.
+		std::vector<DWORD> YardsThere {};
+		int YardLostFrame { -100000 };
+		int LostThereFrame { -1 };
+		bool LostThereHeldNoted { true };
+		int LostThere { 0 };
+		int LostThereHeld { 0 };
+		// Deployers asked for, and those a group could take: the goal a hub or none, and for a factory
+		// another one of its kind standing.
+		int FactoryRequests { 0 };
+		int FactoryRequestsFree { 0 };
+		int DefenseRequests { 0 };
+		int DefenseRequestsFree { 0 };
+		// The start conditions of a group (escort and seats apart), then the time it would gather for.
+		int StartSamples { 0 };
+		int StartRun { 0 };
+		int StartRunMost { 0 };
+		int GatherSince { -1 };
+		bool GatherNeedsDefense { false };
+		bool GatherHasFactory { false };
+		bool GatherHasDefense { false };
+		int Gathers { 0 };
+		int GathersWithPieces { 0 };
+		int GathersOutOfTime { 0 };
+		int GathersCancelled { 0 };
 		// Deployer types the house could ask for at the last look (-1: none yet).
 		int PieceDefenses { -1 };
 		int PieceFactories { -1 };
@@ -349,6 +408,141 @@ namespace
 			Unsorted::CurrentFrame);
 	}
 
+	// Whether a usable factory that may build the product stands on an enemy's landmass (first) and
+	// elsewhere (second). Elsewhere may be any land of ours, near the place the product is for or not.
+	std::pair<bool, bool> FindBeachheadLogChoice(HouseClass* pHouse, AbstractType kind, bool naval, const TechnoTypeClass* pProduct,
+		int homeZone, const std::vector<BeachheadLogEnemy>& enemies)
+	{
+		std::pair<bool, bool> choice { false, false };
+
+		if (enemies.empty())
+			return choice;
+
+		auto const pProductExt = TechnoTypeExt::Fetch(pProduct);
+
+		for (auto const pBld : pHouse->Buildings)
+		{
+			if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || pBld->Type->Factory != kind || pBld->Type->Naval != naval
+				|| pBld->IsUnderEMP() || pBld->Deactivated || pBld->CurrentMission == Mission::Selling
+				|| pBld->QueuedMission == Mission::Selling || pBld->CurrentMission == Mission::Construction)
+			{
+				continue;
+			}
+
+			if (pProductExt && !pProductExt->BuiltAt.empty()
+				&& std::find(pProductExt->BuiltAt.begin(), pProductExt->BuiltAt.end(), pBld->Type) == pProductExt->BuiltAt.end())
+			{
+				continue;
+			}
+
+			if (IsBeachheadLogBuildingThere(pHouse, pBld, homeZone, enemies))
+				choice.first = true;
+			else
+				choice.second = true;
+		}
+
+		return choice;
+	}
+
+	// The product under way of each queue, looked at once an AI tick: whether a usable factory stands
+	// there and another elsewhere while it is made (once a product), and whether the factory that holds
+	// it changed, whichever rule did it. A move there and back within a tick is not seen.
+	void UpdateBeachheadLogProducts(HouseClass* pHouse, BeachheadLogState& log, const std::vector<BeachheadLogEnemy>& enemies, int homeZone)
+	{
+		std::array<BuildingClass*, 3> holders {};
+
+		for (auto const pBld : pHouse->Buildings)
+		{
+			if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Factory || !pBld->Factory->Object
+				|| (pBld->Type->Factory != AbstractType::UnitType && pBld->Type->Factory != AbstractType::InfantryType))
+			{
+				continue;
+			}
+
+			const size_t kind = pBld->Type->Factory == AbstractType::InfantryType ? 1 : (pBld->Type->Naval ? 2 : 0);
+
+			if (!holders[kind])
+				holders[kind] = pBld;
+		}
+
+		for (size_t kind = 0; kind < holders.size(); ++kind)
+		{
+			auto const pHolder = holders[kind];
+
+			if (!pHolder)
+			{
+				log.ProductID[kind] = 0;
+				continue;
+			}
+
+			auto const pProduct = pHolder->Factory->Object;
+			auto const pProductType = pProduct->GetTechnoType();
+			const bool isThere = IsBeachheadLogBuildingThere(pHouse, pHolder, homeZone, enemies);
+			const bool isNew = log.ProductID[kind] != pProduct->UniqueID;
+
+			if (isNew)
+				log.ProductCounted[kind] = false;
+
+			if (!log.ProductCounted[kind] && pProductType)
+			{
+				auto const choice = FindBeachheadLogChoice(pHouse, pHolder->Type->Factory, pHolder->Type->Naval, pProductType, homeZone, enemies);
+
+				if (choice.first && choice.second)
+				{
+					log.ProductCounted[kind] = true;
+					log.ProductChoices[kind]++;
+				}
+			}
+
+			if (!isNew && log.HolderID[kind] != pHolder->UniqueID)
+			{
+				log.ProductMoves[kind]++;
+				log.ProductMovesThere[kind] += (isThere && !log.HolderThere[kind]) ? 1 : 0;
+			}
+
+			log.ProductID[kind] = pProduct->UniqueID;
+			log.HolderID[kind] = pHolder->UniqueID;
+			log.HolderThere[kind] = isThere;
+		}
+	}
+
+	// A yard of ours on an enemy's landmass that was destroyed (its loss is the one that holds expansion
+	// MCVs back, ConYardLostFrame). A yard missing for another reason since the last tick, with another
+	// one destroyed in that tick, counts too.
+	void UpdateBeachheadLogYards(HouseClass* pHouse, BeachheadLogState& log, const std::vector<BeachheadLogEnemy>& enemies, int homeZone)
+	{
+		const int lostFrame = GetMacroState(pHouse).ConYardLostFrame;
+
+		if (lostFrame != log.YardLostFrame)
+		{
+			log.YardLostFrame = lostFrame;
+
+			const bool lostThere = std::any_of(log.YardsThere.begin(), log.YardsThere.end(), [pHouse](DWORD uid)
+				{
+					return std::none_of(pHouse->Buildings.begin(), pHouse->Buildings.end(), [uid](BuildingClass* pBld)
+						{ return pBld && pBld->UniqueID == uid && pBld->IsAlive && !pBld->InLimbo; });
+				});
+
+			if (lostThere)
+			{
+				log.LostThereFrame = lostFrame;
+				log.LostThereHeldNoted = false;
+				log.LostThere++;
+			}
+		}
+
+		log.YardsThere.clear();
+
+		for (auto const pBld : pHouse->Buildings)
+		{
+			if (pBld && pBld->IsAlive && !pBld->InLimbo && pBld->Type && pBld->Type->ConstructionYard
+				&& IsBeachheadLogBuildingThere(pHouse, pBld, homeZone, enemies))
+			{
+				log.YardsThere.push_back(pBld->UniqueID);
+			}
+		}
+	}
+
 	// A vehicle came out of a factory (the engine has already sent it out): what it is and whether that
 	// factory stands on an enemy's landmass.
 	void LogBeachheadProduced(HouseClass* pHouse, TechnoClass* pTechno)
@@ -397,8 +591,19 @@ namespace
 
 		auto const enemies = CollectBeachheadLogEnemies(pHouse);
 		const int homeZone = BeachheadLogHomeZone(*pLog);
+		const bool isThere = IsBeachheadLogBuildingThere(pHouse, pFactory, homeZone, enemies);
+		auto const choice = FindBeachheadLogChoice(pHouse, AbstractType::UnitType, naval, pUnit->Type, homeZone, enemies);
 
-		if (!IsBeachheadLogBuildingThere(pHouse, pFactory, homeZone, enemies))
+		if (choice.first && choice.second)
+		{
+			const size_t slot = (naval && kind == BeachheadLogUnit::Carrier)
+				? static_cast<size_t>(BeachheadLogUnit::Count)
+				: static_cast<size_t>(kind);
+			pLog->Choice[slot]++;
+			pLog->ChoiceThere[slot] += isThere ? 1 : 0;
+		}
+
+		if (!isThere)
 			return;
 
 		pLog->MadeThere[static_cast<size_t>(kind)]++;
@@ -514,7 +719,37 @@ namespace
 		auto const enemies = CollectBeachheadLogEnemies(pHouse);
 		const int homeZone = BeachheadLogHomeZone(*pLog);
 
-		if (enemies.empty() || !IsBeachheadLogLand(BeachheadLogLandOf(pHouse, cell, pType->Naval, false), homeZone, enemies))
+		const bool goesThere = !enemies.empty()
+			&& IsBeachheadLogLand(BeachheadLogLandOf(pHouse, cell, pType->Naval, false), homeZone, enemies);
+
+		// The first base had this kind of building and has none left: where the new one goes.
+		if (const size_t core = static_cast<size_t>(kind); core < pLog->HomeHad.size())
+		{
+			bool atHome = false;
+			bool baseThere = false;
+
+			for (auto const pBld : pHouse->Buildings)
+			{
+				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type)
+					continue;
+
+				atHome = atHome || (BeachheadLogBuildingOf(pBld->Type) == kind
+					&& pBld->GetMapCoords().DistanceFrom(pLog->HomeCell) <= BeachheadLogHomeCells);
+				baseThere = baseThere || IsBeachheadLogBuildingThere(pHouse, pBld, homeZone, enemies);
+			}
+
+			if (atHome)
+			{
+				pLog->HomeHad[core] = true;
+			}
+			else if (pLog->HomeHad[core] && baseThere)
+			{
+				pLog->HomeLost[core]++;
+				pLog->HomeLostThere[core] += goesThere ? 1 : 0;
+			}
+		}
+
+		if (!goesThere)
 			return;
 
 		pLog->PlacedThere[static_cast<size_t>(kind)]++;
@@ -569,8 +804,8 @@ namespace
 	// The scored building pick every BeachheadLogPickFrames: a land war factory or a barracks that beat
 	// the best refinery while a base of ours on another land, with a known enemy there, lacks one of them
 	// (factoriesWanted), and whether the yard that holds the new refinery slot (slotYard, Empty: none)
-	// stands on such land while another yard has no refinery near. The scored pick may not be the final
-	// one, the factory may be wanted elsewhere, and a yard without a refinery may have no field.
+	// stands on such land while a yard elsewhere wants one too (NoteBeachheadSlotYard). The scored pick
+	// may not be the final one and the factory may be wanted elsewhere.
 	void LogBeachheadPick(HouseClass* pHouse, int pickIdx, int pickScore, int refineryIdx, int refineryScore, bool factoriesWanted,
 		const CellStruct& slotYard)
 	{
@@ -598,50 +833,191 @@ namespace
 		}
 
 		bool slotThere = false;
-		int othersWithout = 0;
+		int wantingThere = 0;
+		int wantingElsewhere = 0;
 
-		if (slotYard != CellStruct::Empty)
+		if (slotYard != CellStruct::Empty && pLog->SlotFrame == now)
 		{
 			auto const enemies = CollectBeachheadLogEnemies(pHouse);
 			const int homeZone = BeachheadLogHomeZone(*pLog);
 			slotThere = IsBeachheadLogLand(BeachheadLogLandOf(pHouse, slotYard, false, false), homeZone, enemies);
-			pLog->SlotSamples++;
 
-			if (slotThere)
+			for (auto const& yardCell : pLog->SlotYards)
 			{
-				for (auto const pYard : pHouse->Buildings)
-				{
-					if (!pYard || !pYard->IsAlive || pYard->InLimbo || !pYard->Type || !pYard->Type->ConstructionYard
-						|| IsBeachheadLogBuildingThere(pHouse, pYard, homeZone, enemies))
-					{
-						continue;
-					}
+				if (IsBeachheadLogLand(BeachheadLogLandOf(pHouse, yardCell, false, false), homeZone, enemies))
+					wantingThere++;
+				else
+					wantingElsewhere++;
+			}
 
-					const CellStruct yardCell = pYard->GetMapCoords();
-					const int yardZone = ObjectZone(pYard, MovementZone::Normal);
-					const bool hasOne = std::any_of(pHouse->Buildings.begin(), pHouse->Buildings.end(), [yardZone, &yardCell](BuildingClass* pBld)
-						{
-							return pBld && pBld->IsAlive && !pBld->InLimbo && pBld->Type
-								&& BeachheadLogBuildingOf(pBld->Type) == BeachheadLogBuilding::Refinery
-								&& pBld->GetMapCoords().DistanceFrom(yardCell) <= BeachheadLogYardCells
-								&& ObjectZone(pBld, MovementZone::Normal) == yardZone;
-						});
-
-					othersWithout += hasOne ? 0 : 1;
-				}
-
-				pLog->SlotThereOthersWait += othersWithout > 0 ? 1 : 0;
+			if (wantingThere > 0 && wantingElsewhere > 0)
+			{
+				pLog->SlotChoices++;
+				pLog->SlotChoicesThere += slotThere ? 1 : 0;
 			}
 		}
 
-		if ((!overRefinery && othersWithout == 0) || pLog->PickLines >= BeachheadLogPickLines)
+		const bool slotTaken = slotThere && wantingElsewhere > 0;
+
+		if ((!overRefinery && !slotTaken) || pLog->PickLines >= BeachheadLogPickLines)
 			return;
 
 		pLog->PickLines++;
 		Debug::Log("[NeuralAI] House %d beachhead log (TEMP): factories wanted on other land %d, scored pick %s (%d), best refinery %s (%d); "
-			"refinery slot yard (%d,%d) on enemy land %d, %d yards elsewhere with no refinery near, frame %d.\n",
+			"refinery slot yard (%d,%d) on enemy land %d, remote yards that want a refinery there %d, elsewhere %d, frame %d.\n",
 			pHouse->ArrayIndex, factoriesWanted ? 1 : 0, pPick ? pPick->ID : "none", pPick ? pickScore : 0, pRefinery ? pRefinery->ID : "none",
-			pRefinery ? refineryScore : 0, slotYard.X, slotYard.Y, slotThere ? 1 : 0, othersWithout, now);
+			pRefinery ? refineryScore : 0, slotYard.X, slotYard.Y, slotThere ? 1 : 0, wantingThere, wantingElsewhere, now);
+	}
+
+	// A remote yard that wants a refinery in this building pick, by the rule's own test. The first one
+	// holds the new refinery slot.
+	void NoteBeachheadSlotYard(HouseClass* pHouse, const CellStruct& yardCell)
+	{
+		auto const pLog = GetBeachheadLog(pHouse);
+
+		if (!pLog)
+			return;
+
+		if (pLog->SlotFrame != Unsorted::CurrentFrame)
+		{
+			pLog->SlotFrame = Unsorted::CurrentFrame;
+			pLog->SlotYards.clear();
+		}
+
+		pLog->SlotYards.push_back(yardCell);
+	}
+
+	// A deployer the building pick just asked for, and whether a beachhead group could take it: its goal
+	// a hub or none, and for a factory another one of its kind standing. A unit with no request (packed
+	// from a building) is not seen here.
+	void NoteBeachheadRequest(HouseClass* pHouse, const BuildingTypeClass* pType, NeuralPlacementGoalKind goalKind)
+	{
+		auto const pLog = pType ? GetBeachheadLog(pHouse) : nullptr;
+
+		if (!pLog)
+			return;
+
+		const BeachheadLogBuilding kind = BeachheadLogBuildingOf(pType);
+		const bool isFactory = kind == BeachheadLogBuilding::WarFactory || kind == BeachheadLogBuilding::Barracks;
+
+		if (!isFactory && kind != BeachheadLogBuilding::Defense)
+			return;
+
+		const bool isFree = (goalKind == NeuralPlacementGoalKind::None || goalKind == NeuralPlacementGoalKind::Hub)
+			&& (!isFactory || std::any_of(pHouse->Buildings.begin(), pHouse->Buildings.end(), [kind](BuildingClass* pBld)
+				{ return pBld && pBld->IsAlive && !pBld->InLimbo && pBld->Type && BeachheadLogBuildingOf(pBld->Type) == kind; }));
+
+		if (isFactory)
+		{
+			pLog->FactoryRequests++;
+			pLog->FactoryRequestsFree += isFree ? 1 : 0;
+		}
+		else
+		{
+			pLog->DefenseRequests++;
+			pLog->DefenseRequestsFree += isFree ? 1 : 0;
+		}
+
+		// The first one in time is enough, whatever comes later.
+		if (isFree && pLog->GatherSince >= 0 && Unsorted::CurrentFrame - pLog->GatherSince <= BeachheadLogGatherFrames)
+			(isFactory ? pLog->GatherHasFactory : pLog->GatherHasDefense) = true;
+	}
+
+	// The gates an MCV type goes through before its score, as the vehicle pick has them.
+	struct BeachheadLogMcvGates
+	{
+		bool Packed { false };
+		bool BankWantsYard { false };
+		bool LowScores { false };
+		int MaxYards { 0 };
+		int Army { 0 };
+		int FreeFields { 0 };
+		int Money { 0 };
+		bool NoGround { false };
+		// Expansion MCVs wait, and whether our army being behind is enough for it.
+		bool Waits { false };
+		bool ArmyBehind { false };
+		bool NoIncome { false };
+		bool YardWaits { false };
+		// It has to cross water. Whether it can is not asked again here, so the sample is left out.
+		bool Crosses { false };
+	};
+
+	// One sample of those gates every BeachheadLogPickFrames, for the first MCV type of the pick that is
+	// not under way: whether the size gate (35 buildings or 40 armed units, with no free field or under
+	// 5000 credits) is the only one shut while there is a free field, and whether it, the yard cap or
+	// the wait after a lost yard is shut only for our buildings on an enemy's landmass. With all of them
+	// open the MCV may still lose to another pick.
+	void LogBeachheadMcvGates(HouseClass* pHouse, const BeachheadLogMcvGates& gates)
+	{
+		auto const pLog = pHouse->NumConYards >= 1 ? GetBeachheadLog(pHouse) : nullptr;
+		const int now = Unsorted::CurrentFrame;
+
+		if (!pLog || pLog->HomeCell == CellStruct::Empty || now - pLog->GateFrame < BeachheadLogPickFrames)
+			return;
+
+		const BeachheadLogTimer timer { *pLog };
+		pLog->GateFrame = now;
+		pLog->GateSamples++;
+
+		if (gates.Packed)
+			return;
+
+		if (gates.Crosses)
+		{
+			pLog->GateCrossing++;
+			return;
+		}
+
+		const int yards = pHouse->NumConYards;
+		const int buildings = pHouse->Buildings.Count;
+		const bool manyBuildings = buildings >= 35;
+		const bool manyUnits = gates.Army >= 40;
+		const bool size = !gates.BankWantsYard && (manyBuildings || manyUnits) && (gates.FreeFields == 0 || gates.Money < 5000);
+		const bool cap = !gates.BankWantsYard && yards >= gates.MaxYards;
+		const bool others = gates.NoIncome || (!gates.BankWantsYard && (gates.LowScores || gates.NoGround || gates.YardWaits));
+
+		if (size && !cap && !others && !gates.Waits && gates.FreeFields > 0)
+		{
+			pLog->SizeOnly++;
+			pLog->SizeOnlyBuildings += !manyUnits ? 1 : 0;
+			pLog->SizeOnlyUnits += !manyBuildings ? 1 : 0;
+		}
+
+		auto const enemies = CollectBeachheadLogEnemies(pHouse);
+		const int homeZone = BeachheadLogHomeZone(*pLog);
+		int yardsThere = 0;
+		int buildingsThere = 0;
+
+		for (auto const pBld : pHouse->Buildings)
+		{
+			if (pBld && pBld->IsAlive && !pBld->InLimbo && IsBeachheadLogBuildingThere(pHouse, pBld, homeZone, enemies))
+			{
+				buildingsThere++;
+				yardsThere += pBld->Type->ConstructionYard ? 1 : 0;
+			}
+		}
+
+		if (buildingsThere > 0 && !gates.BankWantsYard && !cap && !others && !gates.Waits && !manyUnits
+			&& gates.FreeFields > 0 && gates.Money < 5000)
+		{
+			pLog->SizeChances++;
+			pLog->SizeThere += (manyBuildings && buildings - buildingsThere < 35) ? 1 : 0;
+		}
+
+		if (yardsThere > 0 && !gates.BankWantsYard && !size && !others && !gates.Waits)
+		{
+			pLog->CapChances++;
+			pLog->CapThere += (cap && yards - yardsThere < gates.MaxYards) ? 1 : 0;
+		}
+
+		// Once for each yard lost there.
+		if (!pLog->LostThereHeldNoted && gates.Waits && !gates.ArmyBehind && !size && !cap && !others
+			&& GetMacroState(pHouse).ConYardLostFrame == pLog->LostThereFrame)
+		{
+			pLog->LostThereHeldNoted = true;
+			pLog->LostThereHeld++;
+		}
 	}
 
 	// The deployer types the house can ask for now (deployerOfBuilding of the building pick), by what a
@@ -983,6 +1359,12 @@ namespace
 			if (pBld->Type->Refinery)
 				refineries++;
 
+			if (const size_t core = static_cast<size_t>(BeachheadLogBuildingOf(pBld->Type)); core < log.HomeHad.size()
+				&& pBld->GetMapCoords().DistanceFrom(log.HomeCell) <= BeachheadLogHomeCells)
+			{
+				log.HomeHad[core] = true;
+			}
+
 			if (!IsBeachheadLogBuildingThere(pHouse, pBld, homeZone, enemies))
 				continue;
 
@@ -1020,6 +1402,42 @@ namespace
 		}
 
 		const bool economy = refineries >= 2 && pHouse->NumConYards >= 1 && !macro.EconomyRecoveryActive;
+		const bool startable = economy && log.IncomeRun.back() >= BeachheadLogIncomeSamples && log.LastScan.Best != CellStruct::Empty;
+		log.StartRun = startable ? log.StartRun + 1 : 0;
+		log.StartRunMost = std::max(log.StartRunMost, log.StartRun);
+		log.StartSamples += startable ? 1 : 0;
+
+		// A group that starts to gather takes the deployers asked for from then on, for BeachheadLogGatherFrames.
+		// Only the economy recovery stops it. It needs a factory, and a defense when one could be asked for at
+		// the start (or that was not known yet). With no pieces in time another window may open at the next
+		// sample. The cases of an MCV, the escort and the seats are left out.
+		if (log.GatherSince >= 0)
+		{
+			if (log.GatherHasFactory && (log.GatherHasDefense || !log.GatherNeedsDefense))
+			{
+				log.GathersWithPieces++;
+				log.GatherSince = -1;
+			}
+			else if (macro.EconomyRecoveryActive)
+			{
+				log.GathersCancelled++;
+				log.GatherSince = -1;
+			}
+			else if (now - log.GatherSince > BeachheadLogGatherFrames)
+			{
+				log.GathersOutOfTime++;
+				log.GatherSince = -1;
+			}
+		}
+		else if (startable)
+		{
+			log.Gathers++;
+			log.GatherSince = now;
+			log.GatherNeedsDefense = log.PieceDefenses != 0;
+			log.GatherHasFactory = false;
+			log.GatherHasDefense = false;
+		}
+
 		int conditions = (economy ? 1 : 0) + (log.LastScan.Best != CellStruct::Empty ? 2 : 0) + (log.PieceFactories > 0 ? 4 : 0)
 			+ (log.PieceDefenses > 0 ? 8 : 0) + (mcvs > 0 ? 16 : 0);
 
@@ -1074,13 +1492,35 @@ namespace
 			log.PrimaryThereTicks[2], log.PrimaryTicks[2], now);
 
 		Debug::Log("[NeuralAI] House %d beachhead log (TEMP) buildings: placed there of all: refineries %d/%d, war factories %d/%d, barracks %d/%d, "
-			"shipyards %d/%d, defenses %d/%d, power %d/%d, other %d/%d; factory over a refinery in %d of %d picks; refinery slot there while "
-			"another yard has none in %d of %d; ore samples %d, urgency hidden %d, shuttles kept from starting %d, ended %d; "
+			"shipyards %d/%d, defenses %d/%d, power %d/%d, other %d/%d; factory over a refinery in %d of %d picks; "
+			"ore samples %d, urgency hidden %d, shuttles kept from starting %d, ended %d; "
 			"cost of the log %.3f ms in %d calls, worst %.3f ms, frame %d.\n",
 			pHouse->ArrayIndex, log.PlacedThere[0], log.Placed[0], log.PlacedThere[1], log.Placed[1], log.PlacedThere[2], log.Placed[2],
 			log.PlacedThere[3], log.Placed[3], log.PlacedThere[4], log.Placed[4], log.PlacedThere[5], log.Placed[5],
-			log.PlacedThere[6], log.Placed[6], log.PickOverRefinery, log.PickSamples, log.SlotThereOthersWait, log.SlotSamples,
+			log.PlacedThere[6], log.Placed[6], log.PickOverRefinery, log.PickSamples,
 			log.OreSamples, log.OreHidesUrgent, log.OreShutsShuttle, log.OreEndsShuttle, log.TotalMs, log.Calls, log.MaxMs, now);
+
+		Debug::Log("[NeuralAI] House %d beachhead log (TEMP) chances: came out there of those made with a usable factory there and another elsewhere: "
+			"MCVs %d/%d, harvesters %d/%d, refinery deployers %d/%d, other deployers %d/%d, carriers %d/%d, other %d/%d, carriers of a shipyard %d/%d; "
+			"products with both: vehicles %d (moved %d, to enemy land %d), infantry %d (%d, %d), ships %d (%d, %d); "
+			"refinery slot there, with yards that want it there and elsewhere %d/%d; placed there after the first base lost its last one: "
+			"refineries %d/%d, war factories %d/%d, barracks %d/%d, frame %d.\n",
+			pHouse->ArrayIndex, log.ChoiceThere[0], log.Choice[0], log.ChoiceThere[1], log.Choice[1], log.ChoiceThere[2], log.Choice[2],
+			log.ChoiceThere[3], log.Choice[3], log.ChoiceThere[4], log.Choice[4], log.ChoiceThere[5], log.Choice[5],
+			log.ChoiceThere[6], log.Choice[6], log.ProductChoices[0], log.ProductMoves[0], log.ProductMovesThere[0],
+			log.ProductChoices[1], log.ProductMoves[1], log.ProductMovesThere[1],
+			log.ProductChoices[2], log.ProductMoves[2], log.ProductMovesThere[2], log.SlotChoicesThere, log.SlotChoices,
+			log.HomeLostThere[0], log.HomeLost[0], log.HomeLostThere[1], log.HomeLost[1], log.HomeLostThere[2], log.HomeLost[2], now);
+
+		Debug::Log("[NeuralAI] House %d beachhead log (TEMP) gates: MCV samples %d (%d need a crossing, left out), only the size gate shut with a free "
+			"field %d (%d by buildings alone, %d by units alone), only for the buildings there %d/%d; yard cap only for the yards there %d/%d; "
+			"yards there destroyed %d, only that loss held an MCV back after %d; group: start conditions in %d samples (%d in a row at most), "
+			"gathers %d, with the pieces %d, out of time %d, cancelled %d, open %d; requests it could take: factories %d of %d, defenses %d of %d, "
+			"frame %d.\n",
+			pHouse->ArrayIndex, log.GateSamples, log.GateCrossing, log.SizeOnly, log.SizeOnlyBuildings, log.SizeOnlyUnits, log.SizeThere,
+			log.SizeChances, log.CapThere, log.CapChances, log.LostThere, log.LostThereHeld, log.StartSamples, log.StartRunMost, log.Gathers,
+			log.GathersWithPieces, log.GathersOutOfTime, log.GathersCancelled, log.GatherSince >= 0 ? 1 : 0, log.FactoryRequestsFree,
+			log.FactoryRequests, log.DefenseRequestsFree, log.DefenseRequests, now);
 	}
 
 	// Once an AI tick of the house, after its transport operations. The rest of this file is called by
@@ -1108,6 +1548,9 @@ namespace
 		auto const enemies = CollectBeachheadLogEnemies(pHouse);
 		const int homeZone = BeachheadLogHomeZone(*pLog);
 		const int now = Unsorted::CurrentFrame;
+
+		UpdateBeachheadLogYards(pHouse, *pLog, enemies, homeZone);
+		UpdateBeachheadLogProducts(pHouse, *pLog, enemies, homeZone);
 
 		// The primary factories, whichever rule chose them.
 		for (auto const pBld : pHouse->Buildings)

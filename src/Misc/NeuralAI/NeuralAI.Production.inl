@@ -2954,6 +2954,9 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 			if (hasRealFieldNearCY && (!hasRefNearCY || wantsSecondIslandRefinery))
 			{
+				// TEMP diagnostic (NeuralAI.BeachheadLog.inl).
+				NoteBeachheadSlotYard(pHouse, cyc);
+
 				if (!conYardWithNoRefineryInZone)
 					noRefineryYardCell = cyc;
 
@@ -5497,6 +5500,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				if (deployerBrings)
 				{
 					orderMacro.DeployerBuilds.push_back({ pDeployerType->ArrayIndex, bestBldIdx, goal, goalKind, Unsorted::CurrentFrame });
+					// TEMP diagnostic (NeuralAI.BeachheadLog.inl).
+					NoteBeachheadRequest(pHouse, pPick, goalKind);
 
 					// TEMP diagnostic: each deployer the building pick asks for.
 					if (DeployerLogAllowed(pHouse))
@@ -5561,6 +5566,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				NeuralDeployerBuild build { pDeployerType->ArrayIndex, candidateIdx, goal, goalKind, Unsorted::CurrentFrame };
 				build.Parallel = true;
 				orderMacro.DeployerBuilds.push_back(build);
+				// TEMP diagnostic (NeuralAI.BeachheadLog.inl).
+				NoteBeachheadRequest(pHouse, pCandidate, goalKind);
 
 				// TEMP diagnostic: each deployer of the second queue.
 				if (DeployerLogAllowed(pHouse))
@@ -7218,6 +7225,28 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				|| pUnit->MovementZone == MovementZone::AmphibiousDestroyer
 				|| pUnit->MovementZone == MovementZone::AmphibiousCrusher || pUnit->MovementZone == MovementZone::Fly
 				|| pUnit->JumpJet);
+
+			// TEMP diagnostic (NeuralAI.BeachheadLog.inl): the gates below.
+			if (!isUnitInProgress)
+			{
+				BeachheadLogMcvGates gates {};
+				gates.Packed = ownsUndeployedMCV;
+				gates.BankWantsYard = bankWantsYard;
+				gates.LowScores = scores[30] < 400 && scores[81] < 85 && !fieldsRunningDry && !islandOreRunningOut;
+				gates.MaxYards = maxAllowedConYards;
+				gates.Army = ownedGroundCombatUnits + ownedNavalOrAmphibCombatUnits;
+				gates.FreeFields = freeOreFieldsForYards;
+				gates.Money = money;
+				gates.NoGround = features[20] <= 6 && !hasUncolonizedIslandTarget && !fieldsRunningDry;
+				gates.Waits = expansionMcvWaits;
+				gates.ArmyBehind = strongestEnemyArmy > 0
+					&& mcvWaveState.OwnArmyValue * 100 < strongestEnemyArmy * ExpansionMcvAdvantageMin;
+				gates.NoIncome = ownedEconomyUnits == 0 && ownedCashProduces == 0;
+				gates.YardWaits = islandMcvWaitsAsYard;
+				gates.Crosses = needsCrossIslandMCV;
+				LogBeachheadMcvGates(pHouse, gates);
+			}
+
 			if (ownsUndeployedMCV
 				|| (!bankWantsYard
 					&& ((pHouse->NumConYards >= 1 && scores[30] < 400 && scores[81] < 85 && !fieldsRunningDry && !islandOreRunningOut)

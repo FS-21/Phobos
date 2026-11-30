@@ -4042,20 +4042,22 @@ namespace
 	// completa»; measured before anything changes). Each house is sampled every BeachheadLogFrames, the
 	// first time BeachheadLogHouseGap frames after the house before it. Its state is printed when a
 	// condition changes and every BeachheadLogQuietFrames, which also part the site passes and the ore
-	// lines; the building pick and the deployer types are looked at every BeachheadLogPickFrames. An
-	// income holds after BeachheadLogIncomeSamples samples in a row. A site pass looks at one cell of
+	// lines; the building pick, the deployer types and the gates of the MCV are looked at every
+	// BeachheadLogPickFrames. An income holds after BeachheadLogIncomeSamples samples in a row, and a
+	// group would wait for its pieces for BeachheadLogGatherFrames. A site pass looks at one cell of
 	// every BeachheadLogScanStep in each direction, BeachheadLogScanCells of them an AI tick, for a
 	// square of BeachheadLogRoomCells cells BeachheadLogQuietCells from the known enemy buildings and
 	// BeachheadLogReachMargin out of the reach of the known defenses, with ore within
 	// BeachheadLogOreCells or not. Reaches in cells: the first base, what a yard has near, the land a
 	// naval building belongs to, the factory a vehicle came out of, the vehicle of a packed building
 	// (looked for BeachheadLogPackWaitFrames; BeachheadLogPacksMost followed at once). Then the lines of
-	// each kind a house and match: a summary is four lines, a change of the conditions one.
+	// each kind a house and match: a summary is six lines, a change of the conditions one.
 	constexpr int BeachheadLogFrames = 900;
 	constexpr int BeachheadLogHouseGap = 105;
 	constexpr int BeachheadLogQuietFrames = 4500;
 	constexpr int BeachheadLogPickFrames = 450;
 	constexpr int BeachheadLogIncomeSamples = 4;
+	constexpr int BeachheadLogGatherFrames = 5400;
 	constexpr int BeachheadLogScanStep = 4;
 	constexpr int BeachheadLogScanCells = 64;
 	constexpr int BeachheadLogRoomCells = 4;
