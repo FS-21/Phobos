@@ -824,13 +824,78 @@ namespace
 		std::vector<int> Totals;
 	};
 
+	// A block of the danger map as a transport finds it. Its surfaces are the ground of its cells
+	// (OpRouteBlockCells * row + column) and, Cells further on, the decks of the high bridges over
+	// them, each with its level and the part of the block it belongs to. The surfaces of a part join
+	// one another, so a cliff across a block splits it, and so does a bridge over it. For a flying
+	// transport all the ground is at level 0.
+	struct OpRouteBlock
+	{
+		static constexpr int Cells = OpRouteBlockCells * OpRouteBlockCells;
+		static constexpr int Surfaces = 2 * Cells;
+		static constexpr int Closed = -1; // the transport cannot be on the surface
+		static constexpr int Open = -2; // it can, and the surface has no part yet
+
+		std::array<int8_t, Surfaces> Level {};
+		std::array<int8_t, Surfaces> Part {};
+		int Parts { 0 };
+		int FirstNode { 0 }; // the one of its first part in the search, the others follow
+		bool Flat { false }; // all its ground is open at one level, with no open deck: one part
+
+		// Can the transport step from a surface to one of a touching cell, of this block or of the next?
+		bool CanStep(int surface, const OpRouteBlock& next, int nextSurface) const
+		{
+			return std::abs(next.Level[nextSurface] - this->Level[surface]) < OpRouteStepLevels;
+		}
+
+		// Gives the part to an open surface and to every open surface of the block that joins it.
+		void FillPart(int surface, int part)
+		{
+			this->Part[surface] = static_cast<int8_t>(part);
+
+			const int column = surface % Cells % OpRouteBlockCells;
+			const int row = surface % Cells / OpRouteBlockCells;
+
+			for (int y = std::max(0, row - 1); y <= std::min(OpRouteBlockCells - 1, row + 1); ++y)
+			{
+				for (int x = std::max(0, column - 1); x <= std::min(OpRouteBlockCells - 1, column + 1); ++x)
+				{
+					for (int next = y * OpRouteBlockCells + x; next < Surfaces; next += Cells)
+					{
+						if (this->Part[next] == Open && this->CanStep(surface, *this, next))
+							this->FillPart(next, part);
+					}
+				}
+			}
+		}
+	};
+
+	// The level of a legal cell, from the table where the engine keeps it next to the zone: reading it
+	// off the cell itself takes several times longer.
+	int GetOpCellLevel(const CellStruct& cell)
+	{
+		auto const& map = MapClass::Instance;
+
+		return map.LevelAndPassability[cell.X + cell.Y * (map.MapRect.Width + map.MapRect.Height + 1)].CellLevel;
+	}
+
+	// A part of a block in the search of PlanOpRoute, with the id OpRouteBlock::Surfaces * block + part.
+	struct OpRouteNode
+	{
+		int Cost { INT_MAX };
+		int Came { -1 }; // the id of the node before it
+		bool Goal { false }; // one of those of a landing, and not settled yet
+	};
+
 	// The safest way for a transport of an operation from where it stands to one of the landings (user:
 	// a new route of safe waypoints so that more of them survive, keeping away from the defenses and
 	// from the enemy units wherever possible): the cheapest over the danger map of its kind, each
 	// landing adding its own danger (that of the ground too for the passengers of a flying transport)
 	// and extraWalk cells of walk for the members. A ground transport keeps to the cells of its own
-	// movement zone, a flying one goes anywhere. A carryall and a burrowing transport go straight: the
-	// engine's carryall sets its vehicle down at the end of every move (AircraftClass::
+	// movement zone, going round the cliffs and over the high bridges as the engine does (the zone of
+	// an amphibious one holds the water and the plateau above it alike), a flying one goes anywhere.
+	// The search runs over the parts of the blocks (OpRouteBlock). A carryall and a burrowing transport
+	// go straight: the engine's carryall sets its vehicle down at the end of every move (AircraftClass::
 	// Do_MISSION_MOVE_Carryall), and a burrower crosses under the ground. False when no landing can be
 	// reached. pFrom: where the way starts when not where the transport stands (the vehicle a carryall
 	// is to lift).
@@ -895,112 +960,269 @@ namespace
 		const size_t blocks = static_cast<size_t>(map.Width * map.Height);
 		constexpr int Last = OpRouteBlockCells - 1;
 
-		// Which cells of a block the transport can be on (bit 3 * row + column), worked out when first
-		// asked for (-1: not yet).
-		std::vector<int> cellsOf(blocks, -1);
+		// The blocks the search has met, by the place given here (-1: not met); they never move.
+		std::vector<int> placeOf(blocks, -1);
+		std::vector<OpRouteBlock> found;
+		std::vector<OpRouteNode> nodes;
+		found.reserve(blocks);
 
-		auto const cellOf = [&map](int block, int column, int row) -> CellStruct
+		// The blocks with cells up to OpRouteDeckCells from the line of a high bridge: only theirs are
+		// asked for a deck.
+		std::vector<bool> bridged(blocks, false);
+
+		for (int i = 0; !airborne && i < MapClass::Instance.ZoneConnections.Count; ++i)
 		{
-			return { static_cast<short>(map.Left + (block % map.Width) * OpRouteBlockCells + column),
-				static_cast<short>(map.Top + (block / map.Width) * OpRouteBlockCells + row) };
-		};
+			auto const& line = MapClass::Instance.ZoneConnections[i];
+			const CellStruct topLeft { static_cast<short>(std::min(line.FromMapCoords.X, line.ToMapCoords.X) - OpRouteDeckCells),
+				static_cast<short>(std::min(line.FromMapCoords.Y, line.ToMapCoords.Y) - OpRouteDeckCells) };
+			const CellStruct bottomRight { static_cast<short>(std::max(line.FromMapCoords.X, line.ToMapCoords.X) + OpRouteDeckCells),
+				static_cast<short>(std::max(line.FromMapCoords.Y, line.ToMapCoords.Y) + OpRouteDeckCells) };
+			const int first = map.IndexOf(topLeft);
+			const int last = map.IndexOf(bottomRight);
 
-		auto const bit = [](int column, int row) { return 1 << (row * OpRouteBlockCells + column); };
-
-		auto const maskOf = [&](int block) -> int
-		{
-			int& mask = cellsOf[static_cast<size_t>(block)];
-
-			if (mask >= 0)
-				return mask;
-
-			mask = 0;
-
-			for (int row = 0; row < OpRouteBlockCells; ++row)
+			for (int by = first / map.Width; by <= last / map.Width; ++by)
 			{
-				for (int column = 0; column < OpRouteBlockCells; ++column)
-				{
-					const CellStruct c = cellOf(block, column, row);
-
-					if (MapClass::Instance.CoordinatesLegal(c) && (airborne || MapClass::Instance.GetMovementZoneType(c, movementZone, false) == zone))
-						mask |= bit(column, row);
-				}
-			}
-
-			return mask;
-		};
-
-		// Two neighbouring blocks join when a usable cell of one touches a usable cell of the other.
-		auto const joined = [&](int a, int b, int stepX, int stepY) -> bool
-		{
-			const int maskA = maskOf(a);
-			const int maskB = maskOf(b);
-
-			if (!maskA || !maskB)
-				return false;
-
-			if (stepX && stepY)
-			{
-				const int column = stepX > 0 ? Last : 0;
-				const int row = stepY > 0 ? Last : 0;
-
-				return (maskA & bit(column, row)) && (maskB & bit(Last - column, Last - row));
-			}
-
-			for (int k = 0; k < OpRouteBlockCells; ++k)
-			{
-				for (int j = std::max(0, k - 1); j <= std::min(Last, k + 1); ++j)
-				{
-					const bool touches = stepX
-						? (maskA & bit(stepX > 0 ? Last : 0, k)) && (maskB & bit(stepX > 0 ? 0 : Last, j))
-						: (maskA & bit(k, stepY > 0 ? Last : 0)) && (maskB & bit(j, stepY > 0 ? 0 : Last));
-
-					if (touches)
-						return true;
-				}
-			}
-
-			return false;
-		};
-
-		// Dijkstra over the blocks from the transport's own, until every landing's block is settled.
-		std::vector<int> cost(blocks, INT_MAX);
-		std::vector<int> came(blocks, -1);
-		std::vector<uint8_t> goal(blocks, 0);
-		int goals = 0;
-
-		for (auto const& landing : landings)
-		{
-			auto& isGoal = goal[static_cast<size_t>(map.IndexOf(landing))];
-
-			if (!isGoal)
-			{
-				isGoal = 1;
-				goals++;
+				for (int bx = first % map.Width; bx <= last % map.Width; ++bx)
+					bridged[static_cast<size_t>(by * map.Width + bx)] = true;
 			}
 		}
 
-		using OpenBlock = std::pair<int, int>;
-		std::vector<OpenBlock> open;
-		auto const later = [](const OpenBlock& a, const OpenBlock& b) { return a > b; };
-		const int start = map.IndexOf(from);
-		cost[static_cast<size_t>(start)] = 0;
-		open.push_back({ 0, start });
+		auto const cellOf = [&map](int index, int cell) -> CellStruct
+		{
+			return { static_cast<short>(map.Left + (index % map.Width) * OpRouteBlockCells + cell % OpRouteBlockCells),
+				static_cast<short>(map.Top + (index / map.Width) * OpRouteBlockCells + cell / OpRouteBlockCells) };
+		};
 
-		while (!open.empty() && goals > 0)
+		auto const nodeOf = [&](int id) -> OpRouteNode&
+		{
+			auto const& block = found[static_cast<size_t>(placeOf[static_cast<size_t>(id / OpRouteBlock::Surfaces)])];
+
+			return nodes[static_cast<size_t>(block.FirstNode + id % OpRouteBlock::Surfaces)];
+		};
+
+		// What the transport finds in a block, worked out (with its nodes) when first asked for.
+		auto const blockOf = [&](int index) -> const OpRouteBlock&
+		{
+			int& place = placeOf[static_cast<size_t>(index)];
+
+			if (place >= 0)
+				return found[static_cast<size_t>(place)];
+
+			place = static_cast<int>(found.size());
+			auto& block = found.emplace_back();
+			block.Part.fill(OpRouteBlock::Closed);
+			block.Flat = true;
+
+			for (int cell = 0; cell < OpRouteBlock::Cells; ++cell)
+			{
+				const CellStruct c = cellOf(index, cell);
+				const int deck = cell + OpRouteBlock::Cells;
+
+				if (MapClass::Instance.CoordinatesLegal(c))
+				{
+					auto const pCell = bridged[static_cast<size_t>(index)] ? MapClass::Instance.TryGetCellAt(c) : nullptr;
+
+					if (airborne || MapClass::Instance.GetMovementZoneType(c, movementZone, false) == zone)
+					{
+						block.Part[cell] = OpRouteBlock::Open;
+						block.Level[cell] = static_cast<int8_t>(airborne ? 0 : GetOpCellLevel(c));
+					}
+
+					if (pCell && pCell->ContainsBridge() && MapClass::Instance.GetMovementZoneType(c, movementZone, true) == zone)
+					{
+						block.Part[deck] = OpRouteBlock::Open;
+						block.Level[deck] = static_cast<int8_t>(GetOpCellLevel(c) + CellClass::BridgeLevels);
+					}
+				}
+
+				block.Flat = block.Flat && block.Part[cell] == OpRouteBlock::Open && block.Part[deck] == OpRouteBlock::Closed
+					&& block.Level[cell] == block.Level[0];
+			}
+
+			if (block.Flat)
+			{
+				std::fill_n(block.Part.begin(), OpRouteBlock::Cells, int8_t { 0 });
+				block.Parts = 1;
+			}
+			else
+			{
+				for (int surface = 0; surface < OpRouteBlock::Surfaces; ++surface)
+				{
+					if (block.Part[surface] == OpRouteBlock::Open)
+						block.FillPart(surface, block.Parts++);
+				}
+			}
+
+			block.FirstNode = static_cast<int>(nodes.size());
+			nodes.resize(nodes.size() + static_cast<size_t>(block.Parts));
+
+			return block;
+		};
+
+		// The parts of block b (a bit each) that join any of those parts of its neighbour a: a surface
+		// of one touches a surface of the other, and the transport can step between them.
+		auto const joinedParts = [&](int a, int parts, int b, int stepX, int stepY) -> int
+		{
+			auto const& blockA = blockOf(a);
+			auto const& blockB = blockOf(b);
+
+			if (blockA.Flat && blockB.Flat)
+				return blockA.CanStep(0, blockB, 0) ? 1 : 0;
+
+			const int all = (1 << blockB.Parts) - 1;
+			int joined = 0;
+
+			// Only the cells of a on the side of b touch any of its cells.
+			for (int surface = 0; surface < OpRouteBlock::Surfaces; ++surface)
+			{
+				const int column = surface % OpRouteBlock::Cells % OpRouteBlockCells;
+				const int row = surface % OpRouteBlock::Cells / OpRouteBlockCells;
+
+				if (blockA.Part[surface] < 0 || !(parts & (1 << blockA.Part[surface])) || (stepX && column != (stepX > 0 ? Last : 0))
+					|| (stepY && row != (stepY > 0 ? Last : 0)))
+				{
+					continue;
+				}
+
+				const int nearX = column - stepX * OpRouteBlockCells;
+				const int nearY = row - stepY * OpRouteBlockCells;
+
+				for (int y = std::max(0, nearY - 1); y <= std::min(Last, nearY + 1); ++y)
+				{
+					for (int x = std::max(0, nearX - 1); x <= std::min(Last, nearX + 1); ++x)
+					{
+						for (int next = y * OpRouteBlockCells + x; next < OpRouteBlock::Surfaces; next += OpRouteBlock::Cells)
+						{
+							if (blockB.Part[next] >= 0 && blockA.CanStep(surface, blockB, next))
+								joined |= 1 << blockB.Part[next];
+						}
+					}
+				}
+
+				if (joined == all)
+					return joined;
+			}
+
+			return joined;
+		};
+
+		// Does an order to go to a cell end on the deck over it? The engine takes a cell with a high
+		// bridge over it for its deck, whatever surface is meant.
+		auto const endsOnDeck = [&](const CellStruct& c) -> bool
+		{
+			auto const pCell = airborne ? nullptr : MapClass::Instance.TryGetCellAt(c);
+
+			return pCell && pCell->ContainsBridge();
+		};
+
+		// The parts of a block (a bit each) with open decks, or with open ground, as asked: those of one
+		// of its cells, or of any of them.
+		auto const partsOf = [&](int index, bool deck, const CellStruct* pCell) -> int
+		{
+			auto const& block = blockOf(index);
+			int parts = 0;
+
+			for (int cell = 0; cell < OpRouteBlock::Cells; ++cell)
+			{
+				const int part = block.Part[deck ? cell + OpRouteBlock::Cells : cell];
+
+				if (part >= 0 && (!pCell || cellOf(index, cell) == *pCell))
+					parts |= 1 << part;
+			}
+
+			return parts;
+		};
+
+		// The parts of the block of each landing that will do: those of the surface an order to go there
+		// ends on, else those of the other surface of its cell, else all of them.
+		std::vector<int> landingParts;
+
+		for (auto const& landing : landings)
+		{
+			const int index = map.IndexOf(landing);
+			const bool deck = endsOnDeck(landing);
+			int parts = partsOf(index, deck, &landing);
+
+			if (!parts)
+				parts = partsOf(index, !deck, &landing);
+
+			landingParts.push_back(parts ? parts : (1 << blockOf(index).Parts) - 1);
+		}
+
+		// Dijkstra over the parts of the blocks from the transport's own, until a part of every landing
+		// is settled: the parts are settled in order of cost, so the first one is the cheapest.
+		std::vector<bool> landed(landings.size(), false);
+		size_t landingsLeft = 0;
+
+		for (size_t i = 0; i < landings.size(); ++i)
+		{
+			const int first = map.IndexOf(landings[i]) * OpRouteBlock::Surfaces;
+			landed[i] = landingParts[i] == 0;
+			landingsLeft += landed[i] ? 0 : 1;
+
+			for (int part = 0; landingParts[i] >> part; ++part)
+			{
+				if (landingParts[i] & (1 << part))
+					nodeOf(first + part).Goal = true;
+			}
+		}
+
+		// The way starts on the surface the transport is on. When that one is closed, a transport on a
+		// bridge takes the decks of its block, else the ground of its cell. The last resort is every part
+		// of the block.
+		const int startIndex = map.IndexOf(from);
+		const bool onBridge = !airborne && pTransport->OnBridge;
+		int startParts = partsOf(startIndex, onBridge, &from);
+
+		if (!startParts && onBridge)
+		{
+			startParts = partsOf(startIndex, true, nullptr);
+
+			if (!startParts)
+				startParts = partsOf(startIndex, false, &from);
+		}
+
+		if (!startParts)
+			startParts = (1 << blockOf(startIndex).Parts) - 1;
+
+		using OpenNode = std::pair<int, int>;
+		std::vector<OpenNode> open;
+		auto const later = [](const OpenNode& a, const OpenNode& b) { return a > b; };
+
+		for (int part = 0; startParts >> part; ++part)
+		{
+			if (startParts & (1 << part))
+			{
+				const int start = startIndex * OpRouteBlock::Surfaces + part;
+				nodeOf(start).Cost = 0;
+				open.push_back({ 0, start });
+			}
+		}
+
+		while (!open.empty() && landingsLeft > 0)
 		{
 			std::pop_heap(open.begin(), open.end(), later);
-			const OpenBlock top = open.back();
+			const OpenNode top = open.back();
 			open.pop_back();
-			const int block = top.second;
 
-			if (top.first > cost[static_cast<size_t>(block)])
+			if (top.first > nodeOf(top.second).Cost)
 				continue;
 
-			if (goal[static_cast<size_t>(block)] == 1)
+			const int block = top.second / OpRouteBlock::Surfaces;
+			const int part = top.second % OpRouteBlock::Surfaces;
+
+			if (nodeOf(top.second).Goal)
 			{
-				goal[static_cast<size_t>(block)] = 2;
-				goals--;
+				nodeOf(top.second).Goal = false;
+
+				for (size_t i = 0; i < landings.size(); ++i)
+				{
+					if (!landed[i] && (landingParts[i] & (1 << part)) && map.IndexOf(landings[i]) == block)
+					{
+						landed[i] = true;
+						landingsLeft--;
+					}
+				}
 			}
 
 			const int bx = block % map.Width;
@@ -1017,71 +1239,111 @@ namespace
 						continue;
 
 					const int next = ny * map.Width + nx;
-
-					if (!joined(block, next, stepX, stepY))
-						continue;
-
 					const int reached = top.first + (stepX && stepY ? 14 : 10) * (OpRouteBaseCost + map.Danger[static_cast<size_t>(next)]);
+					const int place = placeOf[static_cast<size_t>(next)];
 
-					if (reached < cost[static_cast<size_t>(next)])
+					// A block whose parts are all reached as cheaply already needs no look at its cells.
+					if (place >= 0)
 					{
-						cost[static_cast<size_t>(next)] = reached;
-						came[static_cast<size_t>(next)] = block;
-						open.push_back({ reached, next });
-						std::push_heap(open.begin(), open.end(), later);
+						auto const& known = found[static_cast<size_t>(place)];
+						auto const first = nodes.begin() + known.FirstNode;
+
+						if (std::none_of(first, first + known.Parts, [reached](const OpRouteNode& node) { return reached < node.Cost; }))
+							continue;
+					}
+
+					const int joined = joinedParts(block, 1 << part, next, stepX, stepY);
+
+					for (int nextPart = 0; joined >> nextPart; ++nextPart)
+					{
+						const int id = next * OpRouteBlock::Surfaces + nextPart;
+
+						if ((joined & (1 << nextPart)) && reached < nodeOf(id).Cost)
+						{
+							nodeOf(id).Cost = reached;
+							nodeOf(id).Came = top.second;
+							open.push_back({ reached, id });
+							std::push_heap(open.begin(), open.end(), later);
+						}
 					}
 				}
 			}
 		}
 
+		// The cheapest part reached among those of a landing (-1: none).
+		auto const arrivalAt = [&](size_t i) -> int
+		{
+			const int first = map.IndexOf(landings[i]) * OpRouteBlock::Surfaces;
+			const int parts = landingParts[i];
+			int arrival = -1;
+			int best = INT_MAX;
+
+			for (int part = 0; parts >> part; ++part)
+			{
+				if ((parts & (1 << part)) && nodeOf(first + part).Cost < best)
+				{
+					arrival = first + part;
+					best = nodeOf(arrival).Cost;
+				}
+			}
+
+			return arrival;
+		};
+
 		for (size_t i = 0; i < landings.size(); ++i)
 		{
-			const int reached = cost[static_cast<size_t>(map.IndexOf(landings[i]))];
+			const int arrival = arrivalAt(i);
 
-			if (reached != INT_MAX)
-				take(i, reached, 0);
+			if (arrival >= 0)
+				take(i, nodeOf(arrival).Cost, 0);
 		}
 
 		if (plan.Landing == CellStruct::Empty)
 			return false;
 
-		// The path back from the landing's block, and the danger it takes up to each of its blocks.
+		// The path back from the landing, and the danger it takes up to each of its blocks.
+		const size_t chosen = static_cast<size_t>(std::find(landings.begin(), landings.end(), plan.Landing) - landings.begin());
 		std::vector<int> path;
 
-		for (int block = map.IndexOf(plan.Landing); block >= 0; block = came[static_cast<size_t>(block)])
-			path.push_back(block);
+		for (int id = arrivalAt(chosen); id >= 0; id = nodeOf(id).Came)
+			path.push_back(id);
 
 		std::reverse(path.begin(), path.end());
 		std::vector<int> dangerTo(path.size(), 0);
 
 		for (size_t i = 1; i < path.size(); ++i)
-			dangerTo[i] = dangerTo[i - 1] + map.Danger[static_cast<size_t>(path[i])];
+			dangerTo[i] = dangerTo[i - 1] + map.Danger[static_cast<size_t>(path[i] / OpRouteBlock::Surfaces)];
 
 		plan.Danger = dangerTo.back();
 
-		// A cell of a block the transport can be on, the middle one first.
-		auto const pointOf = [&](int block) -> CellStruct
+		// A cell of a part to send the transport to, the middle one of the block first: the order must
+		// end on the part (endsOnDeck). Empty with none.
+		auto const pointOf = [&](int id) -> CellStruct
 		{
-			const int mask = maskOf(block);
-			constexpr int Middle = OpRouteBlockCells / 2;
+			const int index = id / OpRouteBlock::Surfaces;
+			const int part = id % OpRouteBlock::Surfaces;
+			auto const& block = blockOf(index);
+			constexpr int Middle = OpRouteBlock::Cells / 2;
 
-			if (mask & bit(Middle, Middle))
-				return cellOf(block, Middle, Middle);
-
-			for (int row = 0; row < OpRouteBlockCells; ++row)
+			auto const onPart = [&](int cell) -> bool
 			{
-				for (int column = 0; column < OpRouteBlockCells; ++column)
-				{
-					if (mask & bit(column, row))
-						return cellOf(block, column, row);
-				}
+				return block.Part[endsOnDeck(cellOf(index, cell)) ? cell + OpRouteBlock::Cells : cell] == part;
+			};
+
+			if (onPart(Middle))
+				return cellOf(index, Middle);
+
+			for (int cell = 0; cell < OpRouteBlock::Cells; ++cell)
+			{
+				if (onPart(cell))
+					return cellOf(index, cell);
 			}
 
-			return map.CenterOf(block);
+			return CellStruct::Empty;
 		};
 
-		// The waypoints: from each one on, the farthest block of the path a straight line reaches over
-		// usable blocks at no more danger than the path takes there.
+		// The waypoints: from each one on, the farthest part of the path a straight line reaches over
+		// parts that join, at no more danger than the path takes there.
 		size_t anchor = 0;
 
 		while (anchor + 1 < path.size())
@@ -1091,14 +1353,18 @@ namespace
 			for (size_t j = std::min(path.size() - 1, anchor + OpRouteSmoothBlocks); j > anchor + 1; --j)
 			{
 				int lineDanger = 0;
-				const bool clear = WalkOpLine(map, path[anchor], path[j], [&](int previous, int block, int stepX, int stepY)
+				int parts = 1 << (path[anchor] % OpRouteBlock::Surfaces);
+
+				WalkOpLine(map, path[anchor] / OpRouteBlock::Surfaces, path[j] / OpRouteBlock::Surfaces,
+					[&](int previous, int block, int stepX, int stepY)
 					{
 						lineDanger += map.Danger[static_cast<size_t>(block)];
+						parts = joinedParts(previous, parts, block, stepX, stepY);
 
-						return joined(previous, block, stepX, stepY);
+						return parts != 0;
 					});
 
-				if (clear && lineDanger <= dangerTo[j] - dangerTo[anchor])
+				if ((parts & (1 << (path[j] % OpRouteBlock::Surfaces))) && lineDanger <= dangerTo[j] - dangerTo[anchor])
 				{
 					next = j;
 					break;
@@ -1111,8 +1377,11 @@ namespace
 			{
 				const CellStruct waypoint = pointOf(path[anchor]);
 
-				if (waypoint.DistanceFrom(from) > OpRouteReachCells && static_cast<int>(plan.Waypoints.size()) < OpRouteMaxWaypoints)
+				if (waypoint != CellStruct::Empty && waypoint.DistanceFrom(from) > OpRouteReachCells
+					&& static_cast<int>(plan.Waypoints.size()) < OpRouteMaxWaypoints)
+				{
 					plan.Waypoints.push_back(waypoint);
+				}
 			}
 		}
 
