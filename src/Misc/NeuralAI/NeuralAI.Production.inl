@@ -1239,6 +1239,9 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 	UpdateTransportOperations(pHouse);
 	}
 
+	// TEMP diagnostic (NeuralAI.BeachheadLog.inl).
+	UpdateBeachheadLog(pHouse);
+
 	// Production: from here to the end of the tick.
 	const NeuralSectionTimer productionTimer { pHouse->ArrayIndex, NeuralSection::Production };
 
@@ -3789,6 +3792,9 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				pCheapest = pDeployerType;
 		}
 
+		// TEMP diagnostic (NeuralAI.BeachheadLog.inl).
+		NoteBeachheadPieces(pHouse, deployerOfBuilding);
+
 		auto const isOnTheWay = [&buildingsOnTheWay](int buildingIdx)
 		{
 			return std::find(buildingsOnTheWay.begin(), buildingsOnTheWay.end(), buildingIdx) != buildingsOnTheWay.end();
@@ -5005,6 +5011,9 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 		const int scoredBldIdx = bestBldIdx;
 		scoredBuildingScore = bestBldScore;
+		// TEMP diagnostic (NeuralAI.BeachheadLog.inl).
+		LogBeachheadPick(pHouse, scoredBldIdx, scoredBuildingScore, awaitedRefineryIdx, awaitedRefineryScore, beachheadNeedsFactories,
+			conYardWithNoRefineryInZone ? noRefineryYardCell : CellStruct::Empty);
 		// The rule that sets the yard's pick from here on (StartBld*), counted when the yard starts it.
 		NeuralDecision yardRule = NeuralDecision::StartBldScored;
 
@@ -9450,6 +9459,9 @@ void NeuralAI::OnTechnoProduced(HouseClass* pHouse, TechnoClass* pTechno)
 
 	if (!pType || pTechno->WhatAmI() == AbstractType::Building)
 		return;
+
+	// TEMP diagnostic (NeuralAI.BeachheadLog.inl).
+	LogBeachheadProduced(pHouse, pTechno);
 
 	// What came out of a factory (WatchUndeliveredPick).
 	if (const int queue = ProductionQueueOf(pType); queue != 0)
