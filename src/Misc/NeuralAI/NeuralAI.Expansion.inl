@@ -438,6 +438,10 @@ namespace
 		return need;
 	}
 
+	// TEMP diagnostic (NeuralAI.BeachheadLog.inl).
+	std::vector<int> FindBeachheadLogOreZones(HouseClass* pHouse, const std::vector<int>& hubZones);
+	void LogBeachheadOre(HouseClass* pHouse, int homeOre, int beachOre, bool hasField, bool rich, int runway, bool urgent);
+
 	// Island ore outlook, every 900 frames: how long the ore of the landmasses we hold (a ConYard or
 	// a refinery there) lasts, and the nearest free ore field on another landmass. On a map of small
 	// islands the income is spent as it comes in, and once the island's ore is gone there is no money
@@ -555,6 +559,9 @@ namespace
 		const std::vector<int> heldBlocks = GetHeldOreBlocks(pHouse);
 		int heldOre = 0;
 		unsigned int heldKey = 2166136261u;
+		// TEMP diagnostic (LogBeachheadOre), read by the log only: the part of homeOre on those lands.
+		const std::vector<int> beachLogZones = FindBeachheadLogOreZones(pHouse, hubZones);
+		int beachLogOre = 0;
 
 		for (auto const& field : GetOreFields())
 		{
@@ -615,6 +622,9 @@ namespace
 
 			homeOre += blockOre;
 
+			if (std::binary_search(beachLogZones.begin(), beachLogZones.end(), fieldZone))
+				beachLogOre += blockOre;
+
 			if (std::binary_search(heldBlocks.begin(), heldBlocks.end(), field.BlockKey))
 			{
 				heldOre += blockOre;
@@ -671,6 +681,7 @@ namespace
 			&& (homeOre < 25000 || (macro.IslandOreRunway >= 0 && macro.IslandOreRunway < 18000) || rich);
 		macro.IslandExpansionUrgent = runningOut;
 		macro.IslandExpansionField = pIslandField ? pIslandField->Cell : CellStruct::Empty;
+		LogBeachheadOre(pHouse, homeOre, beachLogOre, pIslandField != nullptr, rich, macro.IslandOreRunway, runningOut);
 
 		if (runningOut != wasUrgent || now - macro.IslandExpansionLogFrame >= (runningOut ? 4500 : 9000))
 		{

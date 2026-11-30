@@ -204,6 +204,7 @@ int NeuralAI::CurrentMeasuredFPS = 0;
 #include "NeuralAI.Plans.inl"
 #include "NeuralAI.Diplomacy.inl"
 #include "NeuralAI.MobileFactory.inl"
+#include "NeuralAI.BeachheadLog.inl"
 #include "NeuralAI.SpecOps.inl"
 #include "NeuralAI.AirForce.inl"
 #include "NeuralAI.AirPatrol.inl"
