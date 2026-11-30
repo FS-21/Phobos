@@ -661,11 +661,22 @@ namespace
 		int ShortSetDowns { 0 };
 	};
 
+	// A surface on the way of a planned route (PlanOpRoute): the ground of a cell or, with Deck, the deck
+	// of the high bridge over it. The way goes straight from each one to the next, over surfaces that
+	// join. Waypoint: the route has a waypoint there.
+	struct NeuralRouteJoint
+	{
+		CellStruct Cell { CellStruct::Empty };
+		bool Deck { false };
+		bool Waypoint { false };
+	};
+
 	// A transport an operation holds: its type, its leg and the frame the leg began, the cell it sets
 	// its load down on, the cell a flying one comes down on to load (with when it was sent there and
 	// how many cells it has tried), the progress watchdog, and the cell the operation last sent it to.
 	// Route: the waypoints of its safe route still ahead (PlanOpRoute), planned at RouteFrame with
-	// RouteHealth left, at a danger of RouteDanger against StraightDanger for the straight lane. Last*:
+	// RouteHealth left, at a danger of RouteDanger against StraightDanger for the straight lane.
+	// RouteJoints: the whole way it was planned along (none for a flying or burrowing one). Last*:
 	// where it stood, its health and its load at the last tick (the loss log, the set-downs the engine
 	// makes). Carried: it sailed with a load of the operation (a shuttle keeps it as its driver).
 	struct NeuralOpTransport
@@ -687,6 +698,7 @@ namespace
 		int StagingTries { 0 };
 		CellStruct OrderCell { CellStruct::Empty };
 		std::vector<CellStruct> Route;
+		std::vector<NeuralRouteJoint> RouteJoints;
 		int RouteFrame { -1 };
 		int RouteHealth { 0 };
 		int RouteDanger { 0 };
@@ -941,6 +953,7 @@ namespace
 		CellStruct Refuge { CellStruct::Empty };
 		int RefugeFrame { -1 };
 		std::vector<CellStruct> Route {};
+		std::vector<NeuralRouteJoint> RouteJoints {};
 		int RouteFrame { -1 };
 		int RouteHealth { 0 };
 		int RouteDanger { 0 };

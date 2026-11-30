@@ -2454,8 +2454,9 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 		// The safe route to the site (user, 2026-11-21: waypoints as the transports have; PlanOpRoute: the
 		// cheapest way over the danger map of the known enemy defenses and units, on its own movement zone),
-		// kept while a new one is not OpRouteKeepPercent cheaper. False with none: straight there, or across
-		// water by a transport operation.
+		// kept while a new one is not OpRouteKeepPercent cheaper and what is left of it still joins (user,
+		// 2026-11-30, «Instalar y arreglar luego»: another way once a leg of the route stops connecting).
+		// False with none: straight there, or across water by a transport operation.
 		auto const planRoute = [&](bool fresh) -> bool
 		{
 			order.RouteFrame = now;
@@ -2465,13 +2466,15 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			const std::vector<int> noWalk { 0 };
 			const bool ownZone = MapClass::Instance.GetMovementZoneType(order.Site, pType->MovementZone, false)
 				== MapClass::Instance.GetMovementZoneType(here, pType->MovementZone, pUnit->OnBridge);
-			const bool routeFound = ownZone && PlanOpRoute(pHouse, pUnit, OpCarrier::Surface, sites, noWalk, plan);
+			const bool routeFound = ownZone && PlanOpRoute(pHouse, pUnit, OpCarrier::Surface, sites, noWalk, plan, nullptr,
+				fresh ? nullptr : &order.RouteJoints, order.Route.size());
 			// TEMP diagnostic (DescribeDeployerStall).
 			order.RouteAnswer = routeFound ? 0 : (ownZone ? 2 : 1);
 
 			if (!routeFound)
 			{
 				order.Route.clear();
+				order.RouteJoints.clear();
 				order.RouteDanger = 0;
 				order.StraightDanger = 0;
 				return false;
@@ -2479,7 +2482,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 			auto const& map = GetOpDangerMap(pHouse, false);
 
-			if (!fresh && static_cast<long long>(plan.Cost) * 100
+			if (!fresh && plan.OldJoins && static_cast<long long>(plan.Cost) * 100
 				> static_cast<long long>(OpRouteCost(map, here, order.Route, order.Site)) * OpRouteKeepPercent)
 			{
 				return true;
@@ -2489,6 +2492,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				order.BestDist = INT_MAX;
 
 			order.Route = plan.Waypoints;
+			order.RouteJoints = plan.Joints;
 			order.RouteDanger = plan.Danger;
 			OpLineCost(map, here, order.Site, order.StraightDanger);
 			return true;
