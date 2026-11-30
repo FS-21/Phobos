@@ -815,11 +815,14 @@ namespace
 	// The way a transport of an operation takes to one of its landings (PlanOpRoute): the landing, the
 	// waypoints before it, the danger of the blocks it crosses, the cost of the way, that cost with the
 	// landing's own share (its danger, the walk it adds), and that total for every landing asked about
-	// (INT_MAX: out of reach).
+	// (INT_MAX: out of reach). Joints: the whole way, from the surface it starts on to the landing.
+	// OldJoins: what is left of the old route still joins.
 	struct OpRoutePlan
 	{
 		CellStruct Landing { CellStruct::Empty };
 		std::vector<CellStruct> Waypoints;
+		std::vector<NeuralRouteJoint> Joints;
+		bool OldJoins { true };
 		int Danger { 0 };
 		int Cost { 0 };
 		int Total { 0 };
@@ -900,9 +903,11 @@ namespace
 	// go straight: the engine's carryall sets its vehicle down at the end of every move (AircraftClass::
 	// Do_MISSION_MOVE_Carryall), and a burrower crosses under the ground. False when no landing can be
 	// reached. pFrom: where the way starts when not where the transport stands (the vehicle a carryall
-	// is to lift).
+	// is to lift). pOldJoints: the joints of the route the transport follows, with oldWaypoints of its
+	// waypoints left, to say whether the rest of it still joins.
 	bool PlanOpRoute(HouseClass* pHouse, FootClass* pTransport, OpCarrier carrier, const std::vector<CellStruct>& landings,
-		const std::vector<int>& extraWalk, OpRoutePlan& plan, const CellStruct* pFrom = nullptr)
+		const std::vector<int>& extraWalk, OpRoutePlan& plan, const CellStruct* pFrom = nullptr,
+		const std::vector<NeuralRouteJoint>* pOldJoints = nullptr, size_t oldWaypoints = 0)
 	{
 		plan = OpRoutePlan {};
 
@@ -1344,9 +1349,22 @@ namespace
 			return CellStruct::Empty;
 		};
 
+		// A surface of a part, for the joints of the way: nothing cuts the way of a flying transport.
+		auto const addJoint = [&](int id, bool waypoint)
+		{
+			if (airborne)
+				return;
+
+			const int index = id / OpRouteBlock::Surfaces;
+			auto const& part = blockOf(index).Part;
+			const int surface = static_cast<int>(std::find(part.begin(), part.end(), id % OpRouteBlock::Surfaces) - part.begin());
+			plan.Joints.push_back({ cellOf(index, surface % OpRouteBlock::Cells), surface >= OpRouteBlock::Cells, waypoint });
+		};
+
 		// The waypoints: from each one on, the farthest part of the path a straight line reaches over
 		// parts that join, at no more danger than the path takes there.
 		size_t anchor = 0;
+		addJoint(path.front(), false);
 
 		while (anchor + 1 < path.size())
 		{
@@ -1374,6 +1392,7 @@ namespace
 			}
 
 			anchor = next;
+			bool added = false;
 
 			if (anchor + 1 < path.size())
 			{
@@ -1383,8 +1402,63 @@ namespace
 					&& static_cast<int>(plan.Waypoints.size()) < OpRouteMaxWaypoints)
 				{
 					plan.Waypoints.push_back(waypoint);
+					added = true;
 				}
 			}
+
+			addJoint(path[anchor], added);
+		}
+
+		// Does the rest of the old route still join? From where the transport stands straight to its next
+		// waypoint, or else from the last one it passed, and on along the joints.
+		if (pOldJoints && pOldJoints->size() > 1 && !airborne)
+		{
+			auto const& joints = *pOldJoints;
+
+			// The part of a joint, or those given when its surface is closed now (a building on its cell, a
+			// deck that fell).
+			auto const partsAt = [&](const NeuralRouteJoint& joint, int otherwise) -> int
+			{
+				const int parts = partsOf(map.IndexOf(joint.Cell), joint.Deck, &joint.Cell);
+
+				return parts ? parts : otherwise;
+			};
+
+			// Do straight lines join those parts of a block to the joints from next on, one after another?
+			auto const joinsFrom = [&](int index, int parts, size_t next) -> bool
+			{
+				for (; parts && next < joints.size(); ++next)
+				{
+					const int target = map.IndexOf(joints[next].Cell);
+
+					WalkOpLine(map, index, target, [&](int previous, int block, int stepX, int stepY)
+						{
+							parts = joinedParts(previous, parts, block, stepX, stepY);
+
+							return parts != 0;
+						});
+
+					parts &= partsAt(joints[next], parts);
+					index = target;
+				}
+
+				return parts != 0;
+			};
+
+			auto const isWaypoint = [](const NeuralRouteJoint& joint) { return joint.Waypoint; };
+			size_t passed = static_cast<size_t>(std::count_if(joints.begin(), joints.end(), isWaypoint));
+			passed -= std::min(passed, oldWaypoints);
+			auto behind = joints.begin();
+
+			for (; passed > 0; --passed)
+				behind = std::find_if(behind + 1, joints.end(), isWaypoint);
+
+			auto const ahead = std::find_if(behind + 1, joints.end() - 1, isWaypoint);
+			const int behindIndex = map.IndexOf(behind->Cell);
+
+			plan.OldJoins = joinsFrom(startIndex, startParts, static_cast<size_t>(ahead - joints.begin()))
+				|| joinsFrom(behindIndex, partsAt(*behind, (1 << blockOf(behindIndex).Parts) - 1),
+					static_cast<size_t>(behind - joints.begin()) + 1);
 		}
 
 		return true;
@@ -3590,8 +3664,9 @@ namespace
 
 		// Plans the transport's way to goal (PlanOpRoute). A fresh plan always replaces the route; a plan
 		// made again during the trip does so only when it costs OpRouteKeepPercent or less of what is
-		// left of the old one over today's danger (a route that swings to and fro reaches nowhere).
-		// True when the route changed.
+		// left of the old one over today's danger (a route that swings to and fro reaches nowhere), or
+		// when what is left of it no longer joins (user, 2026-11-30, «Instalar y arreglar luego»: another
+		// way once a leg of the route stops connecting). True when the route changed.
 		auto const planRoute = [&](NeuralOpTransport& transport, FootClass* pTransport, OpCarrier carrier, const CellStruct& goal, bool fresh) -> bool
 		{
 			transport.RouteFrame = now;
@@ -3600,10 +3675,14 @@ namespace
 			const std::vector<int> noWalk { 0 };
 			OpRoutePlan plan;
 
-			if (!PlanOpRoute(pHouse, pTransport, carrier, goals, noWalk, plan))
+			if (!PlanOpRoute(pHouse, pTransport, carrier, goals, noWalk, plan, nullptr,
+				fresh ? nullptr : &transport.RouteJoints, transport.Route.size()))
 			{
 				if (fresh)
+				{
 					transport.Route.clear();
+					transport.RouteJoints.clear();
+				}
 
 				return false;
 			}
@@ -3611,7 +3690,7 @@ namespace
 			auto const& map = GetOpDangerMap(pHouse, carrier != OpCarrier::Surface);
 			const CellStruct from = pTransport->GetMapCoords();
 
-			if (!fresh && static_cast<long long>(plan.Cost) * 100
+			if (!fresh && plan.OldJoins && static_cast<long long>(plan.Cost) * 100
 				> static_cast<long long>(OpRouteCost(map, from, transport.Route, goal)) * OpRouteKeepPercent)
 			{
 				return false;
@@ -3619,6 +3698,7 @@ namespace
 
 			const bool changed = plan.Waypoints != transport.Route;
 			transport.Route = plan.Waypoints;
+			transport.RouteJoints = plan.Joints;
 			transport.RouteDanger = plan.Danger;
 			OpLineCost(map, from, goal, transport.StraightDanger);
 
