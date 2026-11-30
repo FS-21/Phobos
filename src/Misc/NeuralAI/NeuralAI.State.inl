@@ -137,12 +137,13 @@ namespace
 		bool Attacking { false };
 		DWORD TargetID { 0 };
 		int StartValue { 0 };
-		// The ground group's: since when its units have had no target they reach (CapitalNoTargetFrames),
-		// whether they went back to the waves for it, and since when it has waited for more units against
-		// the ships by a building in the water (CapitalShoreWaitFrames): -1 not.
-		int NoTargetSince { -1 };
-		bool LetGo { false };
+		// The ground group's: since when it has waited for more units against the ships by a building in
+		// the water (CapitalShoreWaitFrames, -1 not); since when the held units of each ground (their
+		// movement zone and the zone they stand on) have had no target they reach (CapitalNoTargetFrames);
+		// and the units that went with the waves for it, until they are back near home (CapitalHomeCells).
 		int ShoreWaitSince { -1 };
+		std::map<std::pair<int, int>, int> NoTargetSince {};
+		std::unordered_set<DWORD> WithWaves {};
 	};
 
 	// The value the next group of a plan against an enemy house must set out with after a group of it was
@@ -4374,8 +4375,11 @@ namespace
 	constexpr int ShoreCellsKeepFrames = 450;
 	constexpr double CapitalShoreShipCells = 15.0;
 	constexpr int CapitalShoreWaitFrames = 2700;
-	// Capital ground units with no target they reach for this long go back to the waves until there is one.
+	// Capital ground units with no target they reach for this long go with the waves. One that left is held
+	// again only within CapitalHomeCells of home, where a capital group sets out from, and off a wave
+	// march: a target that turns up, often the one its wave found, does not call it back across the map.
 	constexpr int CapitalNoTargetFrames = 1800;
+	constexpr double CapitalHomeCells = 12.0;
 	// TEMP diagnostic: the lines a match of the shore fire and of the capital units let go.
 	constexpr int ShoreFireLogLines = 60;
 	// A route leg that would end on a bridge deck runs this many route cells past its far end.
