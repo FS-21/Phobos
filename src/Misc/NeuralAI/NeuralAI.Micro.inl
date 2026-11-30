@@ -13500,14 +13500,44 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 	// The strength gate below weighs the same units.
 	std::unordered_map<const TechnoTypeClass*, bool> ferriedTypes;
 
-	auto const reachesWaveGoal = [&](FootClass* pFoot)
-	{
-		if (FootReachesAlone(pFoot, pWaveTargetCell->MapCoords, pWaveTargetCell->GetBuilding()))
-			return true;
+	// A wave target standing in the water (a naval yard): the land units fire at it from the shore
+	// (OrderShoreFire) and the ships that get at it attack it. The count below and the dispatch ask the
+	// same: the last naval yard of an enemy stood for 26000 frames while 43 tanks were counted for the
+	// wave and none was sent (match #18296).
+	BuildingClass* const pWaterWaveBld = (pWaveTargetCell && pVisibleEnemyBld && pWaveTargetCell->LandType == LandType::Water
+		&& pVisibleEnemyBld->GetMapCoords().DistanceFrom(pWaveTargetCell->MapCoords) <= 4.0) ? pVisibleEnemyBld : nullptr;
 
+	// A land unit on the ground next to the target in the water with no cell to fire at it from: no
+	// transport operation takes it there (RequestTransportOperation).
+	auto const hasNoShotAtWater = [&](FootClass* pFoot)
+	{
 		auto const pType = pFoot->GetTechnoType();
 
-		if (!TransportOpsEnabled || IsWaterBound(pType))
+		if (!pWaterWaveBld || IsWaterBound(pType) || CrossesWaterAlone(pType) || ShoreFiringCell(pFoot, pWaterWaveBld))
+			return false;
+
+		const CellStruct goal = pWaveTargetCell->MapCoords;
+		const int footZone = OpFootGroundZone(pFoot);
+		CellStruct ground = goal;
+
+		return OpTargetGroundZone(goal, footZone, ground) == footZone || IsSameGroundForFoot(pFoot, goal);
+	};
+
+	auto const reachesWaveGoal = [&](FootClass* pFoot)
+	{
+		auto const pType = pFoot->GetTechnoType();
+
+		if (pWaterWaveBld && IsWaterBound(pType))
+			return ShipReachesWaterBuilding(pFoot, pWaterWaveBld);
+
+		const bool alone = (pWaterWaveBld && !CrossesWaterAlone(pType))
+			? ShoreFiringCell(pFoot, pWaterWaveBld) != nullptr
+			: FootReachesAlone(pFoot, pWaveTargetCell->MapCoords, pWaveTargetCell->GetBuilding());
+
+		if (alone)
+			return true;
+
+		if (!TransportOpsEnabled || IsWaterBound(pType) || hasNoShotAtWater(pFoot))
 			return false;
 
 		auto const [itType, inserted] = ferriedTypes.try_emplace(pType, false);
@@ -13524,6 +13554,56 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			[&](UnitClass* pU) { return reachesWaveGoal(pU); }));
 		waveAbleInf = static_cast<size_t>(std::count_if(idleCombatInf.begin(), idleCombatInf.end(),
 			[&](InfantryClass* pI) { return reachesWaveGoal(pI); }));
+	}
+
+	// Marks the wave target as a place the units counted for it do not go to (WaveShort*): it comes after
+	// the others for a while.
+	auto const noteShortWavePlace = [&](size_t counted, size_t sent, size_t handed)
+	{
+		auto& shortTargets = waveMacro.ShortWaveTargets;
+		const int now = Unsorted::CurrentFrame;
+		std::erase_if(shortTargets, [now](const NeuralResistedPlace& place)
+			{ return now - place.Frame > WaveShortMemoryFrames || now < place.Frame; });
+		const CellStruct shortCell = pWaveTargetCell->MapCoords;
+		const bool known = std::any_of(shortTargets.begin(), shortTargets.end(),
+			[&shortCell](const NeuralResistedPlace& place) { return place.Cell.DistanceFrom(shortCell) <= WaveShortTargetCells; });
+
+		if (known)
+			return;
+
+		shortTargets.push_back({ shortCell, -1, static_cast<int>(counted), now });
+		CountDecision(NeuralDecision::WaveShort, pHouse->ArrayIndex);
+
+		Debug::Log("[NeuralAI] Frame %d | House #%d wave short at (%d,%d): %u counted, %u sent (%u handed to transports), the place waits %d frames\n",
+			now, pHouse->ArrayIndex, shortCell.X, shortCell.Y, static_cast<unsigned>(counted), static_cast<unsigned>(sent),
+			static_cast<unsigned>(handed), WaveShortMemoryFrames);
+	};
+
+	// The units that would hurt a target in the water but have no cell to fire at it from no longer make
+	// the count, so no wave leaves for it to show it short: with no wave on its way there, the place
+	// comes after the others when they are most of those on its ground.
+	if (pWaterWaveBld && !endgameRemnantHunt)
+	{
+		auto const withoutShot = [&](FootClass* pFoot)
+		{
+			return hasNoShotAtWater(pFoot) && CanFootDamageTarget(pFoot, pWaterWaveBld);
+		};
+		const size_t without = static_cast<size_t>(std::count_if(idleCombatUnits.begin(), idleCombatUnits.end(), withoutShot)
+			+ std::count_if(idleCombatInf.begin(), idleCombatInf.end(), withoutShot));
+		const size_t counted = without + waveAbleUnits + waveAbleInf;
+		const CellStruct goal = pWaveTargetCell->MapCoords;
+		const bool onItsWay = std::any_of(waveMacro.WaveGoals.begin(), waveMacro.WaveGoals.end(), [&goal](auto const& entry)
+			{
+				const int age = Unsorted::CurrentFrame - entry.second.Frame;
+
+				return age >= 0 && age <= WaveShortMemoryFrames && entry.second.Cell.DistanceFrom(goal) <= WaveGoalKeepCells;
+			});
+
+		if (!onItsWay && counted >= static_cast<size_t>(WaveShortCountedLeast)
+			&& (waveAbleUnits + waveAbleInf) * 100 <= counted * static_cast<size_t>(WaveShortSentPercent))
+		{
+			noteShortWavePlace(counted, waveAbleUnits + waveAbleInf, 0);
+		}
 	}
 
 	// The army share floor waits at most WaveFloorWaitMostFrames once the count without it is met:
@@ -14131,27 +14211,43 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		BuildingClass* const pInsignificantWaveBld = (pVisibleEnemyBld && pVisibleEnemyBld->Type && pVisibleEnemyBld->Type->Insignificant
 			&& pVisibleEnemyBld->GetMapCoords().DistanceFrom(pWaveTargetCell->MapCoords) <= 4.0) ? pVisibleEnemyBld : nullptr;
 
-		// A wave target standing in the water (a naval yard) is fired at from the shore by the units whose
-		// ground touches it (IsBuildingEnterableFromZone, as in the count of the wave). They were sent to its
-		// water cell, asked for a transport to their own ground, got none and stayed home: the last naval
-		// yard of an enemy stood for 26000 frames against 1 to 3 amphibious units at a time while 43 tanks
-		// were counted for the wave (match #18296).
-		BuildingClass* const pWaterWaveBld = (pVisibleEnemyBld && pWaveTargetCell->LandType == LandType::Water
-			&& pVisibleEnemyBld->GetMapCoords().DistanceFrom(pWaveTargetCell->MapCoords) <= 4.0) ? pVisibleEnemyBld : nullptr;
+		// Sends a unit at the target in the water (pWaterWaveBld): false for one that does not get at it. A
+		// ship of another sea is so left to the naval pick, and a land unit's wave goal is its firing cell.
+		int landAtWaterTarget = 0;
+		int shipsAtWaterTarget = 0;
 
-		auto const reachesFromShore = [pWaterWaveBld](const FootClass* pFoot, int zone)
+		auto const attackWaterTarget = [&](FootClass* pFoot)
 		{
-			return pWaterWaveBld && zone >= 0 && IsBuildingEnterableFromZone(pWaterWaveBld, zone) && CanFootDamageBuildings(pFoot);
-		};
+			if (!pWaterWaveBld)
+				return false;
 
-		auto const fireFromShore = [pWaterWaveBld](FootClass* pFoot)
-		{
+			if (!IsWaterBound(pFoot->GetTechnoType()))
+			{
+				auto const pFiringCell = ShoreFiringCell(pFoot, pWaterWaveBld);
+
+				if (!pFiringCell || !OrderShoreFire(pFoot, pWaterWaveBld))
+					return false;
+
+				waveMacro.WaveGoals[pFoot->UniqueID] = { pFiringCell->MapCoords, ObjectZone(pFoot, MovementZone::Normal),
+					Unsorted::CurrentFrame };
+				landAtWaterTarget++;
+
+				return true;
+			}
+
+			if (!ShipReachesWaterBuilding(pFoot, pWaterWaveBld) || !CanFootDamageBuildings(pFoot))
+				return false;
+
 			if (pFoot->Target != pWaterWaveBld || pFoot->CurrentMission != Mission::Attack)
 			{
 				pFoot->ClearMegaMissionData();
 				pFoot->SetTarget(pWaterWaveBld);
 				pFoot->QueueMission(Mission::Attack, true);
 			}
+
+			shipsAtWaterTarget++;
+
+			return true;
 		};
 
 		for (size_t i = reserveCount; i < idleCombatUnits.size(); ++i)
@@ -14204,9 +14300,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			// (user: its mission waits meanwhile); with no operation it waits on its island.
 			const bool goalInWater = (pUnitWaveGoal->LandType == LandType::Water);
 
-			if (!canCrossWaterDirectly && goalInWater && pUnitWaveGoal == pWaveTargetCell && reachesFromShore(pU, uz))
+			if (!canCrossWaterDirectly && goalInWater && pUnitWaveGoal == pWaveTargetCell && attackWaterTarget(pU))
 			{
-				fireFromShore(pU);
 				NoteExpertCommand(pHouse, pU, CreditSourceWave);
 				waveDispatchedUIDs.insert(pU->UniqueID);
 				dispatchedVeh++;
@@ -14348,14 +14443,14 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			const int footZone = ObjectZone(pI, pI->Type->MovementZone);
 			const int goalFootZone = MapClass::Instance.GetMovementZoneType(pInfWaveGoal->MapCoords, pI->Type->MovementZone, false);
 
-			if (!canInfCrossWater && infGoalInWater && pInfWaveGoal == pWaveTargetCell && reachesFromShore(pI, iz))
+			if (!canInfCrossWater && infGoalInWater && pInfWaveGoal == pWaveTargetCell && pWaterWaveBld
+				&& ShoreFiringCell(pI, pWaterWaveBld))
 			{
 				constexpr int waveInfShoreLine = __LINE__;
 
-				if (!MayOrderUnit(pI, pWaterWaveBld->GetMapCoords(), __FILE__, waveInfShoreLine))
+				if (!MayOrderUnit(pI, pWaterWaveBld->GetMapCoords(), __FILE__, waveInfShoreLine) || !attackWaterTarget(pI))
 					continue;
 
-				fireFromShore(pI);
 				NoteExpertCommand(pHouse, pI, CreditSourceWave);
 				waveDispatchedUIDs.insert(pI->UniqueID);
 				dispatchedInf++;
@@ -14419,23 +14514,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			if (newWave && !endgameRemnantHunt && counted >= static_cast<size_t>(WaveShortCountedLeast)
 				&& sent * 100 <= counted * static_cast<size_t>(WaveShortSentPercent))
 			{
-				auto& shortTargets = waveMacro.ShortWaveTargets;
-				const int now = Unsorted::CurrentFrame;
-				std::erase_if(shortTargets, [now](const NeuralResistedPlace& place)
-					{ return now - place.Frame > WaveShortMemoryFrames || now < place.Frame; });
-				const CellStruct shortCell = pWaveTargetCell->MapCoords;
-				const bool known = std::any_of(shortTargets.begin(), shortTargets.end(),
-					[&shortCell](const NeuralResistedPlace& place) { return place.Cell.DistanceFrom(shortCell) <= WaveShortTargetCells; });
-
-				if (!known)
-				{
-					shortTargets.push_back({ shortCell, -1, static_cast<int>(counted), now });
-					CountDecision(NeuralDecision::WaveShort, pHouse->ArrayIndex);
-
-					Debug::Log("[NeuralAI] Frame %d | House #%d wave short at (%d,%d): %u counted, %u sent (%u handed to transports), the place waits %d frames\n",
-						now, pHouse->ArrayIndex, shortCell.X, shortCell.Y, static_cast<unsigned>(counted),
-						static_cast<unsigned>(sent), static_cast<unsigned>(handedVeh + handedInf), WaveShortMemoryFrames);
-				}
+				noteShortWavePlace(counted, sent, handedVeh + handedInf);
 			}
 		}
 
@@ -14540,6 +14619,16 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 							pTargetObject ? pTargetObject->UniqueID : 0u, (pTargetTechno && pTargetTechno->Owner) ? pTargetTechno->Owner->ArrayIndex : -1,
 							remnantPhase ? 1 : 0, endgameRemnantHunt ? 1 : 0);
 					}
+				}
+
+				// TEMP diagnostic: what a new wave at a building in the water sends.
+				if (pWaterWaveBld && MayLogShoreFire())
+				{
+					Debug::Log("[NeuralAI] House %d shore fire (TEMP): wave at %s (%d,%d), %d land units and %d ships sent, %d units and "
+						"%d soldiers of %d and %d idle reach it, frame %d.\n", pHouse->ArrayIndex, pWaterWaveBld->Type->ID,
+						pWaterWaveBld->GetMapCoords().X, pWaterWaveBld->GetMapCoords().Y, landAtWaterTarget, shipsAtWaterTarget,
+						static_cast<int>(waveAbleUnits), static_cast<int>(waveAbleInf), static_cast<int>(idleCombatUnits.size()),
+						static_cast<int>(idleCombatInf.size()), Unsorted::CurrentFrame);
 				}
 
 				if (!endgameRemnantHunt)
