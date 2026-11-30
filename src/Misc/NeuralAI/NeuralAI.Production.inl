@@ -4970,11 +4970,12 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				}
 			}
 
-			if (NeuralAI::HeadlessMode)
-				NotePickCandidate(pHouse, pBld->BuildCat == BuildCat::Combat ? PickEvalDefenses : PickEvalStructures,
-					candSlot, candFree, pBld->ArrayIndex, score);
+			const int pickQueue = pBld->BuildCat == BuildCat::Combat ? PickEvalDefenses : PickEvalStructures;
 
-			NoteRuleAdvice(pHouse, candSlot, candFree, score);
+			if (NeuralAI::HeadlessMode)
+				NotePickCandidate(pHouse, pickQueue, candSlot, candFree, pBld->ArrayIndex, score);
+
+			NoteRuleAdvice(pHouse, pickQueue, candSlot, candFree, score);
 
 			if (score > bestBldScore)
 			{
@@ -5634,7 +5635,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		// The network's rule state inputs of the buildings (NeuralRuleAdviceFirst).
 		GetMacroState(pHouse).RuleBuildingInputs = {
 			ClampInt8(airDefenseDeficit * 12),
-			ClampInt8(groundThreatDefenseDeficit * 15),
+			ClampInt8(groundThreatDefenseDeficit * 4),
 			ClampInt8(frontlineDefenseDeficit * 30),
 			static_cast<int8_t>(enemyCloseToOurBuildings ? 80 : -80),
 			static_cast<int8_t>(wasRecentlyAttacked ? 80 : -80),
@@ -7610,7 +7611,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			if (NeuralAI::HeadlessMode)
 				NotePickCandidate(pHouse, 3, candSlot, candFree, pUnit->ArrayIndex, score);
 
-			NoteRuleAdvice(pHouse, candSlot, candFree, score);
+			NoteRuleAdvice(pHouse, 3, candSlot, candFree, score);
 
 			if (score > bestNavalScore)
 			{
@@ -7902,7 +7903,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			if (NeuralAI::HeadlessMode)
 				NotePickCandidate(pHouse, 2, candSlot, candFree, pUnit->ArrayIndex, score);
 
-			NoteRuleAdvice(pHouse, candSlot, candFree, score);
+			NoteRuleAdvice(pHouse, 2, candSlot, candFree, score);
 
 			if (score > bestUnitScore)
 			{
@@ -8705,7 +8706,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		if (NeuralAI::HeadlessMode)
 			NotePickCandidate(pHouse, 1, candSlot, candFree, pInf->ArrayIndex, score);
 
-		NoteRuleAdvice(pHouse, candSlot, candFree, score);
+		NoteRuleAdvice(pHouse, 1, candSlot, candFree, score);
 
 		if (score > bestInfScore)
 		{
