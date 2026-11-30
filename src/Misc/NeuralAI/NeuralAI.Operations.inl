@@ -164,6 +164,73 @@ namespace
 		return nearest;
 	}
 
+	// TEMP diagnostic (zone numbers, 2026-11-30): how often the lands of the operations are read again,
+	// one line a house every LogFrames. The counts are since the match began; the time goes to the log
+	// only, and only readings with operations are timed.
+	struct NeuralOpLandReadings
+	{
+		int Asked { 0 };
+		int Read { 0 };
+		int Frame { -1 };
+		int InFrame { 0 };
+		int MostInFrame { 0 };
+		size_t MostOperations { 0 };
+		int Timed { 0 };
+		double TotalMs { 0.0 };
+		double MostMs { 0.0 };
+		int LogFrame { 0 };
+	};
+
+	void NoteOpLandReading(size_t operations, bool read, double ms)
+	{
+		constexpr int LogFrames = 4500;
+		static int logSerial = -1;
+		static std::array<NeuralOpLandReadings, 32> houses {};
+		const int now = Unsorted::CurrentFrame;
+
+		if (logSerial != NeuralMatchSerial)
+		{
+			logSerial = NeuralMatchSerial;
+			houses.fill(NeuralOpLandReadings {});
+		}
+
+		if (CurrentAIHouseIndex < 0 || CurrentAIHouseIndex >= static_cast<int>(houses.size()))
+			return;
+
+		auto& house = houses[static_cast<size_t>(CurrentAIHouseIndex)];
+		house.Asked++;
+
+		if (house.Frame != now)
+		{
+			house.Frame = now;
+			house.InFrame = 0;
+		}
+
+		if (read)
+		{
+			house.Read++;
+			house.InFrame++;
+			house.MostInFrame = std::max(house.MostInFrame, house.InFrame);
+
+			if (operations > 0)
+			{
+				house.MostOperations = std::max(house.MostOperations, operations);
+				house.Timed++;
+				house.TotalMs += ms;
+				house.MostMs = std::max(house.MostMs, ms);
+			}
+		}
+
+		if (now - house.LogFrame < LogFrames)
+			return;
+
+		house.LogFrame = now;
+		Debug::Log("[NeuralAI] TEMP operation lands: house %d, asked %d times, read %d times, %d in one frame at most; %d readings "
+			"with operations, %d operations at most, %.4f ms on average, %.4f at most, frame %d.\n", CurrentAIHouseIndex, house.Asked,
+			house.Read, house.MostInFrame, house.Timed, static_cast<int>(house.MostOperations),
+			house.TotalMs / std::max(1, house.Timed), house.MostMs, now);
+	}
+
 	// Reads the zones of the lands of the house's operations again (RefreshLandZone), before they are
 	// compared with those of the map. Of the requests of a frame, only the first does. It is always
 	// done (force) when UpdateSpecOps starts and before the operations are updated: a superweapon of
@@ -173,8 +240,13 @@ namespace
 	void RefreshTransportOpLands(NeuralHouseMacroState& macro, bool force)
 	{
 		if (!force && macro.OpLandsFrame == Unsorted::CurrentFrame)
+		{
+			NoteOpLandReading(macro.TransportOps.size(), false, 0.0); // TEMP diagnostic
 			return;
+		}
 
+		LARGE_INTEGER start {}; // TEMP diagnostic
+		QueryPerformanceCounter(&start);
 		macro.OpLandsFrame = Unsorted::CurrentFrame;
 
 		for (auto& op : macro.TransportOps)
@@ -184,6 +256,8 @@ namespace
 			RefreshLandZone(op.FieldLand, op.FieldZone);
 			RefreshLandZone(op.HomeLand, op.HomeZone);
 		}
+
+		NoteOpLandReading(macro.TransportOps.size(), true, ElapsedMs(start)); // TEMP diagnostic
 	}
 
 	// Takes the cell the target's land of an operation is read from: its landing, where the loads are
