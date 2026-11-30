@@ -49,10 +49,11 @@ namespace
 		int BreachFrame { 0 };
 		int BreachPieces { 0 };
 		bool BreachReinforced { false };
-		// A breach made from another land than the engineer's: the engineer's land (-1: same land),
-		// from where engineer and breakers go over by transport, and whether a breaker stands on the
-		// land of the wall yet (the breach's time runs from then).
+		// A breach made from another land than the engineer's: the engineer's land (-1: same land) and
+		// the cell it was read from, from where engineer and breakers go over by transport, and whether
+		// a breaker stands on the land of the wall yet (the breach's time runs from then).
 		int BreachFerryZone { -1 };
+		NeuralLandCell BreachFerryLand {};
 		bool BreachLanded { false };
 		std::vector<DWORD> Breachers {};
 	};
@@ -2224,12 +2225,16 @@ namespace
 	bool UpdateSpecOpsBreach(HouseClass* pHouse, NeuralSpecOpsState& state, NeuralSpecOpsCapture& capture, BuildingClass* pTarget, int now);
 	void ReleaseSpecOpsBreachers(HouseClass* pHouse, const NeuralSpecOpsCapture& capture);
 	bool RequestTransportOperation(HouseClass* pHouse, NeuralOpClient client, FootClass* pFoot, const CellStruct& target);
+	void RefreshTransportOpLands(NeuralHouseMacroState& macro, bool force);
 
 	// Per AI tick: tech memory (every 150 frames), opportunity summary, captures and spies upkeep.
 	void UpdateSpecOps(HouseClass* pHouse)
 	{
 		if (!pHouse || pHouse->ArrayIndex < 0 || pHouse->ArrayIndex >= 32)
 			return;
+
+		// The superweapons of the tick are out by now, and they can change the zones.
+		RefreshTransportOpLands(GetMacroState(pHouse), true);
 
 		auto& state = GetSpecOpsState(pHouse);
 		const int now = Unsorted::CurrentFrame;
@@ -2914,10 +2919,13 @@ namespace
 		if (it == macro.TransportOpOf.end())
 			return -1;
 
-		for (auto const& op : macro.TransportOps)
+		for (auto& op : macro.TransportOps)
 		{
 			if (op.Id == it->second && !op.Over)
+			{
+				RefreshLandZone(op.TargetLand, op.TargetZone);
 				return op.TargetZone;
+			}
 		}
 
 		return -1;
@@ -3053,6 +3061,13 @@ namespace
 		}
 	}
 
+	// Reads the zones of a breach again (RefreshLandZone): the approach is ground of the wall's land.
+	void RefreshBreachZones(NeuralSpecOpsCapture& capture)
+	{
+		RefreshLandZone({ capture.BreachApproach, false }, capture.BreachZone);
+		RefreshLandZone(capture.BreachFerryLand, capture.BreachFerryZone);
+	}
+
 	// Keeps the breach into a walled-in tech going, every AI tick (the engineer may be walking and
 	// out of the micro's reach): the breakers shoot the wall piece and, once it is down, either the
 	// way in is open and the op goes on as any other or the next piece is taken. The engine
@@ -3072,6 +3087,8 @@ namespace
 
 			return false;
 		};
+
+		RefreshBreachZones(capture);
 
 		if (!IsWallPieceAt(capture.BreachCell))
 		{
@@ -3394,6 +3411,10 @@ namespace
 				capture.BreachZone = zone;
 				capture.BreachFrame = now;
 				capture.BreachFerryZone = zone != engineerZone ? engineerZone : -1;
+				capture.BreachFerryLand = {};
+
+				if (zone != engineerZone)
+					capture.BreachFerryLand = { pEngineer->GetMapCoords(), pEngineer->OnBridge };
 
 				for (auto const pBreacher : breachers)
 					capture.Breachers.push_back(pBreacher->UniqueID);
@@ -3454,6 +3475,8 @@ namespace
 		// is open and the engineer then walks in as on any other capture.
 		if (pCapture->BreachCell != CellStruct::Empty)
 		{
+			RefreshBreachZones(*pCapture);
+
 			// Across the water: the engineer goes over to our side of the wall by transport, with its
 			// breakers when they board on the same beach.
 			if (pCapture->BreachFerryZone >= 0 && !pEngineer->InLimbo
