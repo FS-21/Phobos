@@ -133,17 +133,18 @@ namespace
 	// A group of capital units of one domain (ground, air, sea): UpdateCapitalGroups.
 	struct NeuralCapitalGroup
 	{
-		std::vector<DWORD> Members {};
-		bool Attacking { false };
-		DWORD TargetID { 0 };
+		// The units that set out and the building each one goes for: 0 for one that waits where it is, as
+		// it can attack a building but too few can go there with it.
+		std::map<DWORD, DWORD> Members {};
 		int StartValue { 0 };
 		// The ground group's: since when it has waited for more units against the ships by a building in
-		// the water (CapitalShoreWaitFrames, -1 not); since when the held units of each ground (their
-		// movement zone and the zone they stand on) have had no target they reach (CapitalNoTargetFrames);
-		// and the units that went with the waves for it, until they are back near home (CapitalHomeCells).
+		// the water (CapitalShoreWaitFrames, -1 not).
 		int ShoreWaitSince { -1 };
-		std::map<std::pair<int, int>, int> NoTargetSince {};
-		std::unordered_set<DWORD> WithWaves {};
+		// The ground and the sea group's: since when each unit has waited for a building it can attack or
+		// for enough units to go there with (CapitalNoTargetFrames), and the units let go for it: those of
+		// the ground go with the waves, the ships look for their own targets.
+		std::map<DWORD, int> WaitSince {};
+		std::unordered_set<DWORD> LetGo {};
 	};
 
 	// The value the next group of a plan against an enemy house must set out with after a group of it was
@@ -4375,13 +4376,22 @@ namespace
 	constexpr int ShoreCellsKeepFrames = 450;
 	constexpr double CapitalShoreShipCells = 15.0;
 	constexpr int CapitalShoreWaitFrames = 2700;
-	// Capital ground units with no target they reach for this long go with the waves. One that left is held
-	// again only within CapitalHomeCells of home, where a capital group sets out from, and off a wave
-	// march: a target that turns up, often the one its wave found, does not call it back across the map.
+	// Capital ground units with no building they can attack for this long go with the waves, and so do
+	// those with too few units to set out with; ships with too few look for their own targets (user
+	// approved, 2026-11-30: «Sí, añade C»). One let go is held again only within CapitalHomeCells of home,
+	// where a capital group sets out from, off a wave march and once a group can set out with it: a
+	// building that turns up, often the one its wave found, does not call it back across the map. The
+	// wait for more units does not run on the way home, except for one that has stood still for
+	// CapitalStillFrames.
 	constexpr int CapitalNoTargetFrames = 1800;
 	constexpr double CapitalHomeCells = 12.0;
-	// TEMP diagnostic: the lines a match of the shore fire and of the capital units let go.
-	constexpr int ShoreFireLogLines = 60;
+	constexpr int CapitalStillFrames = 450;
+	// What each percent of the group's strength that cannot attack a building takes off its score: with
+	// half of it left out, as much as a superweapon is worth over the plainest building. A building that
+	// all of them can attack scores as before.
+	constexpr int CapitalShareWeight = 4;
+	// TEMP diagnostic: the lines a match of the shore fire and of the capital units sent out or let go.
+	constexpr int ShoreFireLogLines = 120;
 	// A route leg that would end on a bridge deck runs this many route cells past its far end.
 	constexpr size_t RouteLegPastBridgeCells = 4;
 	// A ground target off the unit's zone stands for the nearest cell of the zone this near to it.
