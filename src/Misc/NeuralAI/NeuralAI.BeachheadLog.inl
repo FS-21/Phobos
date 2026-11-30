@@ -81,6 +81,10 @@ namespace
 		std::array<DWORD, 3> PrimaryID {};
 		std::array<int, 3> PrimaryTicks {};
 		std::array<int, 3> PrimaryThereTicks {};
+		// The AI ticks of the house, those with a building of ours on an enemy's landmass and the first one.
+		int Ticks { 0 };
+		int BaseThereTicks { 0 };
+		int BaseThereFrame { -1 };
 		std::array<int, static_cast<size_t>(BeachheadLogUnit::Count)> Made {};
 		std::array<int, static_cast<size_t>(BeachheadLogUnit::Count)> MadeThere {};
 		std::array<int, static_cast<size_t>(BeachheadLogBuilding::Count)> Placed {};
@@ -1484,12 +1488,12 @@ namespace
 		Debug::Log("[NeuralAI] House %d beachhead log (TEMP) units: on enemy land now: yards %d, refineries %d, war factories %d, barracks %d, "
 			"shipyards %d, defenses %d, power %d, other %d; made there of all: MCVs %d/%d, harvesters %d/%d, refinery deployers %d/%d, "
 			"other deployers %d/%d, carriers %d/%d, other %d/%d; products moved %d, to enemy land %d; ticks of the primary there: "
-			"war factory %d/%d, barracks %d/%d, shipyard %d/%d, frame %d.\n",
+			"war factory %d/%d, barracks %d/%d, shipyard %d/%d; AI ticks with a building there %d/%d, the first at frame %d, frame %d.\n",
 			pHouse->ArrayIndex, yardsThere, there[0], there[1], there[2], there[3], there[4], there[5], there[6],
 			log.MadeThere[0], log.Made[0], log.MadeThere[1], log.Made[1], log.MadeThere[2], log.Made[2], log.MadeThere[3], log.Made[3],
 			log.MadeThere[4], log.Made[4], log.MadeThere[5], log.Made[5], log.Transfers, log.TransfersThere,
 			log.PrimaryThereTicks[0], log.PrimaryTicks[0], log.PrimaryThereTicks[1], log.PrimaryTicks[1],
-			log.PrimaryThereTicks[2], log.PrimaryTicks[2], now);
+			log.PrimaryThereTicks[2], log.PrimaryTicks[2], log.BaseThereTicks, log.Ticks, log.BaseThereFrame, now);
 
 		Debug::Log("[NeuralAI] House %d beachhead log (TEMP) buildings: placed there of all: refineries %d/%d, war factories %d/%d, barracks %d/%d, "
 			"shipyards %d/%d, defenses %d/%d, power %d/%d, other %d/%d; factory over a refinery in %d of %d picks; "
@@ -1548,6 +1552,17 @@ namespace
 		auto const enemies = CollectBeachheadLogEnemies(pHouse);
 		const int homeZone = BeachheadLogHomeZone(*pLog);
 		const int now = Unsorted::CurrentFrame;
+
+		pLog->Ticks++;
+
+		if (std::any_of(pHouse->Buildings.begin(), pHouse->Buildings.end(), [pHouse, homeZone, &enemies](BuildingClass* pBld)
+			{ return pBld && pBld->IsAlive && !pBld->InLimbo && IsBeachheadLogBuildingThere(pHouse, pBld, homeZone, enemies); }))
+		{
+			pLog->BaseThereTicks++;
+
+			if (pLog->BaseThereFrame < 0)
+				pLog->BaseThereFrame = now;
+		}
 
 		UpdateBeachheadLogYards(pHouse, *pLog, enemies, homeZone);
 		UpdateBeachheadLogProducts(pHouse, *pLog, enemies, homeZone);
