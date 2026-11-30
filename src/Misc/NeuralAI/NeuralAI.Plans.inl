@@ -1629,8 +1629,10 @@ namespace
 	//   unit alone (user approved, 2026-11-30: «Sí, que ataque»). Those that can attack none go home. One
 	//   on a cell of no zone, of which nothing is known, is asked again at each check, and goes home after
 	//   CapitalNoTargetFrames. No unit changes its building before it falls.
-	// - Until no member has a building to go for, what is built meanwhile gathers for the next group. The
-	//   group pulls back once it is down to 40% of its starting value.
+	// - While at least that least number of members (one airship) have a building to go for, what is
+	//   built meanwhile gathers for the next group. With fewer, it sets out too, and those out go on with
+	//   their own building. The group pulls back once it is down to 40% of its starting value, which each
+	//   group that sets out counts again with all the members.
 	// - Airships and long-range members (8+ cells) attack the building directly, so the engine stops them
 	//   at range. The rest attack-move. A land unit goes to where it fires from at a building in the
 	//   water (OrderShoreFire), and a ground group sets out for one with as many units that can attack
@@ -2100,8 +2102,11 @@ namespace
 			if (attackers.empty())
 				group.Members.clear();
 
-			const bool isOut = std::any_of(attackers.begin(), attackers.end(),
-				[&group](UnitClass* pUnit) { return group.Members[pUnit->UniqueID] != 0; });
+			// Fewer than the least number out with a building to go for hold no other group back. Airships
+			// do, even a single one, as before.
+			const size_t unitsOut = static_cast<size_t>(std::count_if(attackers.begin(), attackers.end(),
+				[&group](UnitClass* pUnit) { return group.Members[pUnit->UniqueID] != 0; }));
+			const bool isOut = unitsOut >= (domain == 1 ? 1 : need);
 			int heldAgain = 0;
 
 			for (auto const pUnit : rest)
