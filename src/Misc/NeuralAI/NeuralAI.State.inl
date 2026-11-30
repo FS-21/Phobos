@@ -4382,10 +4382,12 @@ namespace
 	// targets (user approved, 2026-11-30: «Sí, añade C»). One let go is held again only within
 	// CapitalHomeCells of home, where a capital group sets out from, off a wave march and once a group can
 	// set out with it: a building that turns up, often the one its wave found, does not call it back across
-	// the map. The wait for more units does not run on the way home, except for one that has stood still
-	// for CapitalStillFrames, nor while fewer than the least number of their domain are held: those wait
-	// for more to be built, as the user prefers big groups. Out with the group, the same time is the most
-	// that one on a cell of no zone waits before it goes home.
+	// the map. The wait for more units does not start on the way home, except for one that has stood still
+	// for CapitalStillFrames. Once started it goes on wherever the unit is: held ships swing away from home
+	// and back, 10 to 20 cells from the yard, and each time their wait started again, so none was ever let
+	// go (scene c_barcos_pocos_pueden). It does not run while fewer than the least number of their domain
+	// are held: those wait for more to be built, as the user prefers big groups. Out with the group, the
+	// same time is the most that one on a cell of no zone waits before it goes home.
 	constexpr int CapitalNoTargetFrames = 1800;
 	constexpr double CapitalHomeCells = 12.0;
 	constexpr int CapitalStillFrames = 450;

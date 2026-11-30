@@ -2179,7 +2179,10 @@ namespace
 					if (outlook == CapitalOutlook::NoTarget)
 						waits = domain == 0;
 					else if (outlook == CapitalOutlook::TooFew && enoughHeld)
-						waits = isNearHome(pUnit) || IsFootHeldStill(pHouse, pUnit, CapitalStillFrames);
+					{
+						waits = isNearHome(pUnit) || group.WaitSince.contains(pUnit->UniqueID)
+							|| IsFootHeldStill(pHouse, pUnit, CapitalStillFrames);
+					}
 				}
 
 				if (waits && hasWaited(pUnit))
