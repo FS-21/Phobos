@@ -2901,6 +2901,34 @@ namespace
 		return zone > 1 && zone != NoZoneId;
 	}
 
+	// TEMP diagnostic (zone numbers, 2026-11-30): a kept zone read again under another number, once per
+	// cell and frame.
+	void LogLandZoneChange(const NeuralLandCell& land, int oldZone, int newZone)
+	{
+		constexpr int LogLines = 200;
+		static int logSerial = -1;
+		static int logCount = 0;
+		static int lastFrame = -1;
+		static CellStruct lastCell = CellStruct::Empty;
+		const int now = Unsorted::CurrentFrame;
+
+		if (logSerial != NeuralMatchSerial)
+		{
+			logSerial = NeuralMatchSerial;
+			logCount = 0;
+			lastFrame = -1;
+		}
+
+		if (oldZone == newZone || logCount >= LogLines || (lastFrame == now && lastCell == land.Cell))
+			return;
+
+		logCount++;
+		lastFrame = now;
+		lastCell = land.Cell;
+		Debug::Log("[NeuralAI] TEMP kept zone: house %d, land of (%d,%d)%s goes from zone %d to %d, frame %d.\n", CurrentAIHouseIndex,
+			land.Cell.X, land.Cell.Y, land.Deck ? " on the deck" : "", oldZone, newZone, now);
+	}
+
 	// Reads a kept ground zone again from its cell. The engine numbers the zones anew when a bridge, a
 	// wall or a tree changes, and an old number then often names other land: a zone kept from an earlier
 	// frame is read again before it is compared. With no ground on the cell now (a wall) it stays.
@@ -2912,7 +2940,10 @@ namespace
 		const int zoneNow = MapClass::Instance.GetMovementZoneType(land.Cell, MovementZone::Normal, land.Deck);
 
 		if (IsGroundZone(zoneNow))
+		{
+			LogLandZoneChange(land, zone, zoneNow);
 			zone = zoneNow;
+		}
 	}
 
 	// Takes a cell to read a kept ground zone from later (RefreshLandZone), if its ground (not the deck
