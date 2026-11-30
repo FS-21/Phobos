@@ -1571,6 +1571,26 @@ namespace
 		return IsNavalShoreWithin(CellClass::Coord2Cell(pBld->GetCenterCoords()), movementZone, zone, reach);
 	}
 
+	// Whether a known enemy defense reaches any cell of a building (IsCellInKnownEnemyDefenseReach). One
+	// that hits the ground reaches itself.
+	bool IsBuildingInKnownEnemyDefenseReach(HouseClass* pHouse, BuildingClass* pBld)
+	{
+		const CellStruct corner = pBld->GetMapCoords();
+		const int width = pBld->Type->GetFoundationWidth();
+		const int height = pBld->Type->GetFoundationHeight(false);
+
+		for (int dy = 0; dy < height; ++dy)
+		{
+			for (int dx = 0; dx < width; ++dx)
+			{
+				if (IsCellInKnownEnemyDefenseReach(pHouse, { static_cast<short>(corner.X + dx), static_cast<short>(corner.Y + dy) }, 0))
+					return true;
+			}
+		}
+
+		return false;
+	}
+
 	// What the units of a kind can do (UpdateCapitalGroups): attack no known building, attack one that too
 	// few units ready near home can attack, or set out.
 	enum class CapitalOutlook
@@ -1601,15 +1621,18 @@ namespace
 	{
 		BuildingClass* Target { nullptr };
 		int Value { 0 };
+		size_t Units { 0 };
 	};
 
-	// TEMP diagnostic: what UpdateCapitalGroups asks of CanUnitAttackBuilding, per house.
+	// TEMP diagnostic: what UpdateCapitalGroups asks of CanUnitAttackBuilding, per house, and the
+	// buildings whose defenses it looks at (Defenses).
 	struct CapitalCheckCounts
 	{
 		int Serial { -1 };
 		int Frame { 0 };
 		int Updates { 0 };
 		int Checks { 0 };
+		int Defenses { 0 };
 		int Most { 0 };
 		int MostKinds { 0 };
 		int MostBuildings { 0 };
@@ -1638,9 +1661,16 @@ namespace
 	//   water (OrderShoreFire), and a ground group sets out for one with as many units that can attack
 	//   it as enemy ships were seen by it (CapitalShore*).
 	// - Off the group, ground units that can attack nothing, and ground units and ships with too few to
-	//   set out with, are let go after CapitalNoTargetFrames. See LetGo in NeuralCapitalGroup. While
-	//   fewer than that least number of their domain are held, the wait for more units does not run:
-	//   more have to be built. An airship is never let go.
+	//   set out with, wait CapitalNoTargetFrames. The first are then let go. Those with too few set out,
+	//   even a single one, for a building they can attack that no known enemy defense reaches, and for one
+	//   in the water only with as many units as enemy ships were seen by it (user approved, 2026-11-30:
+	//   «Salir si no hay defensas»). The others ready near home with too few that can attack it go along.
+	//   With no such building, they are let go too. When the building of some that set out so falls, they
+	//   join a party that has that least number with them or is at a building no known defense reaches,
+	//   else go for such a building, else go home. There they can set out so again or are let go, with no
+	//   new wait, unless the group pulled back. They hold no other group back. See LetGo, Waited and Few
+	//   in NeuralCapitalGroup. The wait for more units does not start or go on while fewer than that least
+	//   number of their domain are held: more have to be built. An airship is never let go.
 	// Units in strategic plans or on repair trips are left out. Every 90 frames.
 	void UpdateCapitalGroups(HouseClass* pHouse)
 	{
@@ -1725,17 +1755,33 @@ namespace
 		};
 
 		int checks = 0;
+		int defenseChecks = 0;
 		int kindCount = 0;
+
+		// Whether a known enemy defense reaches each building: 1 yes, 0 no, -1 not asked yet.
+		std::vector<signed char> defended(targets.size(), -1);
+
+		auto const isDefended = [&](size_t index)
+		{
+			if (defended[index] < 0)
+			{
+				defended[index] = IsBuildingInKnownEnemyDefenseReach(pHouse, targets[index]) ? 1 : 0;
+				++defenseChecks;
+			}
+
+			return defended[index] > 0;
+		};
 
 		for (int domain = 0; domain < 3; ++domain)
 		{
 			auto& group = macro.CapitalGroups[static_cast<size_t>(domain)];
 			auto& units = pool[static_cast<size_t>(domain)];
 			std::sort(units.begin(), units.end(), [](UnitClass* a, UnitClass* b) { return a->UniqueID < b->UniqueID; });
+			std::erase_if(group.Few, [&group](DWORD uid) { return !group.Members.contains(uid); });
 
 			// The list of those let go outlives a plan, a transport or a repair trip that takes one of them
 			// meanwhile: only the dead leave it.
-			if (!group.LetGo.empty())
+			if (!group.LetGo.empty() || !group.Waited.empty())
 			{
 				std::unordered_set<DWORD> alive;
 
@@ -1746,6 +1792,7 @@ namespace
 				}
 
 				std::erase_if(group.LetGo, [&alive](DWORD uid) { return !alive.contains(uid); });
+				std::erase_if(group.Waited, [&alive](DWORD uid) { return !alive.contains(uid); });
 			}
 
 			// Units on a cell of no zone (a factory exit, a bridge ramp) come last: they count with their type.
@@ -1836,10 +1883,13 @@ namespace
 			if (!group.Members.empty() && (attackers.empty() || value * 100 < group.StartValue * 40))
 			{
 				group.Members.clear();
+				group.Few.clear();
 				CountDecision(NeuralDecision::CapitalGroupRetreat, pHouse->ArrayIndex);
 
 				for (auto const pUnit : attackers)
 				{
+					// Beaten: it waits for more again.
+					group.Waited.erase(pUnit->UniqueID);
 					pUnit->SetTarget(nullptr);
 					IssueMoveOrder(pUnit, pRally, 6.0);
 				}
@@ -1915,8 +1965,11 @@ namespace
 
 			// The index in targets of the best building that at least `least` of these units can attack, or
 			// targets.size() with none. shipsHold: one in the water was left out because more enemy ships were
-			// seen by it than units can attack it; with no pointer given the ships are not weighed.
-			auto const pickTarget = [&](const std::vector<UnitClass*>& from, size_t least, bool* shipsHold)
+			// seen by it than units can attack it; with no pointer given the ships are not weighed. With
+			// pWaited, the units among them that may set out with too few, only a building one of those can
+			// attack and no known defense reaches.
+			auto const pickTarget = [&](const std::vector<UnitClass*>& from, size_t least, bool* shipsHold,
+				const std::vector<UnitClass*>* pWaited)
 			{
 				std::vector<int> counts(kinds.size(), 0);
 				std::vector<UnitClass*> first(kinds.size(), nullptr);
@@ -1955,6 +2008,12 @@ namespace
 
 					if (!pLead || able < static_cast<int>(least))
 						continue;
+
+					if (pWaited && (std::none_of(pWaited->begin(), pWaited->end(),
+						[&](UnitClass* pUnit) { return attacks(kindFor(pUnit), index); }) || isDefended(index)))
+					{
+						continue;
+					}
 
 					auto const pBld = targets[index];
 					const CellStruct bc = pBld->GetMapCoords();
@@ -1997,6 +2056,7 @@ namespace
 				if (itParty->second.Target)
 				{
 					itParty->second.Value += kindFor(pUnit).Value;
+					++itParty->second.Units;
 				}
 				else
 				{
@@ -2006,12 +2066,14 @@ namespace
 			}
 
 			// Sends units for the best building, those that can attack it, then the others for the best one
-			// they can attack, and so on. Those nothing was found for stay in `from`.
-			auto const sendOut = [&](std::vector<UnitClass*>& from, size_t least, bool* shipsHold)
+			// they can attack, and so on. Those nothing was found for stay in `from`, and in pWaited
+			// (pickTarget) those of it still there.
+			auto const sendOut = [&](std::vector<UnitClass*>& from, size_t least, bool* shipsHold,
+				std::vector<UnitClass*>* pWaited = nullptr)
 			{
-				while (!from.empty())
+				while (!from.empty() && !(pWaited && pWaited->empty()))
 				{
-					const size_t index = pickTarget(from, least, shipsHold);
+					const size_t index = pickTarget(from, least, shipsHold, pWaited);
 
 					if (index >= targets.size())
 						break;
@@ -2019,28 +2081,40 @@ namespace
 					auto const pBld = targets[index];
 					auto& party = parties[pBld->UniqueID];
 					party.Target = pBld;
+					std::vector<UnitClass*> sent;
 					std::vector<UnitClass*> left;
 
 					for (auto const pUnit : from)
-					{
-						auto& kind = kindFor(pUnit);
+						(attacks(kindFor(pUnit), index) ? sent : left).push_back(pUnit);
 
-						if (attacks(kind, index))
+					party.Units += sent.size();
+
+					for (auto const pUnit : sent)
+					{
+						group.Members[pUnit->UniqueID] = pBld->UniqueID;
+						party.Value += kindFor(pUnit).Value;
+
+						if (pWaited && party.Units < need)
 						{
-							group.Members[pUnit->UniqueID] = pBld->UniqueID;
-							party.Value += kind.Value;
+							group.Few.insert(pUnit->UniqueID);
+							group.Waited.insert(pUnit->UniqueID);
 						}
 						else
 						{
-							left.push_back(pUnit);
+							group.Few.erase(pUnit->UniqueID);
+							group.Waited.erase(pUnit->UniqueID);
 						}
 					}
 
+					if (pWaited)
+						std::erase_if(*pWaited, [&](UnitClass* pUnit) { return attacks(kindFor(pUnit), index); });
+
 					if (domain != 1 && MayLogShoreFire())
 					{
-						Debug::Log("[NeuralAI] House %d capital units (TEMP): %d of %d %s units go for %s (%d,%d), %d enemy ships seen by it, "
-							"frame %d.\n", pHouse->ArrayIndex, static_cast<int>(from.size() - left.size()), static_cast<int>(from.size()),
+						Debug::Log("[NeuralAI] House %d capital units (TEMP): %d of %d %s units go for %s (%d,%d)%s, %d enemy ships seen by it, "
+							"frame %d.\n", pHouse->ArrayIndex, static_cast<int>(sent.size()), static_cast<int>(from.size()),
 							domain == 0 ? "ground" : "sea", pBld->Type->ID, pBld->GetMapCoords().X, pBld->GetMapCoords().Y,
+							pWaited ? ", which no known defense reaches, after their wait for more" : "",
 							CountSeenEnemyShipsNear(pHouse, pBld->GetMapCoords(), CapitalShoreShipCells), now);
 					}
 
@@ -2048,9 +2122,10 @@ namespace
 				}
 			};
 
-			std::vector<UnitClass*> unassigned;
-
-			for (auto const pUnit : loose)
+			// The strongest party at a building the unit can attack, for one whose building fell. One that set
+			// out with too few joins one with the least number, counting itself, or at a building no known
+			// defense reaches.
+			auto const joinParty = [&](UnitClass* pUnit, bool isFew)
 			{
 				DWORD joinID = 0;
 				int joinValue = 0;
@@ -2062,21 +2137,51 @@ namespace
 
 					const size_t index = static_cast<size_t>(std::find(targets.begin(), targets.end(), party.Target) - targets.begin());
 
-					if (domain == 1 || (index < targets.size() && attacks(kindFor(pUnit), index)))
+					if (domain == 1 || (index < targets.size() && attacks(kindFor(pUnit), index)
+						&& (!isFew || party.Units + 1 >= need || !isDefended(index))))
 					{
 						joinID = partyID;
 						joinValue = party.Value;
 					}
 				}
 
-				if (joinID != 0)
-					group.Members[pUnit->UniqueID] = joinID;
-				else
+				if (joinID == 0)
+					return false;
+
+				group.Members[pUnit->UniqueID] = joinID;
+
+				if (++parties[joinID].Units >= need)
+				{
+					group.Few.erase(pUnit->UniqueID);
+					group.Waited.erase(pUnit->UniqueID);
+				}
+
+				return true;
+			};
+
+			std::vector<UnitClass*> unassigned;
+			std::vector<UnitClass*> unassignedFew;
+
+			for (auto const pUnit : loose)
+			{
+				if (!group.Few.contains(pUnit->UniqueID) && !joinParty(pUnit, false))
 					unassigned.push_back(pUnit);
 			}
 
 			// Out of home no least number holds them back: a single unit attacks what it can.
 			sendOut(unassigned, 1, nullptr);
+
+			// But those that set out with too few go only where they could set out to again.
+			for (auto const pUnit : loose)
+			{
+				if (group.Few.contains(pUnit->UniqueID) && !joinParty(pUnit, true))
+					unassignedFew.push_back(pUnit);
+			}
+
+			bool fewShipsHold = false;
+			std::vector<UnitClass*> waitedFew = unassignedFew;
+			sendOut(unassignedFew, 1, &fewShipsHold, &waitedFew);
+			unassigned.insert(unassigned.end(), unassignedFew.begin(), unassignedFew.end());
 
 			// Those left can attack nothing and go home, where their wait starts again. Those that leave alive
 			// take their part of the starting value along: the share lost stays the same.
@@ -2090,6 +2195,7 @@ namespace
 					continue;
 
 				group.Members.erase(pUnit->UniqueID);
+				group.Few.erase(pUnit->UniqueID);
 				group.WaitSince.erase(pUnit->UniqueID);
 				std::erase(attackers, pUnit);
 				valueLeft -= kindFor(pUnit).Value;
@@ -2102,10 +2208,13 @@ namespace
 			if (attackers.empty())
 				group.Members.clear();
 
-			// Fewer than the least number out with a building to go for hold no other group back. Airships
-			// do, even a single one, as before.
+			// Fewer than the least number out with a building to go for hold no other group back, nor do
+			// those that set out with too few, however many. Airships do, even a single one, as before.
 			const size_t unitsOut = static_cast<size_t>(std::count_if(attackers.begin(), attackers.end(),
-				[&group](UnitClass* pUnit) { return group.Members[pUnit->UniqueID] != 0; }));
+				[&group](UnitClass* pUnit)
+				{
+					return group.Members[pUnit->UniqueID] != 0 && !group.Few.contains(pUnit->UniqueID);
+				}));
 			const bool isOut = unitsOut >= (domain == 1 ? 1 : need);
 			int heldAgain = 0;
 
@@ -2117,6 +2226,7 @@ namespace
 						continue;
 
 					group.LetGo.erase(pUnit->UniqueID);
+					group.Waited.erase(pUnit->UniqueID);
 					++heldAgain;
 				}
 
@@ -2167,10 +2277,15 @@ namespace
 			const bool enoughHeld = others.size() >= need;
 			int noTargetGone = 0;
 			int tooFewGone = 0;
+			std::unordered_set<DWORD> waitOver;
+			std::vector<UnitClass*> waited;
 
 			for (auto const pUnit : others)
 			{
 				bool waits = false;
+				// Back from a building it went for with too few: it has waited already.
+				const bool isBack = domain != 1 && group.Waited.contains(pUnit->UniqueID)
+					&& (isNearHome(pUnit) || IsFootHeldStill(pHouse, pUnit, CapitalStillFrames));
 
 				if (domain != 1)
 				{
@@ -2178,17 +2293,87 @@ namespace
 
 					if (outlook == CapitalOutlook::NoTarget)
 						waits = domain == 0;
-					else if (outlook == CapitalOutlook::TooFew && enoughHeld)
+					else if (outlook == CapitalOutlook::TooFew && (enoughHeld || isBack))
 					{
 						waits = isNearHome(pUnit) || group.WaitSince.contains(pUnit->UniqueID)
 							|| IsFootHeldStill(pHouse, pUnit, CapitalStillFrames);
 					}
 				}
 
-				if (waits && hasWaited(pUnit))
+				if (waits && (isBack || hasWaited(pUnit)))
 				{
+					waitOver.insert(pUnit->UniqueID);
+
+					if (outlookOf(pUnit) == CapitalOutlook::TooFew && pUnit->GetHealthPercentage() >= 0.6)
+						waited.push_back(pUnit);
+				}
+			}
+
+			// Those let go after their wait for more, back near home and doing nothing, may set out too.
+			auto const isFreeAtHome = [&](UnitClass* pUnit)
+			{
+				return group.LetGo.contains(pUnit->UniqueID) && isReady(pUnit) && isIdle(pUnit)
+					&& outlookOf(pUnit) == CapitalOutlook::TooFew;
+			};
+
+			for (auto const pUnit : rest)
+			{
+				if (domain != 1 && group.Waited.contains(pUnit->UniqueID) && isFreeAtHome(pUnit))
+					waited.push_back(pUnit);
+			}
+
+			// Their wait is over: they set out with too few for a building no known defense reaches. The
+			// others ready near home with too few to set out with go along.
+			if (!waited.empty())
+			{
+				std::vector<UnitClass*> company = waited;
+
+				for (auto const pUnit : rest)
+				{
+					const bool isFree = group.LetGo.contains(pUnit->UniqueID) ? isFreeAtHome(pUnit)
+						: (isReady(pUnit) && outlookOf(pUnit) == CapitalOutlook::TooFew
+							&& std::find(others.begin(), others.end(), pUnit) != others.end());
+
+					if (isFree && std::find(company.begin(), company.end(), pUnit) == company.end())
+						company.push_back(pUnit);
+				}
+
+				bool shipsHold = false;
+				std::vector<UnitClass*> staying = company;
+				sendOut(staying, 1, &shipsHold, &waited);
+
+				if (staying.size() < company.size())
+				{
+					if (attackers.empty())
+						group.StartValue = 0;
+
+					for (auto const pUnit : company)
+					{
+						if (!group.Members.contains(pUnit->UniqueID))
+							continue;
+
+						group.StartValue += kindFor(pUnit).Value;
+						group.LetGo.erase(pUnit->UniqueID);
+						waitSince.erase(pUnit->UniqueID);
+						attackers.push_back(pUnit);
+						std::erase(others, pUnit);
+					}
+
+					CountDecision(NeuralDecision::CapitalGroupLaunched, pHouse->ArrayIndex);
+				}
+			}
+
+			for (auto const pUnit : others)
+			{
+				if (waitOver.contains(pUnit->UniqueID))
+				{
+					const bool isTooFew = outlookOf(pUnit) != CapitalOutlook::NoTarget;
 					group.LetGo.insert(pUnit->UniqueID);
-					++(outlookOf(pUnit) == CapitalOutlook::NoTarget ? noTargetGone : tooFewGone);
+
+					if (isTooFew)
+						group.Waited.insert(pUnit->UniqueID);
+
+					++(isTooFew ? tooFewGone : noTargetGone);
 				}
 				else
 				{
@@ -2243,6 +2428,7 @@ namespace
 
 		++count.Updates;
 		count.Checks += checks;
+		count.Defenses += defenseChecks;
 		count.Most = std::max(count.Most, checks);
 		count.MostKinds = std::max(count.MostKinds, kindCount);
 		count.MostBuildings = std::max(count.MostBuildings, static_cast<int>(targets.size()));
@@ -2252,7 +2438,8 @@ namespace
 			if (count.Checks > 0)
 			{
 				Debug::Log("[NeuralAI] Frame %d | House #%d capital checks (TEMP): %d in %d updates, %d at most in one, up to %d kinds and "
-					"%d buildings\n", now, pHouse->ArrayIndex, count.Checks, count.Updates, count.Most, count.MostKinds, count.MostBuildings);
+					"%d buildings, %d of them asked about defenses\n", now, pHouse->ArrayIndex, count.Checks, count.Updates, count.Most,
+					count.MostKinds, count.MostBuildings, count.Defenses);
 			}
 
 			count = { NeuralMatchSerial, now };
