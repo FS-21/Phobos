@@ -2428,6 +2428,30 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			return text.empty() ? std::string { "a land passage" } : text;
 		};
 
+		// TEMP diagnostic (DescribeDeployerStall): a deployer that stalled on its way or never stepped onto
+		// its site. DeployerStallLogLinesEach lines of its own, DeployerStallLogLinesMost a match.
+		auto const logStall = [&](const char* why)
+		{
+			static int stallLogSerial = -1;
+			static int stallLogLines = 0;
+
+			if (stallLogSerial != NeuralMatchSerial)
+			{
+				stallLogSerial = NeuralMatchSerial;
+				stallLogLines = 0;
+			}
+
+			if (order.StallLogLines >= DeployerStallLogLinesEach || stallLogLines >= DeployerStallLogLinesMost)
+				return;
+
+			++order.StallLogLines;
+			++stallLogLines;
+			Debug::Log("[NeuralAI] House %d deployer stall check (%s): %s %u (%s) at (%d,%d), site (%d,%d) %d cells away: %s, frame %d.\n",
+				pHouse->ArrayIndex, why, pType->ID, pUnit->UniqueID, buildingName, here.X, here.Y, order.Site.X, order.Site.Y,
+				static_cast<int>(here.DistanceFrom(order.Site)),
+				DescribeDeployerStall(pUnit, order.Site, order.RouteAnswer, order.RouteFrame).c_str(), now);
+		};
+
 		// The safe route to the site (user, 2026-11-21: waypoints as the transports have; PlanOpRoute: the
 		// cheapest way over the danger map of the known enemy defenses and units, on its own movement zone),
 		// kept while a new one is not OpRouteKeepPercent cheaper. False with none: straight there, or across
@@ -2441,8 +2465,11 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			const std::vector<int> noWalk { 0 };
 			const bool ownZone = MapClass::Instance.GetMovementZoneType(order.Site, pType->MovementZone, false)
 				== MapClass::Instance.GetMovementZoneType(here, pType->MovementZone, pUnit->OnBridge);
+			const bool routeFound = ownZone && PlanOpRoute(pHouse, pUnit, OpCarrier::Surface, sites, noWalk, plan);
+			// TEMP diagnostic (DescribeDeployerStall).
+			order.RouteAnswer = routeFound ? 0 : (ownZone ? 2 : 1);
 
-			if (!ownZone || !PlanOpRoute(pHouse, pUnit, OpCarrier::Surface, sites, noWalk, plan))
+			if (!routeFound)
 			{
 				order.Route.clear();
 				order.RouteDanger = 0;
@@ -2752,6 +2779,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 					static_cast<int>(siteDist), static_cast<int>(pUnit->CurrentMission), now);
 			}
 
+			logStall("stalled");
 			order.FailedSites.push_back(order.Site);
 			order.Goal = here;
 			order.Kind = NeuralPlacementGoalKind::None;
@@ -2847,6 +2875,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 					failSite(why);
 					return;
 				}
+
+				logStall("never on its site");
 
 				// TEMP diagnostic: what stands on the site cell it never stepped onto.
 				const std::string blocked = std::string { why } + " (" + describeSiteCell() + ")";

@@ -278,6 +278,110 @@ namespace
 		return text;
 	}
 
+	// TEMP diagnostic (DescribeDeployerStall): the passability class the engine keeps for a cell and builds
+	// its zones from (the gamemd table at 0x82A594, one row a movement zone): 0 open, 1 a crushable overlay,
+	// 2 a wall, 3 beach, 4 water, 5 soldiers only, 6 closed, 7 off the playable map. The overlay of the cell
+	// may be gone and its class stay. -1 for a cell with no entry.
+	int CellPassabilityClass(const CellStruct& cell)
+	{
+		auto const& mapRect = MapClass::Instance.MapRect;
+		const int index = cell.X + cell.Y * (mapRect.Width + mapRect.Height + 1);
+
+		if (!MapClass::Instance.LevelAndPassability || index < 0 || index >= MapClass::Instance.ValidMapCellCount)
+			return -1;
+
+		return static_cast<int>(MapClass::Instance.LevelAndPassability[index].CellPassability);
+	}
+
+	// TEMP diagnostic (user, 2026-11-30: «Registrar y probar reglas»): why a deployer does not get to its
+	// site. The path finder answers "no path", with no line in the log, when the zones of the unit and of
+	// the goal differ (AStarClass::Find_Path, 0x42CB2A), and the five cells where four Nanocores (Crusher=yes,
+	// MovementZone=Amphibious) stalled again and again in 53 match logs have a crushable fence in the map
+	// files. Its type's movement rules, its cell, the eight around it clockwise from the north (zone/class),
+	// the site (its zone as our rules ask it and as the path finder does, by the bridge flag of the cell), its
+	// orders and the answer of its last route plan. It only reads: no route or path is searched here.
+	std::string DescribeDeployerStall(UnitClass* pUnit, const CellStruct& site, int routeAnswer, int routeFrame)
+	{
+		if (!pUnit || !pUnit->Type)
+			return {};
+
+		static constexpr int Around[8][2] { { 0, -1 }, { 1, -1 }, { 1, 0 }, { 1, 1 }, { 0, 1 }, { -1, 1 }, { -1, 0 }, { -1, -1 } };
+		auto const pType = pUnit->Type;
+		const int now = Unsorted::CurrentFrame;
+		const MovementZone moveZone = pType->MovementZone;
+		const CellStruct here = pUnit->GetMapCoords();
+		auto const pHere = MapClass::Instance.TryGetCellAt(here);
+		auto const pSite = MapClass::Instance.TryGetCellAt(site);
+		auto const pOverlay = pHere ? OverlayTypeClass::Array.GetItemOrDefault(pHere->OverlayTypeIndex) : nullptr;
+		char part[256];
+		std::snprintf(part, sizeof(part), "Crusher %d, MovementZone %d, SpeedType %d; land %d, overlay %s (crushable %d, wall %d), "
+			"on bridge %d, zone %d (Normal %d), class %d; around (zone/class)",
+			pType->Crusher ? 1 : 0, static_cast<int>(moveZone), static_cast<int>(pType->SpeedType),
+			pHere ? static_cast<int>(pHere->LandType) : -1, pOverlay ? pOverlay->ID : "none",
+			pOverlay && pOverlay->Crushable ? 1 : 0, pOverlay && pOverlay->Wall ? 1 : 0, pUnit->OnBridge ? 1 : 0,
+			ObjectZone(pUnit, moveZone), ObjectZone(pUnit, MovementZone::Normal), CellPassabilityClass(here));
+		std::string text { part };
+
+		for (auto const& offset : Around)
+		{
+			const CellStruct cell { static_cast<short>(here.X + offset[0]), static_cast<short>(here.Y + offset[1]) };
+
+			if (!MapClass::Instance.TryGetCellAt(cell))
+			{
+				text += " off";
+				continue;
+			}
+
+			std::snprintf(part, sizeof(part), " %d/%d", MapClass::Instance.GetMovementZoneType(cell, moveZone, pUnit->OnBridge),
+				CellPassabilityClass(cell));
+			text += part;
+		}
+
+		if (pSite)
+		{
+			std::snprintf(part, sizeof(part), "; site zone %d (Normal %d), for the path finder %d, class %d",
+				MapClass::Instance.GetMovementZoneType(site, moveZone, false),
+				MapClass::Instance.GetMovementZoneType(site, MovementZone::Normal, false),
+				MapClass::Instance.GetMovementZoneType(site, moveZone, pSite->ContainsBridge()), CellPassabilityClass(site));
+			text += part;
+		}
+		else
+		{
+			text += "; site off the map";
+		}
+
+		const CellStruct destination = pUnit->Destination ? CellClass::Coord2Cell(pUnit->Destination->GetCoords()) : CellStruct::Empty;
+		std::snprintf(part, sizeof(part), "; mission %d queued %d, destination %d (%d,%d), moving %d, moving now %d",
+			static_cast<int>(pUnit->CurrentMission), static_cast<int>(pUnit->QueuedMission), pUnit->Destination ? 1 : 0,
+			destination.X, destination.Y, pUnit->Locomotor && pUnit->Locomotor->Is_Moving() ? 1 : 0,
+			pUnit->Locomotor && pUnit->Locomotor->Is_Moving_Now() ? 1 : 0);
+		text += part;
+
+		// Kept in training only.
+		if (pUnit->Owner && pUnit->Owner->ArrayIndex >= 0 && pUnit->Owner->ArrayIndex < 32)
+		{
+			auto const& callers = LastOrderCaller[pUnit->Owner->ArrayIndex];
+
+			if (auto const itCaller = callers.find(pUnit->UniqueID); itCaller != callers.end())
+			{
+				auto const& caller = itCaller->second;
+				std::snprintf(part, sizeof(part), ", last order %s by %s:%d %d frames ago", caller.Kind ? caller.Kind : "?",
+					caller.File ? caller.File : "?", caller.Line, now - caller.Frame);
+				text += part;
+			}
+			else
+			{
+				text += ", no order noted";
+			}
+		}
+
+		const char* const answer = routeAnswer == 0 ? "a route"
+			: (routeAnswer == 1 ? "the site on another zone" : (routeAnswer == 2 ? "no route" : "none asked"));
+		std::snprintf(part, sizeof(part), "; last route plan: %s, %d frames ago", answer, routeFrame >= 0 ? now - routeFrame : -1);
+
+		return text + part;
+	}
+
 	// TEMP diagnostic: the pocket a deployer is held in, by the building types on its edge (up to four)
 	// and how often its edge meets terrain it cannot cross.
 	std::string DescribeDeployerPocket(const NeuralDeployerReach& reach)
