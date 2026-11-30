@@ -201,7 +201,12 @@ namespace
 
 	// Waits in steps of 450 frames: [0] counts those of none, [n] those over 450 (n - 1) frames and up to
 	// 450 n, and the last one all the longer ones. They add up over many matches, unlike percentiles.
-	using TransportLogSteps = std::array<int, 41>;
+	// Most: the longest wait of all.
+	struct TransportLogSteps
+	{
+		std::array<int, 41> Counts {};
+		int Most { 0 };
+	};
 
 	// The longest wait without a seat by the beach of a member of an operation: in the operation (Here) and
 	// with its earlier ones (All). Mcv*: of its MCVs (-1: none).
@@ -225,7 +230,8 @@ namespace
 		TransportLogSteps McvAll {};
 	};
 
-	// The transport types scored in one sample of the fleet, of those that could serve an operation
+	// The transport types scored in one sample of the fleet, or built by the rule of a first heavy
+	// transport (NoteTransportLogHeavy), of those that could serve an operation
 	// without a transport for OpStarvedFrames: whether one of them says to build by the rule of today
 	// and by the new ones, and whether nothing free could take a member of such an operation.
 	struct TransportLogSample
@@ -359,12 +365,12 @@ namespace
 		std::array<std::array<int, 2>, 2> Builds {};
 		// The samples of the fleet (one for the house every TransportLogSampleFrames), those with an
 		// operation without a transport for OpStarvedFrames, and of these, those with no type scored and
-		// with none that could serve it. The others by nothing free (1) or something free for each such
-		// operation (0), then as Builds.
+		// with none that could serve it. All by whether one such operation has nothing free (1) or each has
+		// something free (0): of those a scored type could serve in the rest, then as Builds.
 		int FleetSamples { 0 };
 		int StarvedSamples { 0 };
-		int StarvedNotScored { 0 };
-		int StarvedNoType { 0 };
+		std::array<int, 2> StarvedNotScored {};
+		std::array<int, 2> StarvedNoType {};
 		std::array<std::array<std::array<int, 2>, 2>, 2> StarvedBuilds {};
 		TransportLogSample Sample {};
 		std::map<std::string, TransportLogTier> Tiers {};
@@ -533,6 +539,16 @@ namespace
 		return std::strcmp(DescribeOpTransportRefusal(pHouse, pCarrier, carrier, operation.Op->Staging, operation.Op->Landing), "free") == 0;
 	}
 
+	// Whether a carrier that operations take is free to take a member without a seat of this operation.
+	bool HasTransportLogFreeCarrier(HouseClass* pHouse, const TransportLogView& view, const TransportLogOperation& operation)
+	{
+		return std::any_of(view.Carriers.begin(), view.Carriers.end(), [&](FootClass* pCarrier)
+			{
+				return !TransportLogTypeOf(pCarrier->GetTechnoType()).Refused && CouldTransportLogCarrierServe(pCarrier, operation)
+					&& IsTransportLogCarrierFree(pHouse, pCarrier, operation);
+			});
+	}
+
 	// The first work that holds a carrier.
 	const char* DescribeTransportLogWork(HouseClass* pHouse, FootClass* pFoot)
 	{
@@ -647,7 +663,8 @@ namespace
 
 	void AddTransportLogStep(TransportLogSteps& steps, int frames)
 	{
-		steps[std::min(steps.size() - 1, static_cast<size_t>((std::max(0, frames) + 449) / 450))]++;
+		steps.Counts[std::min(steps.Counts.size() - 1, static_cast<size_t>((std::max(0, frames) + 449) / 450))]++;
+		steps.Most = std::max(steps.Most, frames);
 	}
 
 	void FinishTransportLogMember(HouseClass* pHouse, TransportLogHouse& log, DWORD uid, const TransportLogMember& entry,
@@ -1204,6 +1221,53 @@ namespace
 		int Money { 0 };
 	};
 
+	// Adds a type to the sample of this tick. serves: it could serve a starved operation; noneFree: one
+	// of those has nothing free; today, newRules: what each says.
+	void NoteTransportLogSample(TransportLogHouse& log, bool serves, bool noneFree, bool today, bool newRules)
+	{
+		auto& sample = log.Sample;
+
+		if (sample.Frame != Unsorted::CurrentFrame)
+		{
+			sample = TransportLogSample {};
+			sample.Frame = Unsorted::CurrentFrame;
+		}
+
+		if (!serves)
+			return;
+
+		sample.Serves = true;
+		sample.NoneFree = sample.NoneFree || noneFree;
+		sample.Today = sample.Today || today;
+		sample.New = sample.New || newRules;
+	}
+
+	// The rule of a first heavy transport for an MCV (needsHeavyMcvTransport) builds this type before the
+	// counts below. The new rules keep it: both say to build.
+	void NoteTransportLogHeavy(HouseClass* pHouse, const TechnoTypeClass* pCandidate, int seats, int sizeLimit)
+	{
+		auto const pLog = GetTransportLog(pHouse);
+
+		if (!pLog || !pCandidate)
+			return;
+
+		const TransportLogTimer timer { *pLog };
+		const TransportLogView view = LookAtTransports(pHouse);
+		bool serves = false;
+		bool noneFree = false;
+
+		for (auto const& operation : view.Operations)
+		{
+			if (!operation.Starved || !CouldTransportLogTypeServe(pHouse, pCandidate, seats, sizeLimit, operation))
+				continue;
+
+			serves = true;
+			noneFree = noneFree || !HasTransportLogFreeCarrier(pHouse, view, operation);
+		}
+
+		NoteTransportLogSample(*pLog, serves, noneFree, true, true);
+	}
+
 	// What the new rules would say of a transport type next to what the rule of today says:
 	// - by seats: as today, with the income in the place of the cash in the bank;
 	// - by operation: one more than it has (or builds) when one that has been without a transport for
@@ -1277,16 +1341,7 @@ namespace
 				continue;
 
 			starvedServed++;
-
-			for (auto const pCarrier : view.Carriers)
-			{
-				if (!TransportLogTypeOf(pCarrier->GetTechnoType()).Refused && CouldTransportLogCarrierServe(pCarrier, operation)
-					&& IsTransportLogCarrierFree(pHouse, pCarrier, operation))
-				{
-					starvedWithFree++;
-					break;
-				}
-			}
+			starvedWithFree += HasTransportLogFreeCarrier(pHouse, view, operation) ? 1 : 0;
 		}
 
 		// Idle for an operation that the type could serve too: one that stands in for a new one.
@@ -1328,20 +1383,7 @@ namespace
 		const bool buildsNew = score.Owned < wantedNew && !idleHoldsNew;
 		pLog->Builds[buildsToday ? 1 : 0][buildsNew ? 1 : 0]++;
 
-		if (pLog->Sample.Frame != now)
-		{
-			pLog->Sample = TransportLogSample {};
-			pLog->Sample.Frame = now;
-		}
-
-		if (starvedServed > 0)
-		{
-			auto& sample = pLog->Sample;
-			sample.Serves = true;
-			sample.NoneFree = sample.NoneFree || starvedServed > starvedWithFree;
-			sample.Today = sample.Today || buildsToday;
-			sample.New = sample.New || buildsNew;
-		}
+		NoteTransportLogSample(*pLog, starvedServed > 0, starvedServed > starvedWithFree, buildsToday, buildsNew);
 
 		// Every time the answers differ, and every fifth sample.
 		if (pLog->FleetLines >= TransportLogFleetLines || (buildsToday == buildsNew && !IsAITickWindow(5 * TransportLogSampleFrames, 0)))
@@ -1364,18 +1406,23 @@ namespace
 		if (!IsAITickWindow(TransportLogSampleFrames, 0))
 			return;
 
-		auto const& macro = GetMacroState(pHouse);
-		const int now = Unsorted::CurrentFrame;
 		log.FleetSamples++;
 
-		const bool starved = std::any_of(macro.TransportOps.begin(), macro.TransportOps.end(),
-			[now](const NeuralTransportOperation& op)
-			{
-				return !op.Over && op.Client != NeuralOpClient::Shuttle && op.Staging != CellStruct::Empty
-					&& op.Landing != CellStruct::Empty && op.Transports.empty() && now - op.LastTransportFrame >= OpStarvedFrames
-					&& std::any_of(op.Members.begin(), op.Members.end(), [](const NeuralOpMember& member)
-						{ return !member.Aboard && !member.Transport && member.Work == NeuralShuttleWork::None; });
-			});
+		if (GetMacroState(pHouse).TransportOps.empty())
+			return;
+
+		const TransportLogView view = LookAtTransports(pHouse);
+		bool starved = false;
+		bool noneFree = false;
+
+		for (auto const& operation : view.Operations)
+		{
+			if (!operation.Starved)
+				continue;
+
+			starved = true;
+			noneFree = noneFree || !HasTransportLogFreeCarrier(pHouse, view, operation);
+		}
 
 		if (!starved)
 			return;
@@ -1383,10 +1430,10 @@ namespace
 		auto const& sample = log.Sample;
 		log.StarvedSamples++;
 
-		if (sample.Frame != now)
-			log.StarvedNotScored++;
+		if (sample.Frame != Unsorted::CurrentFrame)
+			log.StarvedNotScored[noneFree ? 1 : 0]++;
 		else if (!sample.Serves)
-			log.StarvedNoType++;
+			log.StarvedNoType[noneFree ? 1 : 0]++;
 		else
 			log.StarvedBuilds[sample.NoneFree ? 1 : 0][sample.Today ? 1 : 0][sample.New ? 1 : 0]++;
 	}
@@ -1738,18 +1785,24 @@ namespace
 	std::string DescribeTransportLogSteps(const TransportLogSteps& steps)
 	{
 		std::string list;
+		char item[32];
 
-		for (size_t i = 0; i < steps.size(); ++i)
+		for (size_t i = 0; i < steps.Counts.size(); ++i)
 		{
-			if (steps[i] == 0)
+			if (steps.Counts[i] == 0)
 				continue;
 
-			char item[32];
-			std::snprintf(item, sizeof(item), " %d:%d", static_cast<int>(i), steps[i]);
+			std::snprintf(item, sizeof(item), " %d:%d", static_cast<int>(i), steps.Counts[i]);
 			AddToTransportLogList(list, item);
 		}
 
-		return list.empty() ? " none" : list;
+		if (list.empty())
+			return " none";
+
+		std::snprintf(item, sizeof(item), " most %d", steps.Most);
+		AddToTransportLogList(list, item);
+
+		return list;
 	}
 
 	// The totals of the match so far.
@@ -1812,7 +1865,7 @@ namespace
 			{
 				int total = 0;
 
-				for (const int step : of(outcome))
+				for (const int step : of(outcome).Counts)
 					total += step;
 
 				return total;
@@ -1844,11 +1897,12 @@ namespace
 
 		auto const& noneFree = log.StarvedBuilds[1];
 		auto const& withFree = log.StarvedBuilds[0];
-		Debug::Log("[NeuralAI] House %d transport log (TEMP) starved samples: %d of %d; no type scored %d, none that could serve %d; "
-			"nothing free: both build %d, only today %d, only the new rules %d, neither %d; with a free one: both build %d, only today %d, "
-			"only the new rules %d, neither %d, frame %d.\n", house, log.StarvedSamples, log.FleetSamples, log.StarvedNotScored,
-			log.StarvedNoType, noneFree[1][1], noneFree[1][0], noneFree[0][1], noneFree[0][0], withFree[1][1], withFree[1][0],
-			withFree[0][1], withFree[0][0], now);
+		Debug::Log("[NeuralAI] House %d transport log (TEMP) starved samples: %d of %d; no type scored: nothing free %d, with a free "
+			"one %d; none that could serve: nothing free %d, with a free one %d; scored, nothing free: both build %d, only today %d, "
+			"only the new rules %d, neither %d; scored, with a free one: both build %d, only today %d, only the new rules %d, "
+			"neither %d, frame %d.\n", house, log.StarvedSamples, log.FleetSamples, log.StarvedNotScored[1], log.StarvedNotScored[0],
+			log.StarvedNoType[1], log.StarvedNoType[0], noneFree[1][1], noneFree[1][0], noneFree[0][1], noneFree[0][0],
+			withFree[1][1], withFree[1][0], withFree[0][1], withFree[0][0], now);
 
 		for (auto const& [type, tier] : log.Tiers)
 		{

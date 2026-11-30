@@ -6924,7 +6924,13 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		}
 
 		if (needsHeavyMcvTransport)
+		{
+			// TEMP diagnostic (transport log): this rule builds it before the DIAG line.
+			if (IsAITickWindow(900, 0))
+				NoteTransportLogHeavy(pHouse, pCandidate, candPassCap, candSizeLimit);
+
 			return scores[28] + 2200 - crossingPenalty;
+		}
 
 		// Cannot carry what is actually waiting (e.g. light APC vs. heavy tanks).
 		if (fittingDemandSize == 0 && unfitDemandSize > 0)
