@@ -3311,13 +3311,18 @@ namespace
 	// and takes the new route when it costs OpRouteKeepPercent or less of what is left of the old one.
 	// A waypoint counts as reached within OpRouteReachCells; OpRouteMaxWaypoints at most, each the
 	// farthest block of the searched path, up to OpRouteSmoothBlocks ahead, a straight line reaches
-	// at no more danger.
+	// at no more danger. On the ground two cells OpRouteStepLevels or more levels apart do not join:
+	// there is a cliff between them, and the engine goes round it. Units cross a high bridge only on
+	// the cells up to OpRouteDeckCells from the line the engine keeps of it (ZoneConnections): the
+	// other cells of its deck have no zone.
 	// The landing of a load (ChooseOpTripLanding) is the best of OpLandingCandidates cells of the
 	// target's land, OpLandingSpacingCells apart and up to OpLandingCandidateCells from the landing
 	// first chosen for the operation: route cost, plus the danger of its block times
 	// OpLandingDangerFactor (a flying transport comes down there: times OpLandingFlyerDangerFactor
 	// against anti-air), plus each cell of walk it adds to the target at the cost of a safe cell.
 	constexpr int OpRouteBlockCells = 3;
+	constexpr int OpRouteStepLevels = 2;
+	constexpr int OpRouteDeckCells = 1;
 	constexpr int OpRouteBaseCost = 8;
 	constexpr int OpRouteDefenseWeight = 6;
 	constexpr int OpRouteDefenseMarginCells = 2;
