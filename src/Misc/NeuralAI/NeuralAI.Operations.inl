@@ -87,30 +87,39 @@ namespace
 
 	// The ground zone a unit stands on (MovementZone::Normal). One on a cell of no ground zone (a
 	// shore, a cliff foot, a factory exit) stands for the ground within 2 cells of it. -1: none.
-	int OpFootGroundZone(const FootClass* pFoot)
+	int OpFootGroundZone(const FootClass* pFoot, NeuralLandCell* pLand = nullptr)
 	{
-		return OpCellGroundZone(pFoot->GetMapCoords(), pFoot->OnBridge);
+		return OpCellGroundZone(pFoot->GetMapCoords(), pFoot->OnBridge, pLand);
 	}
 
 	// The ground an address is reached from: the zone of its cell (a bridge cell: the deck's), or for
 	// an address on no ground (a ship off the shore, a cell with no zone) the ground next to it
 	// within FerryTargetGroundCells, the unit's own when it touches it. ground: the cell to land by.
-	// -1: none.
-	int OpTargetGroundZone(const CellStruct& target, int footZone, CellStruct& ground)
+	// -1: none. pLand gets the cell the zone was read from.
+	int OpTargetGroundZone(const CellStruct& target, int footZone, CellStruct& ground, NeuralLandCell* pLand = nullptr)
 	{
 		ground = target;
 		int zone = MapClass::Instance.GetMovementZoneType(target, MovementZone::Normal, false);
+		NeuralLandCell land { target, false };
 
 		if (!IsGroundZone(zone))
 		{
 			auto const pCell = MapClass::Instance.TryGetCellAt(target);
 
 			if (pCell && (pCell->ContainsBridge() || pCell->ContainsBridgeEx()))
+			{
 				zone = MapClass::Instance.GetMovementZoneType(target, MovementZone::Normal, true);
+				land.Deck = true;
+			}
 		}
 
 		if (IsGroundZone(zone))
+		{
+			if (pLand)
+				*pLand = land;
+
 			return zone;
+		}
 
 		int nearest = -1;
 
@@ -132,6 +141,10 @@ namespace
 					if (nearZone == footZone)
 					{
 						ground = target;
+
+						if (pLand)
+							*pLand = { beside, false };
+
 						return footZone;
 					}
 
@@ -139,12 +152,55 @@ namespace
 					{
 						nearest = nearZone;
 						ground = beside;
+						land = { beside, false };
 					}
 				}
 			}
 		}
 
+		if (pLand)
+			*pLand = land;
+
 		return nearest;
+	}
+
+	// Reads the zones of the lands of the house's operations again (RefreshLandZone), before they are
+	// compared with those of the map. Of the requests of a frame, only the first does. It is always
+	// done (force) when UpdateSpecOps starts and before the operations are updated: a superweapon of
+	// the tick, launched after the requests of the micro, can break walls and trees at once, and the
+	// requests of the breaches and the sneak strikes come after it. Any new action that can change the
+	// zones between two requests has to force a reading too.
+	void RefreshTransportOpLands(NeuralHouseMacroState& macro, bool force)
+	{
+		if (!force && macro.OpLandsFrame == Unsorted::CurrentFrame)
+			return;
+
+		macro.OpLandsFrame = Unsorted::CurrentFrame;
+
+		for (auto& op : macro.TransportOps)
+		{
+			RefreshLandZone(op.OriginLand, op.OriginZone);
+			RefreshLandZone(op.TargetLand, op.TargetZone);
+			RefreshLandZone(op.FieldLand, op.FieldZone);
+			RefreshLandZone(op.HomeLand, op.HomeZone);
+		}
+	}
+
+	// Takes the cell the target's land of an operation is read from: its landing, where the loads are
+	// set down, or a cell a transport is bound for or the address, when the landing is not ground of
+	// that land now (a wall on it). Not the address first: walls can shut it in.
+	void KeepOpTargetLand(NeuralTransportOperation& op)
+	{
+		if (KeepLandCell(op.TargetLand, op.Landing, op.TargetZone))
+			return;
+
+		for (auto const& transport : op.Transports)
+		{
+			if (KeepLandCell(op.TargetLand, transport.Landing, op.TargetZone))
+				return;
+		}
+
+		KeepLandCell(op.TargetLand, op.Target, op.TargetZone);
 	}
 
 	// Can this transport carry this unit at all, room aside? A passenger transport takes what fits
@@ -1769,9 +1825,11 @@ namespace
 		}
 
 		// The unit's own movement may join the two cells where a vehicle's does not (a soldier on stairs).
-		const int footZone = OpFootGroundZone(pFoot);
+		NeuralLandCell footLand {};
+		NeuralLandCell targetLand {};
+		const int footZone = OpFootGroundZone(pFoot, &footLand);
 		CellStruct ground = target;
-		const int targetZone = OpTargetGroundZone(target, footZone, ground);
+		const int targetZone = OpTargetGroundZone(target, footZone, ground, &targetLand);
 
 		if (!IsGroundZone(footZone) || !IsGroundZone(targetZone) || footZone == targetZone || IsSameGroundForFoot(pFoot, target))
 			return false;
@@ -1813,6 +1871,7 @@ namespace
 
 			pLanding = pBeside;
 			ground = beside;
+			targetLand = { beside, false };
 		}
 
 		if (!CanHouseFerryTypeAcrossWater(pHouse, pType, &footCoords, &pLanding->MapCoords, true))
@@ -1830,6 +1889,8 @@ namespace
 				|| ((other == NeuralOpClient::Wave || other == NeuralOpClient::Economy)
 					&& (client == NeuralOpClient::Wave || client == NeuralOpClient::Economy));
 		};
+
+		RefreshTransportOpLands(macro, false);
 
 		// An open operation of this crossing takes the member only when its staging beach is near it
 		// (OpJoinStagingCells): far off, another operation of the same crossing boards it where it stands.
@@ -1850,6 +1911,11 @@ namespace
 			op.Client = client;
 			op.OriginZone = footZone;
 			op.TargetZone = targetZone;
+			KeepLandCell(op.OriginLand, footLand.Cell, footZone);
+
+			if (client == NeuralOpClient::Shuttle || !KeepLandCell(op.TargetLand, pLanding->MapCoords, targetZone))
+				KeepLandCell(op.TargetLand, targetLand.Cell, targetZone);
+
 			op.Target = ground;
 			op.CreatedFrame = now;
 			op.LastTransportFrame = now;
@@ -1927,7 +1993,8 @@ namespace
 			return false;
 		}
 
-		const int footZone = OpFootGroundZone(pFoot);
+		NeuralLandCell footLand {};
+		const int footZone = OpFootGroundZone(pFoot, &footLand);
 		const int landingZone = MapClass::Instance.GetMovementZoneType(landing, MovementZone::Normal, false);
 
 		if (!IsGroundZone(footZone) || !IsGroundZone(landingZone))
@@ -1935,6 +2002,7 @@ namespace
 
 		const int now = Unsorted::CurrentFrame;
 		NeuralTransportOperation* pOp = nullptr;
+		RefreshTransportOpLands(macro, false);
 
 		for (auto& op : macro.TransportOps)
 		{
@@ -1952,6 +2020,8 @@ namespace
 			op.Client = NeuralOpClient::Strike;
 			op.OriginZone = footZone;
 			op.TargetZone = landingZone;
+			KeepLandCell(op.OriginLand, footLand.Cell, footZone);
+			KeepLandCell(op.TargetLand, landing, landingZone);
 			op.Target = target;
 			op.Landing = landing;
 			op.CreatedFrame = now;
@@ -2028,7 +2098,9 @@ namespace
 			if (auto const pCell = MapClass::Instance.TryGetCellAt(member.Target))
 			{
 				OrderFootToAttackMove(pFoot, pCell);
-				GetMacroState(pHouse).WaveGoals[member.UniqueID] = { member.Target, op.TargetZone, Unsorted::CurrentFrame };
+				auto& goal = GetMacroState(pHouse).WaveGoals[member.UniqueID];
+				goal = { member.Target, op.TargetZone, Unsorted::CurrentFrame };
+				goal.Land = op.TargetLand;
 				return;
 			}
 		}
@@ -2545,6 +2617,7 @@ namespace
 		// can walk there now) go back to their client, the others wait on their land.
 		int waitingSize = 0;
 		int aboardCount = 0;
+		NeuralLandCell waitingLand {};
 
 		// The waves of the house no longer go to the land of this operation (OpWaveGoneFrames): its wave
 		// members that still wait for a seat go back to the idle army; those aboard are set down as before.
@@ -2678,12 +2751,13 @@ namespace
 				// asked: it lets a unit on a shore cell (no ground zone) pass for one that gets anywhere.
 				const bool wasAboard = member.Aboard;
 				member.Aboard = false;
-				const int zone = OpFootGroundZone(pFoot);
+				NeuralLandCell land {};
+				const int zone = OpFootGroundZone(pFoot, &land);
 
 				// A harvester of a shuttle set down on the field mines it, one set down at home unloads.
 				if (shuttle && zone == op.TargetZone)
 				{
-					startShuttleWork(member, pFoot, op.TargetZone == op.FieldZone ? NeuralShuttleWork::Harvesting : NeuralShuttleWork::Unloading);
+					startShuttleWork(member, pFoot, op.Homeward ? NeuralShuttleWork::Unloading : NeuralShuttleWork::Harvesting);
 					return false;
 				}
 
@@ -2718,6 +2792,10 @@ namespace
 					macro.TransportOpOf.erase(member.UniqueID);
 					return true;
 				}
+
+				// Where the first member that waits on the land the loads leave from stands.
+				if (waitingLand.Cell == CellStruct::Empty)
+					waitingLand = land;
 
 				// Set down again on its own land (a load taken back): it waits for a seat anew. Set down there
 				// by a transport still on its crossing (short of the landing, stuck on the way), it was carried
@@ -2923,6 +3001,8 @@ namespace
 				op.Homeward = !op.Homeward;
 				op.PhaseFrame = now;
 				std::swap(op.OriginZone, op.TargetZone);
+				op.OriginLand = op.Homeward ? op.FieldLand : op.HomeLand;
+				op.TargetLand = op.Homeward ? op.HomeLand : op.FieldLand;
 				op.Target = op.Homeward ? op.Home : op.Field;
 				op.Landing = CellStruct::Empty;
 				op.Staging = CellStruct::Empty;
@@ -3097,6 +3177,17 @@ namespace
 				if (moved != CellStruct::Empty)
 					op.Gather = moved;
 			}
+		}
+
+		// The cells its lands are read from again. The origin's is the staging cell, where the members
+		// board: when that land is divided, the members on the other part are let go and may ask again at
+		// once. The target's is the landing: walls round the address leave the trips under way alone.
+		if (!shuttle)
+		{
+			if (!KeepLandCell(op.OriginLand, op.Staging, op.OriginZone))
+				KeepLandCell(op.OriginLand, waitingLand.Cell, op.OriginZone);
+
+			KeepOpTargetLand(op);
 		}
 
 		auto const pStagingCell = MapClass::Instance.TryGetCellAt(op.Staging);
@@ -4969,8 +5060,10 @@ namespace
 			{
 				pOp->Field = pOp->Target;
 				pOp->FieldZone = pOp->TargetZone;
+				pOp->FieldLand = pOp->TargetLand;
 				pOp->Home = home;
 				pOp->HomeZone = pOp->OriginZone;
+				pOp->HomeLand = pOp->OriginLand;
 				pOp->PhaseFrame = now;
 			}
 		}
@@ -5456,6 +5549,8 @@ namespace
 
 		if (macro.TransportOps.empty())
 			return;
+
+		RefreshTransportOpLands(macro, true);
 
 		// The operations' own orders pass the order helpers, which turn their units down for the rest of
 		// the AI tick (IsHeldByTransportOp).

@@ -273,6 +273,14 @@ namespace
 		DWORD PreyID { 0 };
 	};
 
+	// The cell a ground zone was read from, to read it again later (RefreshLandZone). Deck: the deck of
+	// the high bridge over that cell.
+	struct NeuralLandCell
+	{
+		CellStruct Cell { CellStruct::Empty };
+		bool Deck { false };
+	};
+
 	// Where a wave sent a unit, the ground zone of that cell and when (KeptWaveGoal).
 	struct NeuralWaveGoal
 	{
@@ -282,6 +290,9 @@ namespace
 		// The nearest the unit came to the goal so far (cells, -1 not yet read) and when (IsOnWaveMarch).
 		double BestDistance { -1.0 };
 		int BestFrame { 0 };
+		// A cell of Zone to read it from again: where the unit set out from, or the cell of the operation
+		// that set it down (KeepOpTargetLand). Not the goal, which walls can shut in. With none, Zone stays.
+		NeuralLandCell Land {};
 	};
 
 	// A place a wave of the tank mass did not take (siege mode, Siege*): its target, the house its
@@ -726,6 +737,11 @@ namespace
 		NeuralOpClient Client { NeuralOpClient::Wave };
 		int OriginZone { -1 };
 		int TargetZone { -1 };
+		// The cells OriginZone and TargetZone are read from (RefreshTransportOpLands): the staging cell
+		// or where a member waits, and the landing or another cell of its land (KeepOpTargetLand). A
+		// shuttle's are those of its field and its home.
+		NeuralLandCell OriginLand {};
+		NeuralLandCell TargetLand {};
 		CellStruct Target { CellStruct::Empty };
 		CellStruct Staging { CellStruct::Empty };
 		CellStruct Landing { CellStruct::Empty };
@@ -787,8 +803,10 @@ namespace
 		// began, the rounds brought home and the credits of ore they held.
 		CellStruct Field { CellStruct::Empty };
 		int FieldZone { -1 };
+		NeuralLandCell FieldLand {};
 		CellStruct Home { CellStruct::Empty };
 		int HomeZone { -1 };
+		NeuralLandCell HomeLand {};
 		bool Homeward { false };
 		int PhaseFrame { -1 };
 		int Rounds { 0 };
@@ -2026,6 +2044,8 @@ namespace
 		// land by passenger size (the transport production reads it as demand) with its frame, and
 		// the frame of the last status line.
 		std::vector<NeuralTransportOperation> TransportOps;
+		// When the lands of the operations were last read again (RefreshTransportOpLands).
+		int OpLandsFrame { -1 };
 		int NextTransportOpId { 1 };
 		std::unordered_map<DWORD, int> TransportOpOf;
 		std::unordered_map<DWORD, int> TransportOpRetryUntil;
@@ -2683,6 +2703,7 @@ namespace
 			this->WaveGroupTypes.clear();
 			this->WaveGroupFrame = -100000;
 			this->TransportOps.clear();
+			this->OpLandsFrame = -1;
 			this->EngineerCaptureTargets.clear();
 			this->EngineerClaimProgress.clear();
 			this->NextTransportOpId = 1;
@@ -2878,6 +2899,35 @@ namespace
 	bool IsGroundZone(int zone)
 	{
 		return zone > 1 && zone != NoZoneId;
+	}
+
+	// Reads a kept ground zone again from its cell. The engine numbers the zones anew when a bridge, a
+	// wall or a tree changes, and an old number then often names other land: a zone kept from an earlier
+	// frame is read again before it is compared. With no ground on the cell now (a wall) it stays.
+	void RefreshLandZone(const NeuralLandCell& land, int& zone)
+	{
+		if (land.Cell == CellStruct::Empty)
+			return;
+
+		const int zoneNow = MapClass::Instance.GetMovementZoneType(land.Cell, MovementZone::Normal, land.Deck);
+
+		if (IsGroundZone(zoneNow))
+			zone = zoneNow;
+	}
+
+	// Takes a cell to read a kept ground zone from later (RefreshLandZone), if its ground (not the deck
+	// of a bridge over it) has that zone now. False when it does not: the cell taken before stays.
+	bool KeepLandCell(NeuralLandCell& land, const CellStruct& cell, int zone)
+	{
+		if (cell == CellStruct::Empty || !IsGroundZone(zone)
+			|| MapClass::Instance.GetMovementZoneType(cell, MovementZone::Normal, false) != zone)
+		{
+			return false;
+		}
+
+		land = { cell, false };
+
+		return true;
 	}
 
 	// Reasons a transport is let go from its pickup shore (NeuralFerryTripRecord::SailReason).

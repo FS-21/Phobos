@@ -474,7 +474,10 @@ namespace
 			*pGoal = goal;
 
 		if (pZone)
-			*pZone = it->second.Zone;
+		{
+			RefreshLandZone(march.Land, march.Zone);
+			*pZone = march.Zone;
+		}
 
 		return true;
 	}

@@ -401,9 +401,13 @@ namespace
 
 	// The ground zone a unit on this cell stands on (MovementZone::Normal). A cell of no ground zone
 	// (a shore, a cliff foot, a factory exit) stands for the ground within 2 cells of it. -1: none.
-	int OpCellGroundZone(const CellStruct& at, bool onBridge)
+	// pLand gets the cell the zone was read from.
+	int OpCellGroundZone(const CellStruct& at, bool onBridge, NeuralLandCell* pLand = nullptr)
 	{
 		int zone = MapClass::Instance.GetMovementZoneType(at, MovementZone::Normal, onBridge);
+
+		if (pLand)
+			*pLand = { at, onBridge };
 
 		for (int r = 1; r <= 2 && !IsGroundZone(zone); ++r)
 		{
@@ -417,8 +421,13 @@ namespace
 					const CellStruct beside { static_cast<short>(at.X + dx), static_cast<short>(at.Y + dy) };
 					const int nearZone = MapClass::Instance.GetMovementZoneType(beside, MovementZone::Normal, false);
 
-					if (IsGroundZone(nearZone))
-						zone = nearZone;
+					if (!IsGroundZone(nearZone))
+						continue;
+
+					zone = nearZone;
+
+					if (pLand)
+						*pLand = { beside, false };
 				}
 			}
 		}
