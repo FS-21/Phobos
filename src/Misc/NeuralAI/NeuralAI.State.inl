@@ -973,6 +973,11 @@ namespace
 		bool NoSiteLogged { false };
 		// TEMP diagnostic: the unpack order whose answer of the engine was logged.
 		int UnpackLoggedTry { 0 };
+		// TEMP diagnostic (DeployerStallLog*, never read by a decision): the answer of the last route plan
+		// (0 a route, 1 a site on another zone, 2 no route from PlanOpRoute, -1 none asked) and the stall
+		// lines of this deployer.
+		int RouteAnswer { -1 };
+		int StallLogLines { 0 };
 	};
 
 	// The cells a deployer gets to by itself within Radius of Center (DeployerReachCells), row by row,
@@ -4007,6 +4012,10 @@ namespace
 	// TEMP diagnostic lines a match (orders, trips, pack-ups), and of each deployer on its way.
 	constexpr int DeployerLogLinesMost = 120;
 	constexpr int DeployerLogLinesEach = 40;
+	// TEMP diagnostic (DescribeDeployerStall; user, 2026-11-30: «Registrar y probar reglas»): lines of each
+	// stalled deployer and lines a match, all houses together.
+	constexpr int DeployerStallLogLinesEach = 6;
+	constexpr int DeployerStallLogLinesMost = 60;
 	// Reversible buildings in danger (user, 2026-11-21: conservative, with the criteria of the yard): one
 	// attacked with an enemy unit within ReversibleFleeEnemyLeptons (the last yard's rule) packs up when
 	// its health is under ReversibleFleeHealth (the last yard's rule) or falls so fast it would be gone
