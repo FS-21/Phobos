@@ -1031,6 +1031,41 @@ void NeuralAI::ExtractFogFilteredFeatures(HouseClass* pHouse, std::array<int8_t,
 	features[econDirect + 9] = ClampInt8(pHouse->OwnedUnits * 2);
 	features[econDirect + 10] = ClampInt8(pHouse->OwnedInfantry);
 	features[econDirect + 11] = ClampInt8(Unsorted::CurrentFrame / 900);
-	static_assert(econDirect + 11 < InputVectorSize, "the economy inputs must fit in the input vector");
+	static_assert(econDirect + 12 == NeuralRuleAdviceFirst, "the rule advice comes right after the economy inputs");
+
+	// Rule advice and rule state (NeuralRuleAdviceFirst): what the last production passes left, our
+	// warships by what they can do (NavalAbilitiesOf: a hybrid counts in each thing it does), then
+	// what the house knows of its enemies now: the air threat its anti-air does not cover, and the
+	// share of each kind in the enemy forces it remembers, weighed by how much of them it has seen.
+	int ruleInput = NeuralRuleAdviceFirst;
+
+	for (const int slot : NeuralRuleAdviceSlots)
+		features[ruleInput++] = econMacro.RuleAdvice.Input(slot);
+
+	for (const int8_t value : econMacro.RuleBuildingInputs)
+		features[ruleInput++] = value;
+
+	for (const int8_t value : econMacro.RuleVehicleInputs)
+		features[ruleInput++] = value;
+
+	auto const& fleet = econMacro.FleetCount;
+	features[ruleInput++] = ClampInt8(fleet.Warships * 3);
+	features[ruleInput++] = ClampInt8(fleet.ShellsFromAfar * 6);
+	features[ruleInput++] = ClampInt8(fleet.HitsLand * 4);
+	features[ruleInput++] = ClampInt8(fleet.HitsAir * 6);
+	features[ruleInput++] = ClampInt8(fleet.HitsUnderwater * 6);
+	features[ruleInput++] = ClampInt8(fleet.GoesUnderwater * 6);
+
+	features[ruleInput++] = ClampInt8(std::max(0, econMacro.AirThreatValue - econMacro.OwnAACapacity) / 2);
+
+	for (const EnemyForceCategory category : { EnemyForceCategory::Infantry, EnemyForceCategory::Vehicle, EnemyForceCategory::Artillery,
+		EnemyForceCategory::Naval, EnemyForceCategory::Air })
+	{
+		features[ruleInput++] = ClampInt8(econMacro.OpponentProfile.Share(category) * econMacro.OpponentProfile.Confidence() / 100);
+	}
+
+	static_assert(NeuralRuleAdviceFirst + static_cast<int>(NeuralRuleAdviceSlots.size()) + NeuralRuleBuildingInputs
+		+ NeuralRuleVehicleInputs + NeuralRuleNavalInputs + NeuralRuleEnemyInputs + NeuralRuleSpareInputs == InputVectorSize,
+		"the rule inputs and the spare ones fill the input vector");
 }
 

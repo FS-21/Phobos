@@ -667,24 +667,38 @@ namespace
 	// Sea control (SeaControl*), once per production pass: no enemy ship in sight for
 	// SeaControlQuietFrames, no enemy shipyard this house has seen still standing, no submarine
 	// threat or naval remnant hunt, and a shipyard of ours. Counts our warships that neither shell
-	// from afar nor carry passengers (PlainWarships). Only what the house has seen is read.
+	// from afar nor carry passengers (PlainWarships), and all of them by what they can do (FleetCount,
+	// for the network's inputs). Only what the house has seen is read.
 	void UpdateSeaControl(HouseClass* pHouse)
 	{
 		auto& macro = GetMacroState(pHouse);
 		const int now = Unsorted::CurrentFrame;
 		int plainWarships = 0;
+		NeuralFleetCount fleet {};
 
 		for (auto const pOwnU : UnitClass::Array)
 		{
-			if (pOwnU && pOwnU->Owner == pHouse && pOwnU->IsAlive && !pOwnU->InLimbo && pOwnU->Type && pOwnU->Type->Naval
-				&& pOwnU->Type->GetWeapon(0) && pOwnU->Type->GetWeapon(0)->WeaponType
-				&& !IsAmphibiousOrAirTransport(pOwnU->Type) && !IsLongRangeSiegeShipType(pOwnU->Type))
+			if (!pOwnU || pOwnU->Owner != pHouse || !pOwnU->IsAlive || pOwnU->InLimbo || !pOwnU->Type || !pOwnU->Type->Naval
+				|| !pOwnU->Type->GetWeapon(0) || !pOwnU->Type->GetWeapon(0)->WeaponType
+				|| IsAmphibiousOrAirTransport(pOwnU->Type))
 			{
-				plainWarships++;
+				continue;
 			}
+
+			if (!IsLongRangeSiegeShipType(pOwnU->Type))
+				plainWarships++;
+
+			const int abilities = NavalAbilitiesOf(pOwnU->Type);
+			fleet.Warships++;
+			fleet.ShellsFromAfar += (abilities & NavalAbility::ShellsFromAfar) ? 1 : 0;
+			fleet.HitsLand += (abilities & NavalAbility::HitsLand) ? 1 : 0;
+			fleet.HitsAir += (abilities & NavalAbility::HitsAir) ? 1 : 0;
+			fleet.HitsUnderwater += (abilities & NavalAbility::HitsUnderwater) ? 1 : 0;
+			fleet.GoesUnderwater += (abilities & NavalAbility::GoesUnderwater) ? 1 : 0;
 		}
 
 		macro.PlainWarships = plainWarships;
+		macro.FleetCount = fleet;
 
 		bool control = pHouse->NumShipyards > 0 && now - macro.LastEnemyNavySeenFrame >= SeaControlQuietFrames
 			&& macro.SubThreatUntil <= now && macro.NavalRemnantUntil <= now;

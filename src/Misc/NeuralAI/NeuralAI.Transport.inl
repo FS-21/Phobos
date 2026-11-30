@@ -795,6 +795,47 @@ namespace
 		return onlyAircraft || range >= 10 * Unsorted::LeptonsPerCell;
 	}
 
+	int AntiAirRangeCells(TechnoTypeClass* pType);
+
+	// Weapons that hit under water: they sink submarines.
+	bool HitsUnderwaterType(const TechnoTypeClass* pType)
+	{
+		const auto targeting = pType->NavalTargeting;
+
+		return targeting == NavalTargetingType::Underwater_Secondary || targeting == NavalTargetingType::Underwater_Only
+			|| targeting == NavalTargetingType::Organic_Secondary;
+	}
+
+	// The NavalAbility bits of a warship, read off its type and off the one it deploys into
+	// (GetConvertDeployTargetType): a ship can fight on the surface and hide as a submarine.
+	int NavalAbilitiesOf(const TechnoTypeClass* pType)
+	{
+		int abilities = 0;
+
+		for (auto const pForm : { pType, static_cast<const TechnoTypeClass*>(GetConvertDeployTargetType(pType)) })
+		{
+			if (!pForm)
+				continue;
+
+			if (IsLongRangeSiegeShipType(pForm))
+				abilities |= NavalAbility::ShellsFromAfar;
+
+			if (NavalLandReach(pForm, nullptr) > 0)
+				abilities |= NavalAbility::HitsLand;
+
+			if (AntiAirRangeCells(const_cast<TechnoTypeClass*>(pForm)) > 0)
+				abilities |= NavalAbility::HitsAir;
+
+			if (HitsUnderwaterType(pForm))
+				abilities |= NavalAbility::HitsUnderwater;
+
+			if (pForm->Underwater)
+				abilities |= NavalAbility::GoesUnderwater;
+		}
+
+		return abilities;
+	}
+
 	// Does a shot of reachLeptons from the nearest water of one sea get to a land cell? Height counts:
 	// the engine measures a straight shot in three dimensions, so a building on a cliff is farther.
 	bool IsNavalShoreWithin(const CellStruct& target, MovementZone movementZone, int zone, int reachLeptons)
