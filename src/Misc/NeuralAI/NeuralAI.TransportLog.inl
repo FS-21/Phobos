@@ -1,8 +1,8 @@
 // NeuralAI.TransportLog.inl: TEMP diagnostic (transport design, commit T1, 2026-12-01). Before any new
 // rule for the transports is written, it measures what they would change: how long the members of the
 // transport operations go without a seat, how many transports the rule of today and the new ones
-// want, the carriers no operation takes, what the armed carriers do, and what gives and takes away
-// the destination of the units that keep to one spot.
+// want, the carriers no operation takes, what the armed carriers do, what gives and takes away the
+// destination of the units that keep to one spot, and where the carryalls leave the deployers.
 // It only reads the game and the state of the AI, and no decision reads what it keeps. It takes no
 // random numbers, calls nothing that keeps or drops an answer (GetOpCarrier, HasNoManualEnter,
 // IsTransportFreeForOp and FindSafeIslandLandingCell do), and runs in training only.
@@ -33,6 +33,7 @@ namespace
 	constexpr int TransportLogOperationLines = 120;
 	constexpr int TransportLogSpotLines = 80;
 	constexpr int TransportLogSpotUnitLines = 10;
+	constexpr int TransportLogAirliftLines = 60;
 	constexpr int TransportLogTypeLines = 150;
 	constexpr size_t TransportLogListChars = 1200;
 
@@ -270,6 +271,57 @@ namespace
 		std::array<TransportLogChange, 6> Changes {};
 	};
 
+	constexpr const char* TransportLogAirliftNames[] = { "rescue", "evacuation", "strike APC", "stranded harvester", "island",
+		"expansion", "straggler", "none" };
+
+	// A job of a carryall aircraft (AirliftJobs) from the first look at it. Cell and Goal: where its vehicle
+	// was and headed then. Site: of a deployer (DeployOrders; Empty with none), at the first look, when it
+	// was lifted and at the last look. GaveUp: the sites the deployer gave up while the carryall came for
+	// it, and those by the rule of DeployerNoMoveFrames (GaveUpStill).
+	struct TransportLogAirlift
+	{
+		const char* CarrierType { "" };
+		DWORD CargoID { 0 };
+		const char* CargoType { "" };
+		bool Deployer { false };
+		AirliftKind Kind { AirliftKind::None };
+		int Frame { -1 };
+		CellStruct Cell { CellStruct::Empty };
+		CellStruct Goal { CellStruct::Empty };
+		CellStruct FirstDrop { CellStruct::Empty };
+		CellStruct Drop { CellStruct::Empty };
+		CellStruct FirstSite { CellStruct::Empty };
+		CellStruct LiftSite { CellStruct::Empty };
+		CellStruct Site { CellStruct::Empty };
+		int OrderFrame { -1 };
+		int LiftFrame { -1 };
+		int Retries { 0 };
+		bool Comes { false };
+		int GaveUp { 0 };
+		int GaveUpStill { 0 };
+		bool Seen { false };
+	};
+
+	// Jobs of the match so far. Those of deployers: with a drop away from the site when the job began (the next
+	// waypoint of a route, say), with a site given up while the carryall came, and, set down with a
+	// site, with a drop away from it by then, or left away from it.
+	struct TransportLogAirlifts
+	{
+		int Jobs { 0 };
+		int SetDown { 0 };
+		int NotAboard { 0 };
+		int Gone { 0 };
+		int Deployers { 0 };
+		int DeployersSetDown { 0 };
+		int WithSite { 0 };
+		int DropNotSite { 0 };
+		int GaveUp { 0 };
+		int GaveUpStill { 0 };
+		int SetDownWithSite { 0 };
+		int OldDrop { 0 };
+		int AwayFromSite { 0 };
+	};
+
 	struct TransportLogHouse
 	{
 		int MatchSerial { -1 };
@@ -311,6 +363,10 @@ namespace
 		std::unordered_map<DWORD, TransportLogSpot> Spots {};
 		int SpotUnits { 0 };
 		std::map<std::string, int> SpotChanges {};
+		// By carryall.
+		std::map<DWORD, TransportLogAirlift> Airlifts {};
+		TransportLogAirlifts AirliftTotals {};
+		int AirliftLines { 0 };
 		int WaitLines { 0 };
 		int FleetLines { 0 };
 		int OperationLines { 0 };
@@ -1422,6 +1478,175 @@ namespace
 		}
 	}
 
+	UnitClass* FindTransportLogUnit(HouseClass* pHouse, DWORD uid)
+	{
+		for (auto const pUnit : UnitClass::Array)
+		{
+			if (pUnit && pUnit->UniqueID == uid)
+				return pUnit->Owner == pHouse && pUnit->IsAlive && pUnit->Health > 0 ? pUnit : nullptr;
+		}
+
+		return nullptr;
+	}
+
+	// A job is over: what it set out to do, what changed and where the vehicle is at this look.
+	void EndTransportLogAirlift(HouseClass* pHouse, TransportLogHouse& log, DWORD carrierID, const TransportLogAirlift& airlift,
+		bool carrierGone)
+	{
+		auto const apart = [](const CellStruct& a, const CellStruct& b)
+		{
+			return a != CellStruct::Empty && b != CellStruct::Empty && a.DistanceFrom(b) > McvIdleNearCells;
+		};
+
+		auto const pCargo = FindTransportLogUnit(pHouse, airlift.CargoID);
+		const bool onMap = pCargo && !pCargo->InLimbo;
+		const bool setDown = airlift.LiftFrame >= 0 && onMap;
+		const CellStruct at = onMap ? pCargo->GetMapCoords() : CellStruct::Empty;
+		const bool dropNotSite = airlift.Deployer && apart(airlift.FirstDrop, airlift.FirstSite);
+		const bool oldDrop = setDown && airlift.Deployer && apart(airlift.Drop, airlift.Site);
+		const bool away = setDown && airlift.Deployer && apart(at, airlift.Site);
+		const char* const how = setDown ? "set down" : (!onMap ? "vehicle gone or in limbo" : "never aboard");
+
+		auto& totals = log.AirliftTotals;
+		totals.Jobs++;
+		totals.SetDown += setDown ? 1 : 0;
+		totals.NotAboard += onMap && !setDown ? 1 : 0;
+		totals.Gone += !onMap ? 1 : 0;
+
+		if (!airlift.Deployer)
+			return;
+
+		totals.Deployers++;
+		totals.DeployersSetDown += setDown ? 1 : 0;
+		totals.WithSite += airlift.FirstSite != CellStruct::Empty ? 1 : 0;
+		totals.DropNotSite += dropNotSite ? 1 : 0;
+		totals.GaveUp += airlift.GaveUp > 0 ? 1 : 0;
+		totals.GaveUpStill += airlift.GaveUpStill > 0 ? 1 : 0;
+		totals.SetDownWithSite += setDown && airlift.Site != CellStruct::Empty ? 1 : 0;
+		totals.OldDrop += oldDrop ? 1 : 0;
+		totals.AwayFromSite += away ? 1 : 0;
+
+		if (log.AirliftLines >= TransportLogAirliftLines)
+			return;
+
+		log.AirliftLines++;
+		const int kind = std::clamp(static_cast<int>(airlift.Kind), 0, static_cast<int>(AirliftKind::None));
+		Debug::Log("[NeuralAI] House %d transport log (TEMP) airlift: %s %u, %s %u (%s), %s%s: began at frame %d with the vehicle at (%d,%d) "
+			"heading for (%d,%d), pickup order %d, lifted %d, %d retries; drop (%d,%d), then (%d,%d); site (%d,%d), (%d,%d) when lifted, "
+			"then (%d,%d); sites given up while it came %d (%d not moving); drop away from the site at first %d, at the end %d; now at "
+			"(%d,%d), away from its site %d, frame %d.\n", pHouse->ArrayIndex, airlift.CarrierType, carrierID, airlift.CargoType,
+			airlift.CargoID, TransportLogAirliftNames[kind], how, carrierGone ? " (carryall gone)" : "", airlift.Frame, airlift.Cell.X,
+			airlift.Cell.Y, airlift.Goal.X, airlift.Goal.Y, airlift.OrderFrame, airlift.LiftFrame, airlift.Retries, airlift.FirstDrop.X,
+			airlift.FirstDrop.Y, airlift.Drop.X, airlift.Drop.Y, airlift.FirstSite.X, airlift.FirstSite.Y, airlift.LiftSite.X,
+			airlift.LiftSite.Y, airlift.Site.X, airlift.Site.Y, airlift.GaveUp, airlift.GaveUpStill, dropNotSite ? 1 : 0,
+			oldDrop ? 1 : 0, at.X, at.Y, away ? 1 : 0, Unsorted::CurrentFrame);
+	}
+
+	// Follows the jobs of the carryall aircraft of the house. Only the AI ticks change them, so a look at the end
+	// of each misses only a job that both begins and ends in one tick. AirliftJobs, AirliftCargoHolds and
+	// DeployOrders are looked up by key and left as they are (IsAwaitingAirlift drops the holds that ran
+	// out, so its conditions are asked here).
+	void FollowTransportLogAirlifts(HouseClass* pHouse, TransportLogHouse& log)
+	{
+		if (AirliftJobs.empty() && log.Airlifts.empty())
+			return;
+
+		auto const& macro = GetMacroState(pHouse);
+		const int now = Unsorted::CurrentFrame;
+
+		for (auto& [carrierID, airlift] : log.Airlifts)
+			airlift.Seen = false;
+
+		for (auto const pAir : AircraftClass::Array)
+		{
+			if (!pAir || pAir->Owner != pHouse || !pAir->IsAlive || pAir->Health <= 0 || !pAir->Type || !pAir->Type->Carryall)
+				continue;
+
+			auto const itJob = AirliftJobs.find(pAir->UniqueID);
+			auto itAirlift = log.Airlifts.find(pAir->UniqueID);
+
+			if (itAirlift != log.Airlifts.end() && (itJob == AirliftJobs.end()
+				|| itJob->second.CargoID != itAirlift->second.CargoID || itJob->second.Frame != itAirlift->second.Frame))
+			{
+				EndTransportLogAirlift(pHouse, log, pAir->UniqueID, itAirlift->second, false);
+				log.Airlifts.erase(itAirlift);
+				itAirlift = log.Airlifts.end();
+			}
+
+			if (itJob == AirliftJobs.end())
+				continue;
+
+			auto const& job = itJob->second;
+			auto const pCargo = FindTransportLogUnit(pHouse, job.CargoID);
+			auto const itDeploy = macro.DeployOrders.find(job.CargoID);
+			auto const pDeploy = itDeploy != macro.DeployOrders.end() ? &itDeploy->second : nullptr;
+			const CellStruct site = pDeploy ? pDeploy->Site : CellStruct::Empty;
+			const bool isNew = itAirlift == log.Airlifts.end();
+
+			if (isNew)
+				itAirlift = log.Airlifts.try_emplace(pAir->UniqueID).first;
+
+			auto& airlift = itAirlift->second;
+			airlift.Seen = true;
+
+			if (isNew)
+			{
+				airlift.CarrierType = pAir->Type->ID;
+				airlift.CargoID = job.CargoID;
+				airlift.Frame = job.Frame;
+				airlift.Kind = job.Kind;
+				airlift.FirstDrop = job.Drop;
+				airlift.FirstSite = site;
+				airlift.Site = site;
+
+				if (pCargo && pCargo->Type)
+				{
+					airlift.CargoType = pCargo->Type->ID;
+					airlift.Deployer = pCargo->Type->DeploysInto != nullptr;
+					airlift.Cell = pCargo->GetMapCoords();
+					airlift.Goal = TransportLogGoalOf(pCargo);
+				}
+			}
+
+			auto const itHold = AirliftCargoHolds.find(job.CargoID);
+			const int age = job.OrderFrame >= 0 ? now - job.OrderFrame : -1;
+			const bool comes = itHold != AirliftCargoHolds.end() && itHold->second == pAir->UniqueID && !job.Lifted
+				&& age >= 0 && age <= CarryallPickupTimeoutFrames;
+
+			// A site given up (it is the last failed one) while the carryall comes, now or at the last look.
+			if ((comes || airlift.Comes) && pDeploy && airlift.Site != CellStruct::Empty && site != airlift.Site
+				&& !pDeploy->FailedSites.empty() && pDeploy->FailedSites.back() == airlift.Site)
+			{
+				airlift.GaveUp++;
+				airlift.GaveUpStill += pDeploy->HeldIn ? 1 : 0;
+			}
+
+			if (job.Lifted && airlift.LiftFrame < 0)
+			{
+				airlift.LiftFrame = now;
+				airlift.LiftSite = site;
+			}
+
+			airlift.Comes = comes;
+			airlift.Drop = job.Drop;
+			airlift.Site = site;
+			airlift.OrderFrame = std::max(airlift.OrderFrame, job.OrderFrame);
+			airlift.Retries = std::max(airlift.Retries, job.Retries);
+		}
+
+		for (auto it = log.Airlifts.begin(); it != log.Airlifts.end();)
+		{
+			if (it->second.Seen)
+			{
+				++it;
+				continue;
+			}
+
+			EndTransportLogAirlift(pHouse, log, it->first, it->second, true);
+			it = log.Airlifts.erase(it);
+		}
+	}
+
 	std::string DescribeTransportLogWaits(std::vector<int> waits)
 	{
 		if (waits.empty())
@@ -1571,6 +1796,16 @@ namespace
 				"then:%s frame %d.\n", house, log.SpotUnits, listOf(log.SpotChanges).c_str(), now);
 		}
 
+		if (auto const& airlifts = log.AirliftTotals; airlifts.Jobs > 0)
+		{
+			Debug::Log("[NeuralAI] House %d transport log (TEMP) airlifts: %d jobs over (%d set down, %d never aboard, %d vehicles gone), %d of "
+				"deployers (%d set down); of these, %d with a site at first, %d with a drop away from it; %d gave up a site while the "
+				"carryall came (%d not moving); set down with a site %d, with a drop away from it %d, left away from it %d; %d under way, "
+				"frame %d.\n", house, airlifts.Jobs, airlifts.SetDown, airlifts.NotAboard, airlifts.Gone, airlifts.Deployers,
+				airlifts.DeployersSetDown, airlifts.WithSite, airlifts.DropNotSite, airlifts.GaveUp, airlifts.GaveUpStill,
+				airlifts.SetDownWithSite, airlifts.OldDrop, airlifts.AwayFromSite, static_cast<int>(log.Airlifts.size()), now);
+		}
+
 		Debug::Log("[NeuralAI] House %d transport log (TEMP) cost: %.3f ms a tick, %.3f ms at most, %d ticks, frame %d.\n", house,
 			log.Ticks > 0 ? log.TotalMs / log.Ticks : 0.0, log.WorstMs, log.Ticks, now);
 
@@ -1629,6 +1864,7 @@ namespace
 				const int now = Unsorted::CurrentFrame;
 				FollowTransportLogSpots(this->House, *pLog, true);
 				CountTransportLogSample(this->House, *pLog);
+				FollowTransportLogAirlifts(this->House, *pLog);
 
 				if (now - pLog->SummaryFrame >= TransportLogSummaryFrames)
 				{
