@@ -133,16 +133,17 @@ namespace
 	// A group of capital units of one domain (ground, air, sea): UpdateCapitalGroups.
 	struct NeuralCapitalGroup
 	{
-		// The units that set out and the building each one goes for: 0 for one that waits where it is, as
-		// it can attack a building but too few can go there with it.
+		// The units that set out and the building each one goes for: 0 for one that waits on a cell of no
+		// zone, where nothing is known of what it can attack.
 		std::map<DWORD, DWORD> Members {};
 		int StartValue { 0 };
 		// The ground group's: since when it has waited for more units against the ships by a building in
 		// the water (CapitalShoreWaitFrames, -1 not).
 		int ShoreWaitSince { -1 };
-		// The ground and the sea group's: since when each unit has waited for a building it can attack or
-		// for enough units to go there with (CapitalNoTargetFrames), and the units let go for it: those of
-		// the ground go with the waves, the ships look for their own targets.
+		// The ground and the sea group's: since when each unit has waited (CapitalNoTargetFrames): off the
+		// group, for a building it can attack or for enough units to set out with, and out with it, for a
+		// zone. And the units off the group let go for it: those of the ground go with the waves, the ships
+		// look for their own targets.
 		std::map<DWORD, int> WaitSince {};
 		std::unordered_set<DWORD> LetGo {};
 	};
@@ -4382,13 +4383,15 @@ namespace
 	constexpr int ShoreCellsKeepFrames = 450;
 	constexpr double CapitalShoreShipCells = 15.0;
 	constexpr int CapitalShoreWaitFrames = 2700;
-	// Capital ground units with no building they can attack for this long go with the waves, and so do
-	// those with too few units to set out with; ships with too few look for their own targets (user
-	// approved, 2026-11-30: «Sí, añade C»). One let go is held again only within CapitalHomeCells of home,
-	// where a capital group sets out from, off a wave march and once a group can set out with it: a
-	// building that turns up, often the one its wave found, does not call it back across the map. The
-	// wait for more units does not run on the way home, except for one that has stood still for
-	// CapitalStillFrames.
+	// Off their group, capital ground units with no building they can attack for this long go with the
+	// waves, and so do those with too few units to set out with; ships with too few look for their own
+	// targets (user approved, 2026-11-30: «Sí, añade C»). One let go is held again only within
+	// CapitalHomeCells of home, where a capital group sets out from, off a wave march and once a group can
+	// set out with it: a building that turns up, often the one its wave found, does not call it back across
+	// the map. The wait for more units does not run on the way home, except for one that has stood still
+	// for CapitalStillFrames, nor while fewer than the least number of their domain are held: those wait
+	// for more to be built, as the user prefers big groups. Out with the group, the same time is the most
+	// that one on a cell of no zone waits before it goes home.
 	constexpr int CapitalNoTargetFrames = 1800;
 	constexpr double CapitalHomeCells = 12.0;
 	constexpr int CapitalStillFrames = 450;

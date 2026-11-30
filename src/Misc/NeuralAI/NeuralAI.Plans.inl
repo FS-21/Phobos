@@ -1624,18 +1624,21 @@ namespace
 	// - Airships reach any building. Of the ground and the sea group only the units that can attack the
 	//   building go there (CanUnitAttackBuilding). The rest set out at the same time for the best
 	//   building they can attack, and so on, never with fewer than that least number.
-	// - When a building falls, the units at it join the strongest party of their group at a building
-	//   they can attack, or else pick a new one as above (a group down to fewer units than the least
-	//   number still goes on if all of them can attack it). Those that can attack one with too few to go
-	//   there with wait where they are. Those that can attack none go home.
+	// - When a building falls, each unit at it joins the strongest party of its group at a building it can
+	//   attack. With none, those left go for the best building they can attack as above, even a single
+	//   unit alone (user approved, 2026-11-30: «Sí, que ataque»). Those that can attack none go home. One
+	//   on a cell of no zone, of which nothing is known, is asked again at each check, and goes home after
+	//   CapitalNoTargetFrames. No unit changes its building before it falls.
 	// - Until no member has a building to go for, what is built meanwhile gathers for the next group. The
 	//   group pulls back once it is down to 40% of its starting value.
 	// - Airships and long-range members (8+ cells) attack the building directly, so the engine stops them
 	//   at range. The rest attack-move. A land unit goes to where it fires from at a building in the
 	//   water (OrderShoreFire), and a ground group sets out for one with as many units that can attack
 	//   it as enemy ships were seen by it (CapitalShore*).
-	// - Ground units that can attack nothing, and ground units and ships with too few to set out with,
-	//   are let go after CapitalNoTargetFrames. See LetGo in NeuralCapitalGroup.
+	// - Off the group, ground units that can attack nothing, and ground units and ships with too few to
+	//   set out with, are let go after CapitalNoTargetFrames. See LetGo in NeuralCapitalGroup. While
+	//   fewer than that least number of their domain are held, the wait for more units does not run:
+	//   more have to be built. An airship is never let go.
 	// Units in strategic plans or on repair trips are left out. Every 90 frames.
 	void UpdateCapitalGroups(HouseClass* pHouse)
 	{
@@ -1861,8 +1864,9 @@ namespace
 				if (kind.Outlook != CapitalOutlook::Unknown)
 					return kind.Outlook;
 
-				// Nothing is known of what one on a cell of no zone can attack: it waits.
-				kind.Outlook = kind.Zone < 0 ? CapitalOutlook::TooFew : CapitalOutlook::NoTarget;
+				// Nothing is known of what one on a cell of no zone can attack: it waits, unless there is no
+				// building to attack.
+				kind.Outlook = (kind.Zone < 0 && !targets.empty()) ? CapitalOutlook::TooFew : CapitalOutlook::NoTarget;
 
 				for (size_t index = 0; index < targets.size() && kind.Outlook != CapitalOutlook::SetsOut; ++index)
 				{
@@ -1890,16 +1894,21 @@ namespace
 				return kind.Outlook;
 			};
 
-			// Whether the unit has waited CapitalNoTargetFrames. One not asked about at this check starts again.
+			// Whether the unit has waited CapitalNoTargetFrames. One that has, or that is not asked about at
+			// this check, starts again.
 			std::map<DWORD, int> waitSince;
 
 			auto const hasWaited = [&](UnitClass* pUnit)
 			{
 				auto const it = group.WaitSince.find(pUnit->UniqueID);
 				const int since = (it != group.WaitSince.end() && it->second <= now) ? it->second : now;
+
+				if (now - since >= CapitalNoTargetFrames)
+					return true;
+
 				waitSince[pUnit->UniqueID] = since;
 
-				return now - since >= CapitalNoTargetFrames;
+				return false;
 			};
 
 			// The index in targets of the best building that at least `least` of these units can attack, or
@@ -2064,33 +2073,25 @@ namespace
 					unassigned.push_back(pUnit);
 			}
 
-			sendOut(unassigned, std::min(need, attackers.size()), nullptr);
+			// Out of home no least number holds them back: a single unit attacks what it can.
+			sendOut(unassigned, 1, nullptr);
 
-			// Those that leave alive take their part of the starting value along: the share lost stays the same.
+			// Those left can attack nothing and go home, where their wait starts again. Those that leave alive
+			// take their part of the starting value along: the share lost stays the same.
 			std::vector<UnitClass*> others;
-			int tooFewGone = 0;
 			int valueLeft = value;
 
 			for (auto const pUnit : unassigned)
 			{
-				const bool noTarget = outlookOf(pUnit) == CapitalOutlook::NoTarget;
-
-				if (!noTarget && !hasWaited(pUnit))
+				// On a cell of no zone nothing is known of what it can attack: it is asked again at each check.
+				if (domain != 1 && kindFor(pUnit).Zone < 0 && !targets.empty() && !hasWaited(pUnit))
 					continue;
 
 				group.Members.erase(pUnit->UniqueID);
+				group.WaitSince.erase(pUnit->UniqueID);
 				std::erase(attackers, pUnit);
 				valueLeft -= kindFor(pUnit).Value;
-
-				if (noTarget)
-				{
-					others.push_back(pUnit);
-				}
-				else
-				{
-					group.LetGo.insert(pUnit->UniqueID);
-					++tooFewGone;
-				}
+				others.push_back(pUnit);
 			}
 
 			if (valueLeft != value)
@@ -2156,19 +2157,30 @@ namespace
 				}
 			}
 
+			// With fewer held than the least number, wherever they are, more have to be built: they go on
+			// waiting for them. Counted before any of them is let go.
+			const bool enoughHeld = others.size() >= need;
 			int noTargetGone = 0;
+			int tooFewGone = 0;
 
 			for (auto const pUnit : others)
 			{
-				const CapitalOutlook outlook = outlookOf(pUnit);
-				const bool onItsWay = !isNearHome(pUnit) && !IsFootHeldStill(pHouse, pUnit, CapitalStillFrames);
-				const bool waits = domain != 1
-					&& (outlook == CapitalOutlook::NoTarget ? domain == 0 : (outlook == CapitalOutlook::TooFew && !onItsWay));
+				bool waits = false;
+
+				if (domain != 1)
+				{
+					const CapitalOutlook outlook = outlookOf(pUnit);
+
+					if (outlook == CapitalOutlook::NoTarget)
+						waits = domain == 0;
+					else if (outlook == CapitalOutlook::TooFew && enoughHeld)
+						waits = isNearHome(pUnit) || IsFootHeldStill(pHouse, pUnit, CapitalStillFrames);
+				}
 
 				if (waits && hasWaited(pUnit))
 				{
 					group.LetGo.insert(pUnit->UniqueID);
-					++(outlook == CapitalOutlook::NoTarget ? noTargetGone : tooFewGone);
+					++(outlookOf(pUnit) == CapitalOutlook::NoTarget ? noTargetGone : tooFewGone);
 				}
 				else
 				{
