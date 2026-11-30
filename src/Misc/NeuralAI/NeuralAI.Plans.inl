@@ -816,6 +816,176 @@ namespace
 		return GeneralUtils::GetWarheadVersusArmor(pWeapon->Warhead, pTarget, pTarget->GetTechnoType()) > GroundChainMinVersus;
 	}
 
+	// A building that stands in the water (a naval yard).
+	bool IsBuildingInWater(const BuildingClass* pBld)
+	{
+		auto const pCell = pBld ? MapClass::Instance.TryGetCellAt(pBld->GetMapCoords()) : nullptr;
+
+		return pCell && pCell->LandType == LandType::Water;
+	}
+
+	// The clear cells of one ground zone a weapon reaches a building in the water from, and when they
+	// were found.
+	struct NeuralShoreCells
+	{
+		int Frame { -1 };
+		std::vector<CellStruct> Cells {};
+	};
+
+	// The cell a land unit fires at a building in the water from: clear ground of its own zone from which
+	// the weapon it would fire reaches the building's centre (WeaponReachAgainst, the height between them
+	// included) and hurts it. The nearest to the unit, the first in scan order among equals, and no goal
+	// the path finder gave up on (IsPathDeadGoal). nullptr with none, for a ship and for a building on land.
+	CellClass* ShoreFiringCell(FootClass* pFoot, BuildingClass* pBld)
+	{
+		auto const pType = pFoot ? pFoot->GetTechnoType() : nullptr;
+
+		if (!pType || IsWaterBound(pType) || !IsBuildingInWater(pBld))
+			return nullptr;
+
+		const MovementZone movementZone = pType->MovementZone;
+		const int zone = ObjectZone(pFoot, movementZone);
+
+		if (!IsGroundZone(zone) || !CanFootDamageTarget(pFoot, pBld))
+			return nullptr;
+
+		auto const pWeapon = pFoot->GetWeapon(pFoot->SelectWeapon(pBld))->WeaponType;
+		const int reach = WeaponReachAgainst(pWeapon, pBld->Type) - NavalReachMarginLeptons;
+		const int minimum = pWeapon->MinimumRange > 0 ? pWeapon->MinimumRange + Unsorted::LeptonsPerCell : 0;
+
+		static std::map<std::tuple<DWORD, int, int, int, int, int>, NeuralShoreCells> cache;
+		static int cacheSerial = -1;
+		const int now = Unsorted::CurrentFrame;
+
+		if (cacheSerial != NeuralMatchSerial || cache.size() > 256)
+		{
+			cacheSerial = NeuralMatchSerial;
+			cache.clear();
+		}
+
+		auto& found = cache[std::make_tuple(pBld->UniqueID, zone, static_cast<int>(movementZone),
+			static_cast<int>(pType->SpeedType), reach, minimum)];
+
+		if (found.Frame < 0 || now < found.Frame || now - found.Frame >= ShoreCellsKeepFrames)
+		{
+			found.Frame = now;
+			found.Cells.clear();
+			const CoordStruct centre = pBld->GetCenterCoords();
+			const CellStruct middle = CellClass::Coord2Cell(centre);
+			const int cells = std::max(0, reach) / Unsorted::LeptonsPerCell + 1;
+
+			for (int dy = -cells; dy <= cells; ++dy)
+			{
+				for (int dx = -cells; dx <= cells; ++dx)
+				{
+					const CellStruct cell { static_cast<short>(middle.X + dx), static_cast<short>(middle.Y + dy) };
+					auto const pCell = MapClass::Instance.TryGetCellAt(cell);
+
+					if (!pCell || pCell->GetBuilding()
+						|| MapClass::Instance.GetMovementZoneType(cell, movementZone, false) != zone
+						|| !pCell->IsClearToMove(pType->SpeedType, true, true, -1, movementZone, -1, false))
+					{
+						continue;
+					}
+
+					const double distance = pCell->GetCoords().DistanceFrom(centre);
+
+					if (distance <= reach && distance >= minimum)
+						found.Cells.push_back(cell);
+				}
+			}
+		}
+
+		const CellStruct here = pFoot->GetMapCoords();
+		CellClass* pBest = nullptr;
+		double bestDistance = 1e9;
+
+		for (auto const& cell : found.Cells)
+		{
+			const double distance = cell.DistanceFrom(here);
+
+			if (distance < bestDistance && !IsPathDeadGoal(pFoot->Owner, cell))
+			{
+				bestDistance = distance;
+				pBest = MapClass::Instance.TryGetCellAt(cell);
+			}
+		}
+
+		return pBest;
+	}
+
+	// Sends a land unit to fire at a building in the water: it attack-moves to its firing cell, and attacks
+	// the building once it is in reach or by that cell. Attack orders from across the map leave the unit
+	// where the path finder gives up. False with no cell to fire from.
+	bool OrderShoreFire(FootClass* pFoot, BuildingClass* pBld)
+	{
+		auto const pCell = ShoreFiringCell(pFoot, pBld);
+
+		if (!pCell)
+			return false;
+
+		if (!pFoot->IsCloseEnoughToAttack(pBld) && pFoot->GetMapCoords().DistanceFrom(pCell->MapCoords) > DestinationSpreadCells)
+		{
+			OrderFootToAttackMove(pFoot, pCell);
+		}
+		else if (pFoot->Target != pBld || pFoot->CurrentMission != Mission::Attack)
+		{
+			pFoot->ClearMegaMissionData();
+			pFoot->SetTarget(pBld);
+			pFoot->QueueMission(Mission::Attack, true);
+			NoteOrderCaller(pFoot, "shoreFire");
+		}
+
+		return true;
+	}
+
+	// Whether a ship gets at a building in the water: it stands on the ship's sea (the cells under it may
+	// carry another zone), or the ship's guns reach it from there.
+	bool ShipReachesWaterBuilding(FootClass* pShip, BuildingClass* pBld)
+	{
+		const MovementZone movementZone = pShip->GetTechnoType()->MovementZone;
+
+		return IsBuildingEnterableFromZone(pBld, ObjectZone(pShip, movementZone), movementZone)
+			|| NavalReaches(pShip, pBld->GetMapCoords(), pBld);
+	}
+
+	// The enemy ships seen lately this near to a cell, from our own sightings: what defends a building in
+	// the water and no count of its defenses shows.
+	int CountSeenEnemyShipsNear(HouseClass* pHouse, const CellStruct& cell, double cells)
+	{
+		auto const& seenDead = GetWaveTimingState(pHouse).SeenDead;
+		const int now = Unsorted::CurrentFrame;
+		int ships = 0;
+
+		for (auto const& [uid, sighting] : GetMacroState(pHouse).EnemySightings)
+		{
+			const int age = now - sighting.LastSeenFrame;
+
+			if (sighting.Category == EnemyForceCategory::Naval && age >= 0 && age <= EnemySightingMemoryFrames
+				&& !seenDead.contains(uid) && sighting.LastCoords.DistanceFrom(cell) <= cells)
+			{
+				ships++;
+			}
+		}
+
+		return ships;
+	}
+
+	// TEMP diagnostic: whether a line of the shore fire or of the capital units let go may be written.
+	bool MayLogShoreFire()
+	{
+		static int logSerial = -1;
+		static int logLines = 0;
+
+		if (logSerial != NeuralMatchSerial)
+		{
+			logSerial = NeuralMatchSerial;
+			logLines = 0;
+		}
+
+		return logLines++ < ShoreFireLogLines;
+	}
+
 	// TEMP diagnostic (UpdateIdleGroundStrikers): what the idle units in enemy territory got, per house.
 	struct NeuralGroundChainCounts
 	{
@@ -952,7 +1122,7 @@ namespace
 				const double distance = bc.DistanceFrom(here);
 
 				if (distance < bestDistance && CanFootDamageTarget(pFoot, pBld)
-					&& (distance <= rangeCells || FootReachesAlone(pFoot, bc, pBld)))
+					&& (distance <= rangeCells || FootReachesAlone(pFoot, bc, pBld) || ShoreFiringCell(pFoot, pBld)))
 				{
 					bestDistance = distance;
 					pBest = pBld;
@@ -997,8 +1167,12 @@ namespace
 				return;
 			}
 
-			OrderFootAttack(pFoot, pBest);
-			NoteOrderCaller(pFoot, "attack");
+			if (!OrderShoreFire(pFoot, abstract_cast<BuildingClass*>(pBest)))
+			{
+				OrderFootAttack(pFoot, pBest);
+				NoteOrderCaller(pFoot, "attack");
+			}
+
 			++(atBuilding ? count.AtBuilding : count.AtUnit);
 
 			if (logCount++ < GroundChainLogLines)
@@ -1354,6 +1528,9 @@ namespace
 	// (8+ cells) attack it directly, so the engine stops them at range; the rest attack-move. The
 	// group takes the next target when one falls and pulls back to the rally point once it is down
 	// to 40% of its starting value; capital units built meanwhile gather for the next group.
+	// The ground group also takes a building in the water it fires at from the shore
+	// (ShoreFiringCell), with as many units as enemy ships were seen by it (CapitalShore*). With no
+	// target for CapitalNoTargetFrames the ground units go with the waves until there is one.
 	// Units in strategic plans or on repair trips are left out. Every 90 frames.
 	void UpdateCapitalGroups(HouseClass* pHouse)
 	{
@@ -1361,6 +1538,7 @@ namespace
 			return;
 
 		auto& macro = GetMacroState(pHouse);
+		const int now = Unsorted::CurrentFrame;
 		macro.CapitalHeld.clear();
 
 		CellStruct home = pHouse->BaseCenter;
@@ -1396,7 +1574,9 @@ namespace
 				: (pT->IsBaseDefense ? 220 : std::min(200, std::max(0, pT->Cost) / 10));
 		};
 
-		auto const pickTarget = [&](int domain, const std::vector<UnitClass*>& group) -> BuildingClass*
+		// shipsHold: a building in the water was left out because more enemy ships were seen by it than the
+		// group has units; with no pointer given the ships are not weighed.
+		auto const pickTarget = [&](int domain, const std::vector<UnitClass*>& group, bool* shipsHold = nullptr) -> BuildingClass*
 		{
 			auto const pLead = group.front();
 			const CellStruct from = pLead->GetMapCoords();
@@ -1442,8 +1622,18 @@ namespace
 					}
 				}
 
+				if (!reachable && domain == 0)
+					reachable = ShoreFiringCell(pLead, pBld) != nullptr;
+
 				if (!reachable)
 					continue;
+
+				if (shipsHold && domain == 0 && IsBuildingInWater(pBld)
+					&& static_cast<int>(group.size()) < CountSeenEnemyShipsNear(pHouse, bc, CapitalShoreShipCells))
+				{
+					*shipsHold = true;
+					continue;
+				}
 
 				const int dist = static_cast<int>(from.DistanceFrom(bc));
 				const int score = worthOf(pBld->Type) - dist
@@ -1523,30 +1713,77 @@ namespace
 						ready.push_back(pUnit);
 				}
 
+				BuildingClass* pLaunchTarget = nullptr;
+				bool hasTarget = false;
+
 				if (ready.size() >= need)
 				{
-					if (auto const pTarget = pickTarget(domain, ready))
+					const int shoreWait = group.ShoreWaitSince >= 0 ? now - group.ShoreWaitSince : 0;
+					const bool waitOver = shoreWait >= CapitalShoreWaitFrames;
+					bool shipsHold = false;
+					pLaunchTarget = pickTarget(domain, ready, waitOver ? nullptr : &shipsHold);
+					hasTarget = pLaunchTarget || shipsHold;
+
+					if (pLaunchTarget && domain == 0 && IsBuildingInWater(pLaunchTarget) && MayLogShoreFire())
 					{
-						group.Attacking = true;
-						group.TargetID = pTarget->UniqueID;
-						group.Members.clear();
-						group.StartValue = 0;
-
-						for (auto const pUnit : ready)
-						{
-							group.Members.push_back(pUnit->UniqueID);
-							group.StartValue += GetCombatValueOfType(pUnit->Type, false);
-							others.erase(std::find(others.begin(), others.end(), pUnit));
-						}
-
-						attackers = ready;
-						CountDecision(NeuralDecision::CapitalGroupLaunched, pHouse->ArrayIndex);
+						Debug::Log("[NeuralAI] House %d shore fire (TEMP): capital group of %d at %s (%d,%d), %d enemy ships seen by it, "
+							"waited %d frames, frame %d.\n", pHouse->ArrayIndex, static_cast<int>(ready.size()), pLaunchTarget->Type->ID,
+							pLaunchTarget->GetMapCoords().X, pLaunchTarget->GetMapCoords().Y,
+							CountSeenEnemyShipsNear(pHouse, pLaunchTarget->GetMapCoords(), CapitalShoreShipCells), shoreWait, now);
 					}
+
+					if (!shipsHold)
+						group.ShoreWaitSince = -1;
+					else if (group.ShoreWaitSince < 0 || group.ShoreWaitSince > now)
+						group.ShoreWaitSince = now;
+				}
+				else if (domain == 0 && !others.empty())
+				{
+					hasTarget = pickTarget(domain, ready.empty() ? others : ready) != nullptr;
+				}
+
+				if (domain != 0 || hasTarget || others.empty())
+					group.NoTargetSince = -1;
+				else if (group.NoTargetSince < 0 || group.NoTargetSince > now)
+					group.NoTargetSince = now;
+
+				if (pLaunchTarget)
+				{
+					group.Attacking = true;
+					group.TargetID = pLaunchTarget->UniqueID;
+					group.Members.clear();
+					group.StartValue = 0;
+
+					for (auto const pUnit : ready)
+					{
+						group.Members.push_back(pUnit->UniqueID);
+						group.StartValue += GetCombatValueOfType(pUnit->Type, false);
+						others.erase(std::find(others.begin(), others.end(), pUnit));
+					}
+
+					attackers = ready;
+					CountDecision(NeuralDecision::CapitalGroupLaunched, pHouse->ArrayIndex);
 				}
 			}
 
-			for (auto const pUnit : others)
-				gather(pUnit);
+			const bool letGo = group.NoTargetSince >= 0 && now - group.NoTargetSince >= CapitalNoTargetFrames;
+
+			if (letGo != group.LetGo)
+			{
+				group.LetGo = letGo;
+
+				if (MayLogShoreFire())
+				{
+					Debug::Log("[NeuralAI] House %d capital ground units (TEMP): %d %s, frame %d.\n", pHouse->ArrayIndex,
+						static_cast<int>(others.size()), letGo ? "go with the waves, no target they reach" : "are held again", now);
+				}
+			}
+
+			if (!letGo)
+			{
+				for (auto const pUnit : others)
+					gather(pUnit);
+			}
 
 			if (!group.Attacking)
 				continue;
@@ -1584,6 +1821,9 @@ namespace
 				{
 					continue;
 				}
+
+				if (domain == 0 && OrderShoreFire(pUnit, pTarget))
+					continue;
 
 				if (domain == 1 || SiegeRangeOf(pUnit->Type) >= 8 * Unsorted::LeptonsPerCell)
 				{

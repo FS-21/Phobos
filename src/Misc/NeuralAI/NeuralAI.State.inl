@@ -137,6 +137,12 @@ namespace
 		bool Attacking { false };
 		DWORD TargetID { 0 };
 		int StartValue { 0 };
+		// The ground group's: since when its units have had no target they reach (CapitalNoTargetFrames),
+		// whether they went back to the waves for it, and since when it has waited for more units against
+		// the ships by a building in the water (CapitalShoreWaitFrames): -1 not.
+		int NoTargetSince { -1 };
+		bool LetGo { false };
+		int ShoreWaitSince { -1 };
 	};
 
 	// The value the next group of a plan against an enemy house must set out with after a group of it was
@@ -4358,6 +4364,20 @@ namespace
 	constexpr int NavalShoreSearchCells = 26;
 	constexpr int NavalReachMarginLeptons = 64;
 	constexpr int NavalSpawnerReachCells = 18;
+	// Fire from the shore at a building in the water (ShoreFiringCell; user approved, 2026-11-30: «A, B»).
+	// The two cells around a naval yard hold no ground where the shore is a cliff, trees or a raised road,
+	// while the guns reach 5 to 7 cells: the last yard of a house stood for 28000 frames, the heavy tanks
+	// gathered at home and the waves sent only ships of another sea (Metropolis, match #25093).
+	// ShoreCellsKeepFrames: how long the firing cells found are kept. A capital group sets out for such a
+	// building with as many units as enemy ships were seen within CapitalShoreShipCells of it, or with
+	// what it has after waiting CapitalShoreWaitFrames for them.
+	constexpr int ShoreCellsKeepFrames = 450;
+	constexpr double CapitalShoreShipCells = 15.0;
+	constexpr int CapitalShoreWaitFrames = 2700;
+	// Capital ground units with no target they reach for this long go back to the waves until there is one.
+	constexpr int CapitalNoTargetFrames = 1800;
+	// TEMP diagnostic: the lines a match of the shore fire and of the capital units let go.
+	constexpr int ShoreFireLogLines = 60;
 	// A route leg that would end on a bridge deck runs this many route cells past its far end.
 	constexpr size_t RouteLegPastBridgeCells = 4;
 	// A ground target off the unit's zone stands for the nearest cell of the zone this near to it.
