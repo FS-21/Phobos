@@ -5634,7 +5634,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 		// The network's rule state inputs of the buildings (NeuralRuleAdviceFirst).
 		GetMacroState(pHouse).RuleBuildingInputs = {
-			ClampInt8(airDefenseDeficit * 12),
+			ClampInt8(airDefenseDeficit * 4),
 			ClampInt8(groundThreatDefenseDeficit * 4),
 			ClampInt8(frontlineDefenseDeficit * 30),
 			static_cast<int8_t>(enemyCloseToOurBuildings ? 80 : -80),
