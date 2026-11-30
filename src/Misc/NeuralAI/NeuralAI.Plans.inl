@@ -2194,8 +2194,17 @@ namespace
 				if (domain != 1 && kindFor(pUnit).Zone < 0 && !targets.empty() && !hasWaited(pUnit))
 					continue;
 
+				// One that set out with too few turns back at once. Its march would take it to the fallen building,
+				// where it fights whatever it reaches, even a building a defense reaches. A move order alone keeps
+				// its target and its attack-move.
+				if (group.Few.erase(pUnit->UniqueID) > 0)
+				{
+					pUnit->SetTarget(nullptr);
+					pUnit->ClearMegaMissionData();
+					IssueMoveOrder(pUnit, pRally, 6.0);
+				}
+
 				group.Members.erase(pUnit->UniqueID);
-				group.Few.erase(pUnit->UniqueID);
 				group.WaitSince.erase(pUnit->UniqueID);
 				std::erase(attackers, pUnit);
 				valueLeft -= kindFor(pUnit).Value;
