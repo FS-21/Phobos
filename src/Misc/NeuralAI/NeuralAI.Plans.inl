@@ -2419,6 +2419,11 @@ namespace
 
 				if (domain == 1 || SiegeRangeOf(pUnit->Type) >= 8 * Unsorted::LeptonsPerCell)
 				{
+					// An attack order alone keeps the attack-move a unit is still on (idle ships leave on one
+					// for the staging cell of their fleet before a group forms). Airships go on as before.
+					if (domain != 1)
+						pUnit->ClearMegaMissionData();
+
 					pUnit->SetTarget(pTarget);
 					pUnit->QueueMission(Mission::Attack, true);
 				}
