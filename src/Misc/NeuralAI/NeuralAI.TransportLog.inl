@@ -41,6 +41,7 @@ namespace
 	constexpr int TransportLogSpotUnitLines = 10;
 	constexpr int TransportLogAirliftLines = 60;
 	constexpr int TransportLogSearchLines = 60;
+	constexpr int TransportLogTakenLines = 40;
 	constexpr int TransportLogTypeLines = 150;
 	constexpr size_t TransportLogListChars = 1200;
 
@@ -365,7 +366,9 @@ namespace
 
 	// Waits without a ride that count apart, and the reasons of the criterion, in its order.
 	constexpr std::array<int, 3> TransportLogSearchMarks { 900, 1800, 2250 };
+	constexpr size_t TransportLogSearchMark = 1;
 	constexpr int TransportLogSearchDecides = 1800;
+	static_assert(TransportLogSearchMarks[TransportLogSearchMark] == TransportLogSearchDecides);
 	constexpr const char* TransportLogReasonNames[] = { "no transport can carry it there", "all of them in operations",
 		"the loader looks after another deployer", "the troops go first", "one is reserved but not there", "other or not known" };
 	constexpr size_t TransportLogReasons = 6;
@@ -375,7 +378,9 @@ namespace
 	// first seen refreshed, or from when it wants the island again after a ride. NoRide: the frames that the
 	// looks found no ride under way (IsIslandMcvRideUnderWay). LastFrame: the last look that found the wait
 	// refreshed. FreeTurns: the AI ticks with no ride and a transport that could carry it out of the
-	// operations; TroopTurns: of those, the ones when the loader let the troops go first.
+	// operations; TroopTurns: of those, the ones when the loader let the troops go first. Reserved: the last
+	// transport the loader reserved for it, and when. Taken: the reserved ones that went to an operation
+	// without the MCV, each counted once.
 	struct TransportLogSearch
 	{
 		int WaitSince { -1 };
@@ -389,15 +394,21 @@ namespace
 		std::array<bool, 3> Reached {};
 		int FreeTurns { 0 };
 		int TroopTurns { 0 };
+		DWORD Reserved { 0 };
+		int ReservedFrame { -1 };
+		std::vector<DWORD> Taken {};
 		bool Over { false };
 		bool Seen { false };
 	};
 
-	// Searches: how many, how many reached each mark, and the waits without a ride and in all.
+	// Searches: how many, how many reached each mark, and the waits without a ride and in all. Taken: those
+	// that lost a reserved transport to an operation, and of them, those that reached 1800 frames.
 	struct TransportLogSearchTotals
 	{
 		int Searches { 0 };
 		std::array<int, 3> Reached {};
+		int Taken { 0 };
+		int TakenMark { 0 };
 		TransportLogSteps NoRide {};
 		TransportLogSteps All {};
 	};
@@ -474,6 +485,11 @@ namespace
 		int TroopTurnsMark { 0 };
 		int SearchesTroops { 0 };
 		int UnseenTurns { 0 };
+		// Reserved transports that went to an operation without their MCV, by client (waves, economy,
+		// others): how many, and the time since the reservation, in steps of 450 frames ([0]: the same tick).
+		std::array<int, 3> TakenBy {};
+		std::array<TransportLogSteps, 3> TakenAfter {};
+		int TakenLines { 0 };
 		int SearchLines { 0 };
 		TransportLogLoader Loader {};
 		// By carryall.
@@ -1884,6 +1900,18 @@ namespace
 			pLog->Loader.Reserved = pTransport->UniqueID;
 	}
 
+	// The client of an operation as the searches tell it: 0 waves, 1 economy, 2 others.
+	size_t TransportLogClientOf(const NeuralHouseMacroState& macro, int opId)
+	{
+		for (auto const& op : macro.TransportOps)
+		{
+			if (op.Id == opId && !op.Over)
+				return op.Client == NeuralOpClient::Wave ? 0 : (op.Client == NeuralOpClient::Economy ? 1 : 2);
+		}
+
+		return 2;
+	}
+
 	// The transports of the house that could take an MCV to the island goal: one with the seats and the size
 	// for it, of the kinds the ferry loader takes, or a carryall that can lift it. Each comes to it and
 	// makes the crossing by its zones (CanTransportTypeLink), whatever it does now. Busy: those in
@@ -1928,18 +1956,7 @@ namespace
 				return;
 			}
 
-			size_t client = 2;
-
-			for (auto const& op : macro.TransportOps)
-			{
-				if (op.Id == itOp->second && !op.Over)
-				{
-					client = op.Client == NeuralOpClient::Wave ? 0 : (op.Client == NeuralOpClient::Economy ? 1 : 2);
-					break;
-				}
-			}
-
-			rides.Busy[client]++;
+			rides.Busy[TransportLogClientOf(macro, itOp->second)]++;
 		};
 
 		for (auto const pUnit : UnitClass::Array)
@@ -1996,6 +2013,8 @@ namespace
 		for (size_t i = 0; i < search.Reached.size(); ++i)
 			totals.Reached[i] += search.Reached[i] ? 1 : 0;
 
+		totals.Taken += search.Taken.empty() ? 0 : 1;
+		totals.TakenMark += !search.Taken.empty() && search.Reached[TransportLogSearchMark] ? 1 : 0;
 		AddTransportLogStep(totals.NoRide, search.NoRide);
 		AddTransportLogStep(totals.All, search.LastFrame - search.Since);
 	}
@@ -2053,9 +2072,49 @@ namespace
 		return TransportLogSearchEnd::Other;
 	}
 
+	// Notes the transport that the loader has reserved for an MCV in this tick. Whether the last one it
+	// reserved is in an operation that does not carry the MCV: the reservation lasts one tick, and its mark
+	// (IsFerryParkedToLoad) is not set on that path. Once for each search and transport, whatever the time.
+	void FollowTransportLogReserved(HouseClass* pHouse, TransportLogHouse& log, DWORD uid, TransportLogSearch& search)
+	{
+		const int now = Unsorted::CurrentFrame;
+		auto const& macro = GetMacroState(pHouse);
+
+		if (log.Loader.Frame == now && log.Loader.Deployer == uid && log.Loader.Reserved != 0)
+		{
+			search.Reserved = log.Loader.Reserved;
+			search.ReservedFrame = now;
+		}
+
+		if (search.Reserved == 0 || std::find(search.Taken.begin(), search.Taken.end(), search.Reserved) != search.Taken.end())
+			return;
+
+		auto const itOp = macro.TransportOpOf.find(search.Reserved);
+		auto const itOwn = macro.TransportOpOf.find(uid);
+
+		if (itOp == macro.TransportOpOf.end() || (itOwn != macro.TransportOpOf.end() && itOwn->second == itOp->second))
+			return;
+
+		const size_t client = TransportLogClientOf(macro, itOp->second);
+		search.Taken.push_back(search.Reserved);
+		log.TakenBy[client]++;
+		AddTransportLogStep(log.TakenAfter[client], now - search.ReservedFrame);
+
+		if (log.TakenLines >= TransportLogTakenLines)
+			return;
+
+		log.TakenLines++;
+		Debug::Log("[NeuralAI] House %d transport log (TEMP) search: transport %u, reserved %d frames ago for %s %u, is in operation %d "
+			"of %s without it; the MCV at (%d,%d), without a ride for %d frames at the last look, %d taken in this search, frame %d.\n",
+			pHouse->ArrayIndex, search.Reserved, now - search.ReservedFrame, search.TypeId, uid, itOp->second,
+			client == 0 ? "a wave" : (client == 1 ? "the economy" : "another client"), search.Cell.X, search.Cell.Y, search.NoRide,
+			static_cast<int>(search.Taken.size()), now);
+	}
+
 	// The search goes on with no ride now: whether a transport out of the operations could take it, and why
 	// it has none (the first reason that holds, in the order of the criterion). What the loader did counts
-	// only from this tick. A ride under way leaves the reason unknown.
+	// only from this tick, and its reserved transport only while no operation has taken it since. A ride
+	// under way leaves the reason unknown.
 	void FollowTransportLogSearch(HouseClass* pHouse, TransportLogHouse& log, UnitClass* pUnit, TransportLogSearch& search)
 	{
 		const int now = Unsorted::CurrentFrame;
@@ -2063,6 +2122,8 @@ namespace
 		size_t reason = TransportLogReasonUnknown;
 		TransportLogRides rides {};
 		bool troopsFirst = false;
+		const bool reservedTaken = loader.Frame == now && loader.Reserved != 0
+			&& GetMacroState(pHouse).TransportOpOf.contains(loader.Reserved);
 		search.Ride = IsIslandMcvRideUnderWay(pHouse, pUnit);
 
 		if (!search.Ride)
@@ -2094,7 +2155,7 @@ namespace
 					reason = 2;
 				else if (troopsFirst)
 					reason = 3;
-				else if (chosen && loader.Reserved != 0)
+				else if (chosen && loader.Reserved != 0 && !reservedTaken)
 					reason = 4;
 			}
 		}
@@ -2114,12 +2175,13 @@ namespace
 		log.SearchLines++;
 		Debug::Log("[NeuralAI] House %d transport log (TEMP) search: %s %u at (%d,%d) wants an island for %d frames, %d without a ride (one "
 			"under way now %d); why: %s; %d transports could carry it, %d out of the operations, in them %d of waves, %d of the "
-			"economy, %d others; the loader seen in this tick %d, goal (%d,%d), looks after %u, reserved %u, troops first %d; turns "
+			"economy, %d others; the loader seen in this tick %d, goal (%d,%d), looks after %u, reserved %u (in an operation now %d), "
+			"troops first %d; turns "
 			"with one out of the operations %d, with the troops first %d, frame %d.\n", pHouse->ArrayIndex, search.TypeId,
 			pUnit->UniqueID, search.Cell.X, search.Cell.Y, now - search.Since, search.NoRide, search.Ride ? 1 : 0,
 			TransportLogReasonNames[reason], rides.Able, static_cast<int>(rides.Outside.size()), rides.Busy[0], rides.Busy[1],
 			rides.Busy[2], loader.Frame == now ? 1 : 0, loader.Goal.X, loader.Goal.Y, loader.Deployer, loader.Reserved,
-			troopsFirst ? 1 : 0, search.FreeTurns, search.TroopTurns, now);
+			reservedTaken ? 1 : 0, troopsFirst ? 1 : 0, search.FreeTurns, search.TroopTurns, now);
 	}
 
 	// Follows the waits of the yard MCVs for a ride to an island (IslandMcvWaits, only found by key: an
@@ -2154,6 +2216,7 @@ namespace
 
 				if (!search.Over)
 				{
+					FollowTransportLogReserved(pHouse, log, pUnit->UniqueID, search);
 					const TransportLogSearchEnd end = HowTransportLogSearchEnds(pHouse, pUnit, search, pWait);
 
 					if (end != TransportLogSearchEnd::Open)
@@ -2185,9 +2248,11 @@ namespace
 				search.LastFrame = now;
 				search.TypeId = pUnit->Type->ID;
 				search.Building = pUnit->Type->DeploysInto;
+				search.Cell = pUnit->GetMapCoords();
 				search.Seen = true;
 				itSearch = log.Searches.insert_or_assign(pUnit->UniqueID, search).first;
 				log.SearchesBegun++;
+				FollowTransportLogReserved(pHouse, log, pUnit->UniqueID, itSearch->second);
 			}
 
 			auto& search = itSearch->second;
@@ -2435,8 +2500,9 @@ namespace
 					return;
 
 				Debug::Log("[NeuralAI] House %d transport log (TEMP) searches of MCVs, %s: %d; %d waited 900 frames or more without a ride, "
-					"%d 1800, %d 2250; in steps of 450 frames (step:searches), without a ride%s; in all%s; frame %d.\n", house, how,
-					totals.Searches, totals.Reached[0], totals.Reached[1], totals.Reached[2],
+					"%d 1800, %d 2250; %d lost a reserved transport to an operation, %d of them with 1800; in steps of 450 frames "
+					"(step:searches), without a ride%s; in all%s; frame %d.\n", house, how,
+					totals.Searches, totals.Reached[0], totals.Reached[1], totals.Reached[2], totals.Taken, totals.TakenMark,
 					DescribeTransportLogSteps(totals.NoRide).c_str(), DescribeTransportLogSteps(totals.All).c_str(), now);
 			};
 
@@ -2452,6 +2518,21 @@ namespace
 				tell(TransportLogSearchEndNames[i], log.SearchEnds[i]);
 
 			tell("not over, at least", notOver);
+			int taken = notOver.Taken;
+			int takenMark = notOver.TakenMark;
+
+			for (auto const& totals : log.SearchEnds)
+			{
+				taken += totals.Taken;
+				takenMark += totals.TakenMark;
+			}
+
+			Debug::Log("[NeuralAI] House %d transport log (TEMP) reserved transports that went to an operation without their MCV: in %d "
+				"searches, %d of them with 1800 frames without a ride; transports to waves %d, to the economy %d, to others %d; frames "
+				"since the reservation in steps of 450 (step:transports, 0 the same tick), to waves%s; to the economy%s; to others%s; "
+				"frame %d.\n", house, taken, takenMark, log.TakenBy[0], log.TakenBy[1], log.TakenBy[2],
+				DescribeTransportLogSteps(log.TakenAfter[0]).c_str(), DescribeTransportLogSteps(log.TakenAfter[1]).c_str(),
+				DescribeTransportLogSteps(log.TakenAfter[2]).c_str(), now);
 			std::string reasons;
 
 			for (size_t i = 0; i < log.SearchReasons.size(); ++i)
