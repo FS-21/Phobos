@@ -582,7 +582,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 	{
 		const NeuralSectionTimer sectionTimer { pHouse->ArrayIndex, NeuralSection::MoE };
 		NeuralAI::RunDeterministicMoE(pHouse, features, scores);
-	NoteShadowInputs(features);
+		NoteShadowInputs(features);
 	}
 
 	// Per-match style, opening and surprise tech switch on top of the trained scores.
@@ -8236,6 +8236,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			NoteShadowActive(ShadowVehicles, ShadowRule::LightVehicle, false);
 		else if (lightSkipped)
 			NoteShadowVeto(ShadowVehicles, ShadowRule::LightVehicle);
+		else if (bestLightIdx >= 0 && bestUnitIdx != bestLightIdx && !lightTakes)
+			NoteShadowKeptBack(ShadowVehicles, ShadowRule::LightVehicle);
 
 		// TEMP diagnostic: the light complement, with the vehicle pick line.
 		if (logUnitPicks && belowLight)
@@ -8293,6 +8295,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 		if (!belowRepairers || lightTakes || !repairerTurn)
 			NoteShadowActive(ShadowVehicles, ShadowRule::Repairer, false);
+		else if (bestRepairerIdx >= 0 && bestUnitIdx != bestRepairerIdx && !repairerTakes)
+			NoteShadowKeptBack(ShadowVehicles, ShadowRule::Repairer);
 
 		if (repairerTakes)
 		{
@@ -8362,8 +8366,11 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			&& ownedFrontLineVehicles < std::max(18, pHouse->NumWarFactories * 3);
 		const bool armyFirst = (underAttack || belowTankFloor || multiYardNeedsTanks) && pHouse->NumConYards > 0;
 
-		if (yardMcvFirst && !builds.empty())
-			NoteShadowNoData(ShadowVehicles, ShadowRule::Deployer);
+		for (auto const& build : builds)
+		{
+			if (yardMcvFirst)
+				NoteShadowNoData(ShadowVehicles, build.Parallel ? ShadowRule::DeployerSecondQueue : ShadowRule::Deployer);
+		}
 
 		for (auto const& build : builds)
 		{
@@ -8413,7 +8420,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		const ShadowRule shadowHold = saveMacro.HarvesterSaveTarget > 0 ? ShadowRule::HarvesterHold : ShadowRule::McvHold;
 		NoteShadowOffer(ShadowVehicles, shadowHold, savedForIdx);
 
-		if (savedForIdx >= 0 && saveMacro.CounterUnderAttack)
+		if (savedForIdx >= 0 && bestUnitIdx != savedForIdx && saveMacro.CounterUnderAttack)
 			NoteShadowKeptBack(ShadowVehicles, shadowHold);
 
 		if (savedForIdx >= 0 && !saveMacro.CounterUnderAttack)
