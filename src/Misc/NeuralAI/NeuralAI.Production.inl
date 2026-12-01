@@ -556,6 +556,9 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 	std::array<int16_t, OutputVectorSize> scores;
 
+	// Shadow record: the starts until now, before this pass can change or cancel anything.
+	BeginShadowPass(pHouse, diffIdx);
+
 	// TEMP diagnostic: parked transports moved since the last tick of this house.
 	TraceParkedFerries(pHouse->ArrayIndex, "the engine or another house between ticks");
 	// TEMP diagnostic: goals changed since the last tick of this house, and by which code; the goals at
@@ -579,6 +582,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 	{
 		const NeuralSectionTimer sectionTimer { pHouse->ArrayIndex, NeuralSection::MoE };
 		NeuralAI::RunDeterministicMoE(pHouse, features, scores);
+	NoteShadowInputs(features);
 	}
 
 	// Per-match style, opening and surprise tech switch on top of the trained scores.
@@ -1244,6 +1248,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 	// Select next targets for Building, Unit, Infantry, and Aircraft queues
 	const int money = pHouse->Available_Money();
+	NoteShadowMoney(money);
 	const int rawParentIdx = pHouse->Type ? pHouse->Type->FindParentCountryIndex() : -1;
 	const int parentCountryIdx = (rawParentIdx >= 0) ? rawParentIdx : (pHouse->Type ? pHouse->Type->ArrayIndex2 : -1);
 	const unsigned int ownHouseBit = (parentCountryIdx >= 0 && parentCountryIdx < 32) ? (1u << parentCountryIdx) : 0u;
@@ -4976,6 +4981,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				NotePickCandidate(pHouse, pickQueue, candSlot, candFree, pBld->ArrayIndex, score);
 
 			NoteRuleAdvice(pHouse, pickQueue, candSlot, candFree, score);
+			NoteShadowCandidate(ShadowBuildings, pBld->ArrayIndex, candSlot, candFree, score, owned,
+				yardBuildsIt ? ShadowYardBuilds : ShadowDeployerOnly);
 
 			if (score > bestBldScore)
 			{
@@ -5004,6 +5011,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		}
 
 		const int scoredBldIdx = bestBldIdx;
+		NoteShadowStep(ShadowBuildings, ShadowRule::Scored, scoredBldIdx);
 		scoredBuildingScore = bestBldScore;
 		// The rule that sets the yard's pick from here on (StartBld*), counted when the yard starts it.
 		NeuralDecision yardRule = NeuralDecision::StartBldScored;
@@ -5015,6 +5023,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		{
 			bestBldIdx = bestAirDefenseIdx;
 			yardRule = NeuralDecision::StartBldAirRaid;
+			NoteShadowStep(ShadowBuildings, ShadowRule::AirRaidDefense, bestBldIdx);
 			bestBldScore = std::max(bestBldScore, bestAirDefenseScore);
 			bestFillsAirDeficit = true;
 		}
@@ -5052,11 +5061,15 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		if (priorityAirfieldSkipped)
 			CountDecision(NeuralDecision::SoftVetoSkipped, pHouse->ArrayIndex);
 
+		if (priorityAirfieldSkipped)
+			NoteShadowVeto(ShadowBuildings, ShadowRule::PriorityAirfield);
+
 		if (priorityAirfieldReady && !airDocksBelowFloor)
 		{
 			bestBldIdx = bestPriorityAirfieldIdx;
 			bestBldScore = std::max(bestBldScore, bestPriorityAirfieldScore);
 			yardRule = NeuralDecision::StartBldAirfield;
+			NoteShadowStep(ShadowBuildings, ShadowRule::PriorityAirfield, bestBldIdx);
 		}
 
 		// What no factory copy answers comes first in the governor's windows (user approved, 2026-11-26,
@@ -5069,6 +5082,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		// whose tanks cannot cross; the service depot its MCV needs never came back either.
 		bool bankFactoryFillsGap = false;
 
+		NoteShadowOffer(ShadowBuildings, ShadowRule::BankFactory, bankFactoryIdx);
+
 		if (bankFactoryIdx >= 0)
 		{
 			if (firstShipyardIdx >= 0)
@@ -5077,6 +5092,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				bankFactoryIdx = bestMcvPrerequisiteIdx;
 
 			bankFactoryFillsGap = firstShipyardIdx >= 0 || bestMcvPrerequisiteIdx >= 0;
+			NoteShadowOffer(ShadowBuildings, ShadowRule::BankFirstShipyard, firstShipyardIdx);
+			NoteShadowOffer(ShadowBuildings, ShadowRule::BankMcvPrerequisite, bestMcvPrerequisiteIdx);
 		}
 
 		// A gun the raid still needs keeps its window. Soft veto (NeuralKnob::SkipBankFactory): in a share of the
@@ -5089,10 +5106,15 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		if (bankFactorySkipped)
 			CountDecision(NeuralDecision::SoftVetoSkipped, pHouse->ArrayIndex);
 
+		if (bankFactorySkipped)
+			NoteShadowVeto(ShadowBuildings, ShadowRule::BankFactory);
+
 		if (bankFactoryWanted && !bankFactorySkipped)
 		{
 			bestBldIdx = bankFactoryIdx;
 			yardRule = NeuralDecision::StartBldBankFactory;
+			NoteShadowStep(ShadowBuildings, !bankFactoryFillsGap ? ShadowRule::BankFactory
+				: (firstShipyardIdx >= 0 ? ShadowRule::BankFirstShipyard : ShadowRule::BankMcvPrerequisite), bestBldIdx);
 
 			if (IsAITickWindow(450, evalDelay))
 				CountDecision(NeuralDecision::BankFactoryPick, pHouse->ArrayIndex);
@@ -5103,6 +5125,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			bestBldIdx = bestPriorityAirfieldIdx;
 			bestBldScore = std::max(bestBldScore, bestPriorityAirfieldScore);
 			yardRule = NeuralDecision::StartBldAirfield;
+			NoteShadowStep(ShadowBuildings, ShadowRule::PriorityAirfield, bestBldIdx);
 		}
 
 		// Tech progression floor (user approved, 2026-11-20, «se supone que ha de desarrollar todo su
@@ -5155,6 +5178,12 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		if (techFloorSkipped)
 			CountDecision(NeuralDecision::SoftVetoSkipped, pHouse->ArrayIndex);
 
+		NoteShadowOffer(ShadowBuildings, ShadowRule::TechFloor, bestTechStepIdx);
+		NoteShadowActive(ShadowBuildings, ShadowRule::TechFloor, techFloorWanted);
+
+		if (techFloorSkipped)
+			NoteShadowVeto(ShadowBuildings, ShadowRule::TechFloor);
+
 		if (techFloorPick && bestBldIdx != bestTechStepIdx)
 		{
 			// TEMP diagnostic: what the floor takes the yard from (TechFloorLogLines a match).
@@ -5189,6 +5218,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			bestBldIdx = bestTechStepIdx;
 			bestBldScore = std::max(bestBldScore, bestTechStepScore);
 			yardRule = NeuralDecision::StartBldTechFloor;
+			NoteShadowStep(ShadowBuildings, ShadowRule::TechFloor, bestBldIdx);
 		}
 
 		// Forward Repair: the second repair station comes before the other picks, the bank governor's
@@ -5202,6 +5232,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			bestBldIdx = bestForwardRepairIdx;
 			bestBldScore = std::max(bestBldScore, bestForwardRepairScore);
 			yardRule = NeuralDecision::StartBldPlan;
+			NoteShadowStep(ShadowBuildings, ShadowRule::ForwardRepair, bestBldIdx);
 		}
 
 		// A crossing our units wait for: the building its transport lacks comes before the other picks,
@@ -5217,6 +5248,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			bestBldIdx = bestCrossingIdx;
 			bestBldScore = std::max(bestBldScore, bestCrossingScore);
 			yardRule = NeuralDecision::StartBldPlan;
+			NoteShadowStep(ShadowBuildings, ShadowRule::CrossingPrerequisite, bestBldIdx);
 		}
 
 		// An urgent capture site (UpdateCaptureBarracks: our engineers failed on the way to its tech, or
@@ -5228,6 +5260,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			bestBldIdx = bestCaptureBarracksIdx;
 			bestBldScore = std::max(bestBldScore, bestCaptureBarracksScore);
 			yardRule = NeuralDecision::StartBldPlan;
+			NoteShadowStep(ShadowBuildings, ShadowRule::CaptureBarracks, bestBldIdx);
 		}
 
 		// Island Hold: the defense its yard still lacks comes before the other picks, the bank
@@ -5242,6 +5275,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			bestBldIdx = bestIslandHoldIdx;
 			bestBldScore = std::max(bestBldScore, bestIslandHoldScore);
 			yardRule = NeuralDecision::StartBldPlan;
+			NoteShadowStep(ShadowBuildings, ShadowRule::IslandHold, bestBldIdx);
 		}
 
 		// Ally site plans (Ally Backup, Ally Forward Outpost) ask for one building next to an ally's
@@ -5267,6 +5301,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 					bestBldIdx = siteMacro.AllySiteBuildType;
 					bestBldScore = 2700;
+					NoteShadowStep(ShadowBuildings, ShadowRule::AllySite, bestBldIdx);
 				}
 			}
 		}
@@ -5292,6 +5327,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 					{
 						bestBldIdx = bestPowerPlantIdx;
 						yardRule = NeuralDecision::StartBldPower;
+						NoteShadowStep(ShadowBuildings, ShadowRule::PowerPlant, bestBldIdx);
 					}
 				}
 			}
@@ -5325,6 +5361,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			{
 				holdKeptIdx = bestBldIdx;
 				holdKeptUnderAttack = true;
+				NoteShadowKeptBack(ShadowBuildings, ShadowRule::RefineryHold);
 			}
 			else if (saveMacro.RefinerySaveTarget > 0 && saveMacro.HarvesterSaveTarget <= 0 && bestBldIdx != awaitedRefineryIdx)
 			{
@@ -5346,10 +5383,12 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				{
 					bestBldIdx = awaitedRefineryIdx;
 					yardRule = NeuralDecision::StartBldRefineryHold;
+					NoteShadowStep(ShadowBuildings, ShadowRule::RefineryHold, bestBldIdx);
 				}
 				else
 				{
 					holdKeptIdx = bestBldIdx;
+					NoteShadowKeptBack(ShadowBuildings, ShadowRule::RefineryHold);
 				}
 			}
 		}
@@ -5447,11 +5486,13 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			if (KnobSkips(pHouse, NeuralKnob::SkipHeldFieldRefinery))
 			{
 				CountDecision(NeuralDecision::SoftVetoSkipped, pHouse->ArrayIndex);
+				NoteShadowVeto(ShadowBuildings, ShadowRule::HeldFieldRefinery);
 			}
 			else
 			{
 				bestBldIdx = awaitedRefineryIdx;
 				yardRule = NeuralDecision::StartBldHeldField;
+				NoteShadowStep(ShadowBuildings, ShadowRule::HeldFieldRefinery, bestBldIdx);
 			}
 		}
 
@@ -5589,6 +5630,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			{
 				bestBldIdx = yardNextIdx;
 				yardRule = NeuralDecision::StartBldYardNext;
+				NoteShadowStep(ShadowBuildings, ShadowRule::YardNext, bestBldIdx);
 			}
 		}
 
@@ -5737,6 +5779,32 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				refineryTurnText.c_str(), refineryTurnDeployer ? 1 : 0,
 				bestBldIdx >= 0 ? BuildingTypeClass::Array.GetItem(bestBldIdx)->ID : "none",
 				NeuralDecisionNames[static_cast<size_t>(yardRule)], Unsorted::CurrentFrame);
+		}
+
+		// Shadow record: what the rules offer and the conditions of the building pick.
+		{
+			auto const& shadowMacro = GetMacroState(pHouse);
+			NoteShadowOffer(ShadowBuildings, ShadowRule::AirRaidDefense, bestAirDefenseIdx);
+			NoteShadowOffer(ShadowBuildings, ShadowRule::PriorityAirfield, bestPriorityAirfieldIdx);
+			NoteShadowOffer(ShadowBuildings, ShadowRule::ForwardRepair, bestForwardRepairIdx);
+			NoteShadowOffer(ShadowBuildings, ShadowRule::CrossingPrerequisite, bestCrossingIdx);
+			NoteShadowOffer(ShadowBuildings, ShadowRule::CaptureBarracks, bestCaptureBarracksIdx);
+			NoteShadowOffer(ShadowBuildings, ShadowRule::IslandHold, bestIslandHoldIdx);
+			NoteShadowOffer(ShadowBuildings, ShadowRule::PowerPlant, bestPowerPlantIdx);
+
+			if (shadowMacro.AllySiteUntilFrame > Unsorted::CurrentFrame)
+				NoteShadowOffer(ShadowBuildings, ShadowRule::AllySite, shadowMacro.AllySiteBuildType);
+
+			if (shadowMacro.RefinerySaveTarget > 0 && shadowMacro.HarvesterSaveTarget <= 0)
+				NoteShadowOffer(ShadowBuildings, ShadowRule::RefineryHold, awaitedRefineryIdx);
+
+			if (heldFieldRefinery)
+				NoteShadowOffer(ShadowBuildings, ShadowRule::HeldFieldRefinery, awaitedRefineryIdx);
+
+			NoteShadowCondition(ShadowBuildings, ShadowNoIncome, !hasActiveBuildingIncome);
+			NoteShadowCondition(ShadowBuildings, ShadowAttackedLately, wasRecentlyAttacked);
+			NoteShadowCondition(ShadowBuildings, ShadowAirRaid, airRaid);
+			NoteShadowCondition(ShadowBuildings, ShadowFirstFactoryPending, firstFactoryPending);
 		}
 
 		pExt->NeuralAI_NextBuildingTarget = bestBldIdx;
@@ -7709,6 +7777,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				NotePickCandidate(pHouse, 3, candSlot, candFree, pUnit->ArrayIndex, score);
 
 			NoteRuleAdvice(pHouse, 3, candSlot, candFree, score);
+			NoteShadowCandidate(ShadowShips, pUnit->ArrayIndex, candSlot, candFree, score, ownedUnitWithConv);
 
 			if (score > bestNavalScore)
 			{
@@ -8001,6 +8070,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				NotePickCandidate(pHouse, 2, candSlot, candFree, pUnit->ArrayIndex, score);
 
 			NoteRuleAdvice(pHouse, 2, candSlot, candFree, score);
+			NoteShadowCandidate(ShadowVehicles, pUnit->ArrayIndex, candSlot, candFree, score, ownedUnitWithConv);
 
 			if (score > bestUnitScore)
 			{
@@ -8046,6 +8116,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 	// TEMP diagnostic (economy hold): the scored unit pick, before the floors and complements take it.
 	const int scoredUnitIdx = bestUnitIdx;
 	const int scoredUnitScore = bestUnitScore;
+	NoteShadowStep(ShadowVehicles, ShadowRule::Scored, scoredUnitIdx);
+	NoteShadowStep(ShadowShips, ShadowRule::Scored, bestNavalIdx);
 	// The rule that sets the war factory's pick from here on (StartVeh*), counted when the factory starts it.
 	NeuralDecision vehicleRule = NeuralDecision::StartVehScored;
 
@@ -8127,11 +8199,19 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				census.TankCensusLifeCount);
 		}
 
+		NoteShadowOffer(ShadowVehicles, ShadowRule::TankFloor, bestTankIdx);
+
+		if (!belowFloor)
+			NoteShadowActive(ShadowVehicles, ShadowRule::TankFloor, false);
+		else if (bestTankIdx >= 0 && bestUnitIdx != bestTankIdx && !floorTakes)
+			NoteShadowKeptBack(ShadowVehicles, ShadowRule::TankFloor);
+
 		if (floorTakes)
 		{
 			bestUnitIdx = bestTankIdx;
 			bestUnitScore = bestTankScore;
 			vehicleRule = NeuralDecision::StartVehTankFloor;
+			NoteShadowStep(ShadowVehicles, ShadowRule::TankFloor, bestUnitIdx);
 		}
 
 		// The light complement (LightComplement*): one armed light vehicle for each LightComplementPerTanks
@@ -8149,6 +8229,13 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 		if (lightSkipped)
 			CountDecision(NeuralDecision::SoftVetoSkipped, pHouse->ArrayIndex);
+
+		NoteShadowOffer(ShadowVehicles, ShadowRule::LightVehicle, bestLightIdx);
+
+		if (!belowLight || !lightTurn)
+			NoteShadowActive(ShadowVehicles, ShadowRule::LightVehicle, false);
+		else if (lightSkipped)
+			NoteShadowVeto(ShadowVehicles, ShadowRule::LightVehicle);
 
 		// TEMP diagnostic: the light complement, with the vehicle pick line.
 		if (logUnitPicks && belowLight)
@@ -8171,6 +8258,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			bestUnitIdx = bestLightIdx;
 			bestUnitScore = bestLightScore;
 			vehicleRule = NeuralDecision::StartVehLight;
+			NoteShadowStep(ShadowVehicles, ShadowRule::LightVehicle, bestUnitIdx);
 		}
 
 		// The repairer complement (user, 2026-11-19: approved «Sí, hazlo»; RepairerPerVehicles): with that
@@ -8201,13 +8289,22 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 							: (bestUnitAnswersFerryDemand ? ", kept: island ferry demand" : ", kept: under air attack"))))))));
 		}
 
+		NoteShadowOffer(ShadowVehicles, ShadowRule::Repairer, bestRepairerIdx);
+
+		if (!belowRepairers || lightTakes || !repairerTurn)
+			NoteShadowActive(ShadowVehicles, ShadowRule::Repairer, false);
+
 		if (repairerTakes)
 		{
 			bestUnitIdx = bestRepairerIdx;
 			bestUnitScore = bestRepairerScore;
 			vehicleRule = NeuralDecision::StartVehRepairer;
+			NoteShadowStep(ShadowVehicles, ShadowRule::Repairer, bestUnitIdx);
 		}
 	}
+
+	NoteShadowOffer(ShadowVehicles, ShadowRule::BunkerVehicle, bestBunkerTankIdx);
+	NoteShadowOffer(ShadowVehicles, ShadowRule::BankMcv, bankYardMcvIdx);
 
 	// A tank for an empty tank bunker goes ahead of the scored pick while the house has income and
 	// the money for it; under attack the answer to the threat goes first.
@@ -8217,6 +8314,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 	{
 		bestUnitIdx = bestBunkerTankIdx;
 		vehicleRule = NeuralDecision::StartVehBunker;
+		NoteShadowStep(ShadowVehicles, ShadowRule::BunkerVehicle, bestUnitIdx);
 		CountDecision(NeuralDecision::GarrisonTraining, pHouse->ArrayIndex);
 	}
 
@@ -8227,6 +8325,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 	{
 		bestUnitIdx = bankYardMcvIdx;
 		vehicleRule = NeuralDecision::StartVehBankMcv;
+		NoteShadowStep(ShadowVehicles, ShadowRule::BankMcv, bestUnitIdx);
 
 		if (IsAITickWindow(450, evalDelay))
 			CountDecision(NeuralDecision::BankYardPick, pHouse->ArrayIndex);
@@ -8263,6 +8362,9 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			&& ownedFrontLineVehicles < std::max(18, pHouse->NumWarFactories * 3);
 		const bool armyFirst = (underAttack || belowTankFloor || multiYardNeedsTanks) && pHouse->NumConYards > 0;
 
+		if (yardMcvFirst && !builds.empty())
+			NoteShadowNoData(ShadowVehicles, ShadowRule::Deployer);
+
 		for (auto const& build : builds)
 		{
 			if (yardMcvFirst)
@@ -8281,6 +8383,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 					vehicleRule = NeuralDecision::StartVehDeployer;
 
 				bestUnitIdx = build.UnitType;
+				NoteShadowStep(ShadowVehicles, build.Parallel ? ShadowRule::DeployerSecondQueue : ShadowRule::Deployer, bestUnitIdx);
 				break;
 			}
 		}
@@ -8307,12 +8410,19 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		const int savedForIdx = saveMacro.HarvesterSaveTarget > 0 ? awaitedHarvesterIdx
 			: ((saveMacro.RefinerySaveTarget <= 0 && saveMacro.ExpansionSaveTarget > 0) ? awaitedMcvIdx : -1);
 
+		const ShadowRule shadowHold = saveMacro.HarvesterSaveTarget > 0 ? ShadowRule::HarvesterHold : ShadowRule::McvHold;
+		NoteShadowOffer(ShadowVehicles, shadowHold, savedForIdx);
+
+		if (savedForIdx >= 0 && saveMacro.CounterUnderAttack)
+			NoteShadowKeptBack(ShadowVehicles, shadowHold);
+
 		if (savedForIdx >= 0 && !saveMacro.CounterUnderAttack)
 		{
 			if (bestUnitIdx != savedForIdx)
 				vehicleRule = NeuralDecision::StartVehEconomyHold;
 
 			bestUnitIdx = savedForIdx;
+			NoteShadowStep(ShadowVehicles, shadowHold, bestUnitIdx);
 		}
 	}
 
@@ -8804,6 +8914,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			NotePickCandidate(pHouse, 1, candSlot, candFree, pInf->ArrayIndex, score);
 
 		NoteRuleAdvice(pHouse, 1, candSlot, candFree, score);
+		NoteShadowCandidate(ShadowInfantry, pInf->ArrayIndex, candSlot, candFree, score, -1);
 
 		if (score > bestInfScore)
 		{
@@ -8818,6 +8929,9 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			bestGarrisonIdx = pInf->ArrayIndex;
 		}
 	}
+
+	NoteShadowStep(ShadowInfantry, ShadowRule::Scored, bestInfIdx);
+	NoteShadowOffer(ShadowInfantry, ShadowRule::Garrison, bestGarrisonIdx);
 
 	// Soldiers for the buildings are trained on purpose (user: do not wait for soldiers that happen
 	// to be idle, produce them for those bunkers): while buildings worth holding have seats left
@@ -8837,12 +8951,18 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			if (KnobSkips(pHouse, NeuralKnob::SkipGarrisonSeat))
 			{
 				CountDecision(NeuralDecision::SoftVetoSkipped, pHouse->ArrayIndex);
+				NoteShadowVeto(ShadowInfantry, ShadowRule::Garrison);
 			}
 			else
 			{
 				bestInfIdx = bestGarrisonIdx;
+				NoteShadowStep(ShadowInfantry, ShadowRule::Garrison, bestInfIdx);
 				CountDecision(NeuralDecision::GarrisonTraining, pHouse->ArrayIndex);
 			}
+		}
+		else
+		{
+			NoteShadowKeptBack(ShadowInfantry, ShadowRule::Garrison);
 		}
 	}
 
@@ -8993,6 +9113,17 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		pExt->NeuralAI_NextBuildingTarget = -1;
 	}
 
+	// Shadow record: nothing else changes the building pick in this pass. It is published later (UpdateBuildingProduction).
+	FixShadowPick(pHouse, ShadowBuildings, pExt->NeuralAI_NextBuildingTarget);
+
+	for (const int shadowQueue : { ShadowInfantry, ShadowVehicles, ShadowShips, ShadowAircraft })
+	{
+		NoteShadowCondition(shadowQueue, ShadowNoIncome, !hasActiveUnitIncome);
+		NoteShadowCondition(shadowQueue, ShadowSavesForTransport, savingForIslandTransport);
+	}
+
+	NoteShadowCondition(ShadowVehicles, ShadowBelowTankFloor, belowTankFloor);
+
 	if (!hasActiveUnitIncome && savingForIslandTransport && bestUnitIdx >= 0)
 	{
 		if (auto const pChosenU = UnitTypeClass::Array.GetItem(bestUnitIdx))
@@ -9106,6 +9237,14 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 	if (bestInfIdx >= 0 && bestInfIdx < InfantryTypeClass::Array.Count)
 		WatchUndeliveredPick(pHouse, InfantryTypeClass::Array.GetItem(bestInfIdx), pHouse->NumBarracks);
+
+	// Shadow record: the bans above were the last changes to these picks, and they also cleared what was published.
+	FixShadowPick(pHouse, ShadowVehicles, pExt->NeuralAI_NextUnitTarget);
+	FixShadowPick(pHouse, ShadowShips, pExt->NeuralAI_NextNavalTarget);
+	FixShadowPick(pHouse, ShadowInfantry, pExt->NeuralAI_NextInfantryTarget);
+	PublishShadowPick(pHouse, ShadowVehicles, pHouse->ProducingUnitTypeIndex);
+	PublishShadowPick(pHouse, ShadowShips, pExt->ProducingNavalUnitTypeIndex);
+	PublishShadowPick(pHouse, ShadowInfantry, pHouse->ProducingInfantryTypeIndex);
 
 	productionClock.Mark(NeuralSection::ProdAircraft);
 
@@ -9235,6 +9374,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			if (NeuralAI::HeadlessMode)
 				NotePickCandidate(pHouse, 4, candSlot, candFree, pAir->ArrayIndex, score);
 
+			NoteShadowCandidate(ShadowAircraft, pAir->ArrayIndex, candSlot, candFree, score, -1);
+
 			if (score > bestAirScore)
 			{
 				bestAirScore = score;
@@ -9248,6 +9389,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		if (bestDockWaitScore > bestAirScore && bestDockWaitScore > 0)
 			GetMacroState(pHouse).AirDockWantedFrame = Unsorted::CurrentFrame;
 	}
+
+	NoteShadowStep(ShadowAircraft, ShadowRule::Scored, bestAirIdx);
 
 	if (!hasActiveUnitIncome
 		&& ((canRebuildMCVNow && canSafelySaveForMCV && money < rebuildMCVCost) || ownedEconomyUnits == 0
@@ -9265,6 +9408,9 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 	if (bestAirIdx >= 0 && bestAirIdx < AircraftTypeClass::Array.Count)
 		WatchUndeliveredPick(pHouse, AircraftTypeClass::Array.GetItem(bestAirIdx), pHouse->NumAirpads);
+
+	FixShadowPick(pHouse, ShadowAircraft, pExt->NeuralAI_NextAircraftTarget);
+	PublishShadowPick(pHouse, ShadowAircraft, pHouse->ProducingAircraftTypeIndex);
 
 	// TEMP diagnostic: productions that are finished and still in their factory (no dock, no cell to
 	// place or leave to, a build limit). The engine abandons them when the factory's retry timer
@@ -9489,21 +9635,29 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			WaveLessonStepsNow(pHouse));
 	}
 
+	EndShadowPass();
+
 	return evalDelay;
 }
 
 void NeuralAI::UpdateBuildingProduction(HouseClass* pHouse)
 {
+	ScanShadowStarts(pHouse);
+
 	auto const pExt = HouseExt::Fetch(pHouse);
 
 	if (Unsorted::CurrentFrame - pExt->NeuralAI_LastInferenceFrame > 60)
 		NeuralAI::UpdateExpertAI(pHouse);
 
 	pHouse->ProducingBuildingTypeIndex = pExt->NeuralAI_NextBuildingTarget;
+
+	PublishShadowPick(pHouse, ShadowBuildings, pHouse->ProducingBuildingTypeIndex);
 }
 
 void NeuralAI::UpdateUnitProduction(HouseClass* pHouse)
 {
+	ScanShadowStarts(pHouse);
+
 	auto const pExt = HouseExt::Fetch(pHouse);
 
 	if (Unsorted::CurrentFrame - pExt->NeuralAI_LastInferenceFrame > 60)
@@ -9512,16 +9666,23 @@ void NeuralAI::UpdateUnitProduction(HouseClass* pHouse)
 	pHouse->ProducingUnitTypeIndex = pExt->NeuralAI_NextUnitTarget;
 
 	pExt->ProducingNavalUnitTypeIndex = pExt->NeuralAI_NextNavalTarget;
+
+	PublishShadowPick(pHouse, ShadowVehicles, pHouse->ProducingUnitTypeIndex);
+	PublishShadowPick(pHouse, ShadowShips, pExt->ProducingNavalUnitTypeIndex);
 }
 
 void NeuralAI::UpdateInfantryProduction(HouseClass* pHouse)
 {
+	ScanShadowStarts(pHouse);
+
 	auto const pExt = HouseExt::Fetch(pHouse);
 
 	if (Unsorted::CurrentFrame - pExt->NeuralAI_LastInferenceFrame > 60)
 		NeuralAI::UpdateExpertAI(pHouse);
 
 	pHouse->ProducingInfantryTypeIndex = pExt->NeuralAI_NextInfantryTarget;
+
+	PublishShadowPick(pHouse, ShadowInfantry, pHouse->ProducingInfantryTypeIndex);
 }
 
 // The house production check (every 8 frames) hands every queue the pick of the last AI tick and
@@ -9543,6 +9704,8 @@ void NeuralAI::RefreshProductionIndices(HouseClass* pHouse)
 // whether another one is needed.
 void NeuralAI::OnTechnoProduced(HouseClass* pHouse, TechnoClass* pTechno)
 {
+	NoteShadowProduced(pHouse, pTechno);
+
 	auto const pType = pTechno ? pTechno->GetTechnoType() : nullptr;
 
 	if (!pType || pTechno->WhatAmI() == AbstractType::Building)
@@ -9617,11 +9780,15 @@ void NeuralAI::OnTechnoProduced(HouseClass* pHouse, TechnoClass* pTechno)
 
 void NeuralAI::UpdateAircraftProduction(HouseClass* pHouse)
 {
+	ScanShadowStarts(pHouse);
+
 	auto const pExt = HouseExt::Fetch(pHouse);
 
 	if (Unsorted::CurrentFrame - pExt->NeuralAI_LastInferenceFrame > 60)
 		NeuralAI::UpdateExpertAI(pHouse);
 
 	pHouse->ProducingAircraftTypeIndex = pExt->NeuralAI_NextAircraftTarget;
+
+	PublishShadowPick(pHouse, ShadowAircraft, pHouse->ProducingAircraftTypeIndex);
 }
 
