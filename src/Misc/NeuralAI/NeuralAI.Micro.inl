@@ -15350,6 +15350,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				CellStruct firingCell = CellStruct::Empty;
 				CellStruct legCell = CellStruct::Empty;
 				CellStruct headingCell = CellStruct::Empty;
+				const char* firingAction = "none";
 				LARGE_INTEGER pickStart {};
 
 				if (pLandSiegeWpn && IsShipLetGoAsTooFew(pHouse, pBeachU->UniqueID))
@@ -15383,9 +15384,10 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 						pLandGun ? pLandGun->MinimumRange : pLandSiegeWpn->MinimumRange, pThreats, firingTriesAt(pBld->UniqueID));
 				};
 
-				// The cell it was last sent to is no good when it still cannot fire at the building and either is
-				// there, its move over, or has not moved since. Not when it has not moved because the gate of a
-				// narrow passage held it since then (UpdateNavalPassageGate): that order does not count either.
+				// The cell of the last pick is no good when the ship still cannot fire at the building and its move is
+				// over, there or where it was at its order, or when it has been close to the cell, its move not over,
+				// for ShipFiringCloseFrames. When it already heads there, the pick gives no order, so there is no try.
+				// Nor is there one when the gate of a narrow passage held it before it moved (UpdateNavalPassageGate).
 				const DWORD keptBuildingID = pThreats ? lastPick.FiringTarget : 0;
 				lastPick.FiringTarget = 0;
 
@@ -15399,21 +15401,27 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 						auto const itReleased = navalMacro.NavalPassageReleased.find(pBeachU->UniqueID);
 						const bool wasHeldAtPassage = navalMacro.NavalPassageWaits.contains(pBeachU->UniqueID)
 							|| (itReleased != navalMacro.NavalPassageReleased.end() && itReleased->second > pTries->Frame);
-						const bool isThere = here == pTries->Cell && !pBeachU->Destination;
+						auto const pGoingTo = pBeachU->Destination;
+						const bool isThere = !pGoingTo && here == pTries->Cell;
+						const bool hasNotMoved = pTries->IsOrdered && here == pTries->From;
+						const bool isCloseTooLong = pGoingTo && CellClass::Coord2Cell(pGoingTo->GetCoords()) == pTries->Cell
+							&& pTries->CloseSince >= 0 && pickFrame - pTries->CloseSince >= ShipFiringCloseFrames;
 
-						if (isThere || (here == pTries->From && !wasHeldAtPassage))
+						if (isThere || isCloseTooLong || (!pGoingTo && hasNotMoved && !wasHeldAtPassage))
 						{
 							pTries->BadCells.push_back(pTries->Cell);
 							pTries->Cell = CellStruct::Empty;
+							pTries->CloseSince = -1;
 						}
-						else if (here == pTries->From)
-						{
-							--pTries->Orders;
-						}
+
+						if (pTries->IsOrdered && (isThere || !hasNotMoved || !wasHeldAtPassage))
+							++pTries->Orders;
 
 						pTries->LeftOut = pTries->BadCells.size() >= ShipFiringCells || pTries->Orders >= ShipFiringOrders;
 						pTries->Frame = pickFrame;
 					}
+
+					pTries->IsOrdered = false;
 				}
 
 				// After that: a ship stuck on its way for longer still gets its cell marked as bad.
@@ -15472,17 +15480,27 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 						return false;
 					}
 
-					auto& tries = lastPick.FiringTries[pNavalTargetBld->UniqueID];
-					tries.Cell = pEnd->MapCoords;
-					tries.From = pBeachU->GetMapCoords();
-					tries.Frame = pickFrame;
-					++tries.Orders;
-					lastPick.FiringTarget = pNavalTargetBld->UniqueID;
-
+					const CellStruct here = pBeachU->GetMapCoords();
 					pBeachU->ClearMegaMissionData();
 					pBeachU->SetTarget(nullptr);
-					// 0 cells: at 1.5 it could stay beside the cell, where it may not fire.
-					IssueMoveOrder(pBeachU, pGoal, 0.0, __FILE__, shipFiringLine);
+					// 0 cells: at 1.5 it could stay beside the cell, where it may not fire. It gives no order only when
+					// the ship heads there already: the other reasons are asked about above.
+					const bool isOrdered = IssueMoveOrder(pBeachU, pGoal, 0.0, __FILE__, shipFiringLine);
+					firingAction = isOrdered ? "sent" : "goes on";
+
+					auto& tries = lastPick.FiringTries[pNavalTargetBld->UniqueID];
+					tries.Cell = pEnd->MapCoords;
+					tries.Frame = pickFrame;
+					tries.IsOrdered = isOrdered;
+					lastPick.FiringTarget = pNavalTargetBld->UniqueID;
+
+					if (isOrdered)
+						tries.From = here;
+
+					if (isOrdered || here.DistanceFrom(pGoal->MapCoords) > 1.5)
+						tries.CloseSince = -1;
+					else if (tries.CloseSince < 0)
+						tries.CloseSince = pickFrame;
 
 					if (pLeg)
 						legCell = pLeg->MapCoords;
@@ -15503,6 +15521,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 						pBeachU->QueueMission(Mission::Attack, true);
 						navalAtBuilding++;
 						firingCell = pBeachU->GetMapCoords();
+						firingAction = "attacks";
 						lastPick.FiringTries.erase(pNavalTargetBld->UniqueID);
 
 						return true;
@@ -15604,10 +15623,10 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 							[](const auto& entry) { return entry.second.LeftOut; }));
 						Debug::Log("[NeuralAI] House %d ship let go as too few (TEMP): %s %u at (%d,%d), %d known defenses can fire at it, %d "
 							"buildings asked about, %d left out with no shot: %s (%d,%d) from (%d,%d), leg to (%d,%d), heading to (%d,%d), "
-							"order %d, %d bad cells, unit %u; %.3f ms, frame %d.\n", pHouse->ArrayIndex, pBeachU->Type->ID,
+							"%s, %d orders with no shot, %d bad cells, unit %u; %.3f ms, frame %d.\n", pHouse->ArrayIndex, pBeachU->Type->ID,
 							pBeachU->UniqueID, shipCell.X, shipCell.Y, static_cast<int>(pThreats->size()), buildingsAsked, leftOut,
 							goesForBuilding ? pNavalTargetBld->Type->ID : "no building", goalCell.X, goalCell.Y, firingCell.X, firingCell.Y,
-							legCell.X, legCell.Y, headingCell.X, headingCell.Y, pTries ? pTries->Orders : 0,
+							legCell.X, legCell.Y, headingCell.X, headingCell.Y, firingAction, pTries ? pTries->Orders : 0,
 							pTries ? static_cast<int>(pTries->BadCells.size()) : 0, pickedPreyID, pickMs, pickFrame);
 					}
 				}

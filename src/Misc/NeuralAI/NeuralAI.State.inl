@@ -286,13 +286,17 @@ namespace
 	};
 
 	// How a ship let go as too few (IsShipLetGoAsTooFew) goes to fire at one building: the cell it is to fire from,
-	// kept while it can be used, where the ship was when last sent there, the cells that were no good and its orders
-	// so far, legs too. After too many of either (ShipFiringCells, ShipFiringOrders) the building is left out. It is
-	// all forgotten ShipFiringForgetFrames after Frame, its last change.
+	// kept while it can be used; whether the last pick gave it an order to go there, and where it was at the last
+	// one it got; since when it has been close to its goal with no need of another order (-1 not); the cells that
+	// were no good; and the orders that did not get it to fire, legs too. After too many of either (ShipFiringCells,
+	// ShipFiringOrders) the building is left out. It is all forgotten ShipFiringForgetFrames after Frame, its last
+	// change.
 	struct NeuralFiringTries
 	{
 		CellStruct Cell { CellStruct::Empty };
+		bool IsOrdered { false };
 		CellStruct From { CellStruct::Empty };
+		int CloseSince { -1 };
 		std::vector<CellStruct> BadCells {};
 		int Orders { 0 };
 		bool LeftOut { false };
@@ -4667,6 +4671,7 @@ namespace
 	constexpr int ShipThreatMarginLeptons = 256;
 	constexpr size_t ShipFiringCells = 3;
 	constexpr int ShipFiringOrders = 20;
+	constexpr int ShipFiringCloseFrames = 300;
 	constexpr int ShipFiringForgetFrames = 1800;
 	// Naval sweep: with no target found by the pick and no shot of a warship of ours for NavalSweepIdleFrames, and at least
 	// NavalSweepMinShips idle warships with nothing in reach, up to NavalSweepShips of them at a time look at the places of
