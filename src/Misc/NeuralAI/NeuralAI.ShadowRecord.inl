@@ -2,7 +2,8 @@
 // Part of NeuralAI.cpp (included in order; one translation unit).
 //
 // Only a training match (slots 1 to 59) that the trainer gave a token (PHOBOS_SHADOW_TOKEN) is recorded, in
-// debug\shadow_<token>.bin. The layout is a contract with the trainer (its docs\learning_review\21_shadow_record_format.md).
+// debug\shadow_<token>.bin. With PHOBOS_SHADOW_TEST=1 the test slots (60 to 63) can be recorded too, as only they write
+// the determinism trace. The trainer never lets those files teach. The layout is a contract with the trainer (its docs\learning_review\21_shadow_record_format.md).
 // It only copies values where the code already has them. No decision, telemetry or training reads any of it. It
 // calls no rule, search, cache or gate, and uses no random number. Without a token every call returns at once.
 namespace
@@ -819,6 +820,17 @@ namespace
 		Shadow->Totals.StartsLost++;
 	}
 
+	// FNV-1a hardly changes its high bits for the last bytes that it reads. Without this mix, neighbouring types would
+	// come out together, and their chances would not be the ones written.
+	uint64_t MixShadowHash(uint64_t hash)
+	{
+		hash ^= hash >> 33;
+		hash *= 0xFF51AFD7ED558CCDull;
+		hash ^= hash >> 33;
+		hash *= 0xC4CEB9FE1A85EC53ull;
+		return hash ^ (hash >> 33);
+	}
+
 	// Over the limit, keeps the best candidates, the types of the pick and of its proposals, and a sample of the
 	// rest by a hash, with the chance that each one had. The order of the loop does not change.
 	std::vector<ShadowCandidateRecord> LimitShadowCandidates(const ShadowPick& pick)
@@ -869,7 +881,7 @@ namespace
 			const int16_t type = all[index].TypeIndex;
 
 			if (!kept[index])
-				rest.emplace_back(HashValueFNV1a(type, idHash), index);
+				rest.emplace_back(MixShadowHash(HashValueFNV1a(type, idHash)), index);
 		}
 
 		std::sort(rest.begin(), rest.end());
@@ -1133,7 +1145,7 @@ namespace
 		GetShadowRule(queue, rule).Active = ShadowActive::Yes;
 	}
 
-	// An active rule let another pick stand.
+	// What a rule is for is there, but one of its exceptions lets another pick stand. Active is about the first part only.
 	void NoteShadowKeptBack(int queue, ShadowRule rule)
 	{
 		if (!ShadowPassOn)
@@ -1305,8 +1317,14 @@ namespace
 	// The token of this match, or an empty one with no record.
 	std::string ReadShadowToken()
 	{
-		if (!NeuralAI::HeadlessMode || !NeuralAI::TrainingMode || NeuralAI::TrainSlotIndex < 1 || NeuralAI::TrainSlotIndex > 59)
+		char testText[4] {};
+		const bool isTest = GetEnvironmentVariableA("PHOBOS_SHADOW_TEST", testText, sizeof(testText)) == 1 && testText[0] == '1';
+
+		if (!NeuralAI::HeadlessMode || !NeuralAI::TrainingMode || NeuralAI::TrainSlotIndex < 1
+			|| NeuralAI::TrainSlotIndex > (isTest ? 63 : 59))
+		{
 			return {};
+		}
 
 		char text[64] {};
 		const DWORD length = GetEnvironmentVariableA("PHOBOS_SHADOW_TOKEN", text, sizeof(text));
@@ -1347,7 +1365,10 @@ namespace
 			&& std::all_of(commit.begin(), commit.end(), [](char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0; });
 		const char* pWhyNot = nullptr;
 
-		if (token == lastToken)
+		const bool tokenUsed = token == lastToken;
+		lastToken = token;
+
+		if (tokenUsed)
 			pWhyNot = "this token was already used";
 		else if (!goodCommit)
 			pWhyNot = "the commit of the DLL is not known";
@@ -1417,6 +1438,7 @@ namespace
 		head.MatchSerial = static_cast<uint32_t>(NeuralMatchSerial);
 		head.RulesSignature = rulesSignature;
 		head.BaseSignature = baseSignature;
+		head.Seed = static_cast<uint32_t>(Game::Seed);
 
 		for (size_t index = 0; index < head.Policies; ++index)
 		{
@@ -1431,7 +1453,6 @@ namespace
 			head.HousePolicy[index] = recorder->Houses[index].Policy;
 
 		recorder->LastBlockFrame = Unsorted::CurrentFrame;
-		lastToken = token;
 		Shadow = std::move(recorder);
 		ShadowRecording = true;
 		Debug::Log("[NeuralAI] Shadow record on for %d houses (%d policies), match serial %d.\n", houses, head.Policies, NeuralMatchSerial);
@@ -1451,7 +1472,7 @@ namespace
 
 		auto& totals = Shadow->Totals;
 
-		// No production began, so there is no file.
+		// With no stored start there is no file.
 		if (Shadow->File != INVALID_HANDLE_VALUE)
 		{
 			if (!Shadow->Losses.empty())
