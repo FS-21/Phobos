@@ -2196,9 +2196,11 @@ namespace
 
 				// One that set out with too few turns back at once. Its march would take it to the fallen building,
 				// where it fights whatever it reaches, even a building a defense reaches. A move order alone keeps
-				// its target and its attack-move.
+				// its target and its attack-move, and the lease of that march turns down a routine order from
+				// another line.
 				if (group.Few.erase(pUnit->UniqueID) > 0)
 				{
+					const NeuralOrderPriorityScope orderPriority { NeuralOrderPriority::Operation };
 					pUnit->SetTarget(nullptr);
 					pUnit->ClearMegaMissionData();
 					IssueMoveOrder(pUnit, pRally, 6.0);
