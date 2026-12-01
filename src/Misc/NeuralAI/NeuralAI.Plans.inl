@@ -1689,7 +1689,12 @@ namespace
 		auto const pRally = home != CellStruct::Empty ? MapClass::Instance.TryGetCellAt(home) : nullptr;
 
 		if (!pRally)
+		{
+			for (auto& group : macro.CapitalGroups)
+				group.Returning.clear();
+
 			return;
+		}
 
 		const size_t need = HasOffensiveBank(pHouse) ? 2 : 3;
 		std::array<std::vector<UnitClass*>, 3> pool;
@@ -1806,6 +1811,14 @@ namespace
 				std::erase_if(group.LetGo, [&alive](DWORD uid) { return !alive.contains(uid); });
 				std::erase_if(group.Waited, [&alive](DWORD uid) { return !alive.contains(uid); });
 			}
+
+			// Back home, or not among these units any more: no longer on its way (Returning).
+			std::erase_if(group.Returning, [&units, &isNearHome](DWORD uid)
+			{
+				auto const it = std::find_if(units.begin(), units.end(), [uid](UnitClass* pUnit) { return pUnit->UniqueID == uid; });
+
+				return it == units.end() || isNearHome(*it);
+			});
 
 			// Units on a cell of no zone (a factory exit, a bridge ramp) come last: they count with their type.
 			std::vector<CapitalKind> kinds;
@@ -2104,6 +2117,7 @@ namespace
 					for (auto const pUnit : sent)
 					{
 						group.Members[pUnit->UniqueID] = pBld->UniqueID;
+						group.Returning.erase(pUnit->UniqueID);
 						party.Value += kindFor(pUnit).Value;
 
 						if (pWaited && party.Units < need)
@@ -2212,6 +2226,9 @@ namespace
 				{
 					pUnit->SetTarget(nullptr);
 					sendHome(pUnit);
+
+					if (!isNearHome(pUnit))
+						group.Returning.insert(pUnit->UniqueID);
 				}
 
 				group.Members.erase(pUnit->UniqueID);
@@ -2388,13 +2405,14 @@ namespace
 				{
 					const bool isTooFew = outlookOf(pUnit) != CapitalOutlook::NoTarget;
 					group.LetGo.insert(pUnit->UniqueID);
+					group.Returning.erase(pUnit->UniqueID);
 
 					if (isTooFew)
 						group.Waited.insert(pUnit->UniqueID);
 
 					++(isTooFew ? tooFewGone : noTargetGone);
 				}
-				else if (domain != 1 && group.Waited.contains(pUnit->UniqueID) && !isNearHome(pUnit))
+				else if (group.Returning.contains(pUnit->UniqueID))
 				{
 					// Still on its way back from a building it went for with too few. Its course can change with
 					// no order of ours (to a soldier that shot at it, to crush it), and where it then stops it
