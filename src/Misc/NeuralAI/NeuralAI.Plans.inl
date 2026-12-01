@@ -1561,12 +1561,9 @@ namespace
 		if (!pType->Naval)
 			return ShoreFiringCell(pUnit, pBld) != nullptr;
 
+		// Its own reach too for a ship that launches missiles or aircraft (user, 2026-12-01: «Corrige»).
 		auto const pWS = pUnit->GetWeapon(pUnit->SelectWeapon(pBld));
-		auto const pWeapon = pWS ? pWS->WeaponType : nullptr;
-		int reach = WeaponReachAgainst(pWeapon, pBld->Type);
-
-		if (pWeapon && pWeapon->Spawner)
-			reach = std::min(reach, NavalSpawnerReachCells * Unsorted::LeptonsPerCell);
+		const int reach = WeaponReachAgainst(pWS ? pWS->WeaponType : nullptr, pBld->Type);
 
 		return IsNavalShoreWithin(CellClass::Coord2Cell(pBld->GetCenterCoords()), movementZone, zone, reach);
 	}
