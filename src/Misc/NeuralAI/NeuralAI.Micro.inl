@@ -15384,7 +15384,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				};
 
 				// The cell it was last sent to is no good when it still cannot fire at the building and either is
-				// there, its move over, or has not moved since.
+				// there, its move over, or has not moved since. Not when it has not moved because the gate of a
+				// narrow passage held it since then (UpdateNavalPassageGate): that order does not count either.
 				const DWORD keptBuildingID = pThreats ? lastPick.FiringTarget : 0;
 				lastPick.FiringTarget = 0;
 
@@ -15395,10 +15396,19 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 					if (pKeptBld && !firesFromHere(pKeptBld))
 					{
-						if (here == pTries->From || (here == pTries->Cell && !pBeachU->Destination))
+						auto const itReleased = navalMacro.NavalPassageReleased.find(pBeachU->UniqueID);
+						const bool wasHeldAtPassage = navalMacro.NavalPassageWaits.contains(pBeachU->UniqueID)
+							|| (itReleased != navalMacro.NavalPassageReleased.end() && itReleased->second > pTries->Frame);
+						const bool isThere = here == pTries->Cell && !pBeachU->Destination;
+
+						if (isThere || (here == pTries->From && !wasHeldAtPassage))
 						{
 							pTries->BadCells.push_back(pTries->Cell);
 							pTries->Cell = CellStruct::Empty;
+						}
+						else if (here == pTries->From)
+						{
+							--pTries->Orders;
 						}
 
 						pTries->LeftOut = pTries->BadCells.size() >= ShipFiringCells || pTries->Orders >= ShipFiringOrders;
@@ -15454,9 +15464,13 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 					auto const pLeg = NavalRouteHop(pBeachU, pEnd->MapCoords, 25);
 					auto const pGoal = pLeg ? pLeg : pEnd;
 
-					// Refused: its attack-move and its target stay as they are.
-					if (IsHeldByTransportOp(pBeachU) || !MayOrderUnit(pBeachU, pGoal->MapCoords, __FILE__, shipFiringLine))
+					// Refused, as IssueMoveOrder would: its attack-move and its target stay as they are, and it
+					// does not count.
+					if (IsHeldByTransportOp(pBeachU) || IsWaitingAtNavalPassage(pBeachU)
+						|| !MayOrderUnit(pBeachU, pGoal->MapCoords, __FILE__, shipFiringLine))
+					{
 						return false;
+					}
 
 					auto& tries = lastPick.FiringTries[pNavalTargetBld->UniqueID];
 					tries.Cell = pEnd->MapCoords;
