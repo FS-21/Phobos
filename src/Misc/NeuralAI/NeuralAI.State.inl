@@ -152,6 +152,12 @@ namespace
 		// until they are in a party of the least number.
 		std::unordered_set<DWORD> Waited {};
 		std::unordered_set<DWORD> Few {};
+		// The units that went for a building with too few and are on their way home: sent there again at
+		// each check. Not any more once near home, when they set out again or are let go, or when they are
+		// not among the group's units at a check (dead, or in a plan, a transport operation or on a repair
+		// trip). Those back home keep their place in Waited, but one that then leaves to fight does not
+		// get that order.
+		std::unordered_set<DWORD> Returning {};
 	};
 
 	// The value the next group of a plan against an enemy house must set out with after a group of it was
