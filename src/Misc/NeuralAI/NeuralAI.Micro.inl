@@ -694,6 +694,66 @@ namespace
 			pCargo->ClearMegaMissionData();
 	}
 
+	// Pauses the stall clocks of a base deployer while it really waits for a carryall (DeployerAirlift*,
+	// NeuralAI.State.inl): both move on by the time it waited since its last run (lastRun), so never past
+	// now. The carryall must still be there, alive and of the house; the order helpers do not ask for that
+	// (IsAwaitingAirlift), and its job outlives it. With a refuge to go to, with no site or behind a wave
+	// nothing pauses: the clocks are not looked at and start again later. Holds and jobs are only read.
+	void PauseDeployerClocks(HouseClass* pHouse, const UnitClass* pUnit, NeuralDeployOrder& order, int lastRun)
+	{
+		const int now = Unsorted::CurrentFrame;
+
+		if (lastRun < 0 || now <= lastRun || now - lastRun > DeployerAirliftGapFrames || order.Site == CellStruct::Empty
+			|| order.Refuge != CellStruct::Empty || order.WaitSince >= 0)
+		{
+			return;
+		}
+
+		auto const itHold = AirliftCargoHolds.find(pUnit->UniqueID);
+
+		if (itHold == AirliftCargoHolds.end())
+			return;
+
+		auto const pJob = FindPendingAirliftJob(itHold->second, pUnit->UniqueID);
+
+		if (!pJob)
+			return;
+
+		auto const pCarryall = FindOwnFootByID(pHouse, itHold->second);
+
+		if (!pCarryall || pCarryall->InLimbo || pCarryall->Health <= 0 || pCarryall->IsCrashing)
+			return;
+
+		if (order.AirliftPausedSite != order.Site)
+		{
+			order.AirliftPausedSite = order.Site;
+			order.AirliftPausedFrames = 0;
+		}
+
+		const int waited = std::min(now - std::max(lastRun, pJob->OrderFrame), DeployerAirliftPauseMost - order.AirliftPausedFrames);
+
+		if (waited <= 0)
+			return;
+
+		const bool first = order.AirliftPausedFrames == 0;
+		order.AirliftPausedFrames += waited;
+		order.ProgressFrame += waited;
+
+		if (order.LastCellFrame >= 0)
+			order.LastCellFrame += waited;
+
+		// TEMP diagnostic: the first pause for a site and the one that uses up its time.
+		if ((first || order.AirliftPausedFrames >= DeployerAirliftPauseMost) && order.LogLines < DeployerLogLinesEach)
+		{
+			++order.LogLines;
+			const CellStruct here = pUnit->GetMapCoords();
+			Debug::Log("[NeuralAI] House %d deployer waits for a carryall: %s %u at (%d,%d), site (%d,%d), %s %u, clocks paused %d of %d frames, "
+				"frame %d.\n",
+				pHouse->ArrayIndex, pUnit->Type->ID, pUnit->UniqueID, here.X, here.Y, order.Site.X, order.Site.Y,
+				pCarryall->GetTechnoType()->ID, pCarryall->UniqueID, order.AirliftPausedFrames, DeployerAirliftPauseMost, now);
+		}
+	}
+
 	// Ends the airlift job of a carryall (AirliftJobs) and frees its vehicle. A pickup that went wrong (how
 	// says what happened) keeps carryalls off the vehicle for CarryallRefusedPickupFrames; the TEMP line
 	// says what held the vehicle.
@@ -2091,7 +2151,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 	// old post by the factory (ee5434156: 15 such turns of one deployer, 32 cells from its site then 42).
 	// Every site is one it gets to by itself (FillDeployerReach: our buildings may close a pocket the
 	// zones of the engine still join to the rest), and with no new cell for DeployerNoMoveFrames on its
-	// way it is held in: its next site is the nearest valid cell it gets to. It is never idle: with no
+	// way it is held in: its next site is the nearest valid cell it gets to. Neither clock runs while it
+	// waits for a carryall (PauseDeployerClocks). It is never idle: with no
 	// site for its goal in DeployerNoSitePicks searches the base expert gives the building a new goal,
 	// then the base takes it, then the cells around the deployer.
 	auto const runBaseDeployer = [&](UnitClass* pUnit)
@@ -2130,6 +2191,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			}
 		}
 
+		// Before anything below returns: the pause counts from one run to the next.
+		PauseDeployerClocks(pHouse, pUnit, order, order.SeenFrame);
 		order.SeenFrame = now;
 
 		if (IsMobileFactoryUnit(pType))
