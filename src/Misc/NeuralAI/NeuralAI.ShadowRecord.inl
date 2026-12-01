@@ -3,7 +3,8 @@
 //
 // Only a training match (slots 1 to 59) that the trainer gave a token (PHOBOS_SHADOW_TOKEN) is recorded, in
 // debug\shadow_<token>.bin. With PHOBOS_SHADOW_TEST=1 the test slots (60 to 63) can be recorded too, as only they write
-// the determinism trace. The trainer never lets those files teach. The layout is a contract with the trainer (its docs\learning_review\21_shadow_record_format.md).
+// the determinism trace. The trainer never lets those files teach. The layout is a contract with the trainer (its
+// docs\learning_review\21_shadow_record_format.md).
 // It only copies values where the code already has them. No decision, telemetry or training reads any of it. It
 // calls no rule, search, cache or gate, and uses no random number. Without a token every call returns at once.
 namespace
