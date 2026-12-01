@@ -9,6 +9,7 @@
 #include <CellClass.h>
 #include <ColorScheme.h>
 #include <FactoryClass.h>
+#include <FlyLocomotionClass.h>
 #include <FootClass.h>
 #include <GameModeOptionsClass.h>
 #include <HouseClass.h>

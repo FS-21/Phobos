@@ -1874,6 +1874,87 @@ void NeuralAI::OnBuildingDamaged(BuildingClass* pBuilding, TechnoClass* pAttacke
 		state.AttackedBuildingsLIFO.erase(state.AttackedBuildingsLIFO.begin());
 }
 
+namespace
+{
+	// TEMP diagnostic (user, 2026-12-01: «Sí, solo el registro»; an Orca Bomber at 0% health still shown
+	// after its house was defeated, instance 61, Sextuplet Bluff, log lost): the state of an aircraft
+	// with no health left for longer than a fall takes. Read in gamemd, not seen in a match:
+	// FlyLocomotionClass::Movement_AI skips the fall and the removal when the height is already 0
+	// (0x4CD69B), and its clamp to a height of 1 (0x4CDF86) only runs while the aircraft moves. It only
+	// writes: what it keeps is never saved nor read by the game, and starts again with each match or
+	// when the frame goes back. Of the destination and the dock it only tells if there is one.
+	// It is called from the frame tick and not from a house: a defeated one does not run its AI.
+	void LogDeadAircraft()
+	{
+		struct DeadAircraft
+		{
+			int Since { 0 };
+			int LogFrame { 0 };
+			bool Logged { false };
+		};
+
+		static int logSerial = -1;
+		static int logLines = 0;
+		static std::unordered_map<DWORD, DeadAircraft> seen;
+		const int now = Unsorted::CurrentFrame;
+
+		if (logSerial != NeuralMatchSerial)
+		{
+			logSerial = NeuralMatchSerial;
+			logLines = 0;
+			seen.clear();
+		}
+
+		// Only those still like that are kept.
+		std::unordered_map<DWORD, DeadAircraft> still;
+
+		for (auto const pAircraft : AircraftClass::Array)
+		{
+			if (!pAircraft || !pAircraft->IsAlive || pAircraft->InLimbo || pAircraft->Health > 0 || !pAircraft->Type || !pAircraft->Owner)
+				continue;
+
+			DeadAircraft dead { now };
+
+			if (auto const it = seen.find(pAircraft->UniqueID); it != seen.end() && it->second.Since <= now && it->second.LogFrame <= now)
+				dead = it->second;
+
+			if (now - dead.Since >= DeadAircraftFrames && (!dead.Logged || now - dead.LogFrame >= DeadAircraftLogFrames)
+				&& logLines < DeadAircraftLogLines)
+			{
+				++logLines;
+				dead.Logged = true;
+				dead.LogFrame = now;
+
+				const CoordStruct coords = pAircraft->GetCoords();
+				const CellStruct cell = CellClass::Coord2Cell(coords);
+				auto const pFly = pAircraft->Locomotor ? locomotion_cast<FlyLocomotionClass*>(pAircraft->Locomotor) : nullptr;
+
+				Debug::Log("[NeuralAI] House %d dead aircraft (TEMP): %s %u, health %d for %d frames, house defeated %d, height %d, "
+					"coords (%d,%d,%d), cell (%d,%d), usable area %d, on map %d, moving %d, powered %d, fly %d (fall speed %d, move order %d, "
+					"landing %d, taking off %d, flight level %d), crashing %d, crashing before %d, falling %d, mission %d status %d, "
+					"destination %d, dock %d, linked %d, warped %d, temporal %d, chrono lock %d, EMP %d, deactivated %d, on carryall %d, "
+					"by locomotor %d, frame %d.\n",
+					pAircraft->Owner->ArrayIndex, pAircraft->Type->ID, static_cast<unsigned int>(pAircraft->UniqueID), pAircraft->Health,
+					now - dead.Since, pAircraft->Owner->Defeated ? 1 : 0, pAircraft->GetHeight(), coords.X, coords.Y, coords.Z, cell.X, cell.Y,
+					MapClass::Instance.IsWithinUsableArea(coords) ? 1 : 0, pAircraft->IsOnMap ? 1 : 0,
+					pAircraft->Locomotor && pAircraft->Locomotor->Is_Moving() ? 1 : 0,
+					pAircraft->Locomotor && pAircraft->Locomotor->Is_Powered() ? 1 : 0, pFly ? 1 : 0,
+					pFly ? static_cast<int>(pFly->unknown_58) : -1, pFly && pFly->HasMoveOrder ? 1 : 0, pFly && pFly->IsLanding ? 1 : 0,
+					pFly && pFly->IsTakingOff ? 1 : 0, pFly ? pFly->FlightLevel : -1, pAircraft->IsCrashing ? 1 : 0,
+					pAircraft->WasCrashingAlready ? 1 : 0, pAircraft->IsFallingDown ? 1 : 0, static_cast<int>(pAircraft->CurrentMission),
+					pAircraft->MissionStatus, pAircraft->Destination ? 1 : 0, pAircraft->DockNowHeadingTo ? 1 : 0,
+					pAircraft->HasAnyLink() ? 1 : 0, pAircraft->BeingWarpedOut ? 1 : 0, pAircraft->TemporalTargetingMe ? 1 : 0,
+					pAircraft->ChronoLockRemaining, pAircraft->IsUnderEMP() ? 1 : 0, pAircraft->Deactivated ? 1 : 0,
+					pAircraft->IsOnCarryall ? 1 : 0, pAircraft->IsAttackedByLocomotor ? 1 : 0, now);
+			}
+
+			still[pAircraft->UniqueID] = dead;
+		}
+
+		seen = std::move(still);
+	}
+}
+
 void NeuralAI::OnHeadlessFrameTick()
 {
 	if (!NeuralAI::HeadlessMode)
@@ -1897,6 +1978,8 @@ void NeuralAI::OnHeadlessFrameTick()
 
 	if (frame % 60 != 0)
 		return;
+
+	LogDeadAircraft();
 
 	int totalKillsAndCaptures = 0;
 	int aliveCombatHouses = 0;

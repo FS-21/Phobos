@@ -3288,6 +3288,12 @@ namespace
 	constexpr int HoldKeptLogFrames = 900;
 	constexpr int TechFloorLogLines = 40;
 	constexpr int TechFloorLogFrames = 900;
+	// TEMP diagnostic (LogDeadAircraft): an aircraft with no health left falls from 1000 leptons in about
+	// 45 frames, so one still there after DeadAircraftFrames is stuck. Its lines are DeadAircraftLogFrames
+	// apart, up to DeadAircraftLogLines in a match.
+	constexpr int DeadAircraftFrames = 300;
+	constexpr int DeadAircraftLogFrames = 900;
+	constexpr int DeadAircraftLogLines = 40;
 	constexpr double OpTransportMinHealth = 0.5;
 	// Stuck transports (user approved, 2026-11-20, «Sí, todos»; match #12347, Tsunami: of the four hovercraft
 	// of house 1 one sat at 41% for 30000 frames by the exit of its ROBOTYARD, ordered to dock for repair
