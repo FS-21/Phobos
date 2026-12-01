@@ -50,7 +50,9 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -190,6 +192,7 @@ int NeuralAI::CurrentMeasuredFPS = 0;
 #include "NeuralAI.Bridges.inl"
 #include "NeuralAI.WaitCells.inl"
 #include "NeuralAI.Progress.inl"
+#include "NeuralAI.ShadowRecord.inl"
 #include "NeuralAI.Lifecycle.inl"
 #include "NeuralAI.Telemetry.inl"
 #include "NeuralAI.Features.inl"

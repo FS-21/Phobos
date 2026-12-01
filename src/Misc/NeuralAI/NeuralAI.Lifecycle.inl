@@ -1403,6 +1403,34 @@ void NeuralAI::OnScenarioStart()
 		}
 	}
 
+	// Shadow record (NeuralAI.ShadowRecord.inl): the base and the policy that each side of this match reads.
+	{
+		const std::string shadowToken = ReadShadowToken();
+		std::array<ShadowSide, 2> shadowSides {};
+
+		for (auto const pHouse : HouseClass::Array)
+		{
+			if (shadowToken.empty() || !pHouse || !NeuralAI::IsEnabledForHouse(pHouse))
+				continue;
+
+			const int policySlot = HouseExt::Fetch(pHouse)->NeuralAI_PolicySlot;
+
+			if (policySlot < 0 || policySlot > 1 || shadowSides[policySlot].pBase)
+				continue;
+
+			auto& side = shadowSides[policySlot];
+			auto const& slotBase = policySlot == 1 ? OpponentSlotBase : ChallengerSlotBase;
+			auto const pBase = SelectHouseBaseModel(pHouse, NeuralAI::BaseMappedView, NeuralAI::BaseMappedSize, side.BaseSize);
+			side.pBase = pBase;
+			side.BaseSource = pBase == slotBase.View && slotBase.FileHandle == INVALID_HANDLE_VALUE ? 1 : 2;
+			side.pPolicy = &NeuralAI::PolicyFor(pHouse);
+			side.PolicySize = sizeof(AIBackpackFile);
+		}
+
+		StartShadowRecord(shadowToken, shadowSides, NeuralAI::OpponentLoaded, NeuralAI::CurrentRulesSignature,
+			NeuralAI::CurrentBaseSignature);
+	}
+
 	if (activeAIHouses > 0)
 	{
 		Debug::Log("[NeuralAI] ScenarioStart: %d AI Houses controlled by NeuralAI "
@@ -1494,6 +1522,10 @@ void NeuralAI::OnScenarioEnd(bool playerWon)
 {
 	if (SessionClass::IsCampaign())
 		return;
+
+	// The engine can end a match without the headless tick. The trainer ends the game once the telemetry says
+	// that the match is over.
+	FinishShadowRecord(ShadowEnd::Other);
 
 	int bestHouseIdx = -1;
 	int bestScore = -1;
@@ -1898,6 +1930,8 @@ void NeuralAI::OnHeadlessFrameTick()
 	if (frame % 60 != 0)
 		return;
 
+	FlushShadowRecordIfDue();
+
 	int totalKillsAndCaptures = 0;
 	int aliveCombatHouses = 0;
 	int lastAliveHouseIdx = -1;
@@ -2066,6 +2100,10 @@ void NeuralAI::OnHeadlessFrameTick()
 		NeuralAI::MatchEndWinnerHouse = bestHouseIdx;
 
 		NeuralAI::MatchEndStalemate = stalemate;
+
+		FinishShadowRecord(stalemate ? ShadowEnd::Stalemate
+			: (mercyDecisiveWin ? ShadowEnd::Mercy
+				: (lastAliveHouseIdx >= 0 ? ShadowEnd::OneSideLeft : ShadowEnd::Other)));
 
 		NeuralAI::UpdateTelemetrySnapshot(true, bestHouseIdx, stalemate);
 
