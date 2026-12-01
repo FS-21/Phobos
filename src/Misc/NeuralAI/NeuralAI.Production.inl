@@ -5371,6 +5371,84 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			}
 		}
 
+		// TEMP diagnostic (refinery turns; user, 2026-12-01: «Sí, prograMála»): what holds back the turn of a
+		// held field just below, for a house with the slot of a reached field open or with fewer refineries
+		// than its held fields take, whatever its money. It only writes: the values go to text here, as the
+		// turn reads them (a placement search further down may prune the attack records; "attacked lately"
+		// is the value from the start of the pick, which the turn reads too), and the line is written once
+		// the pick is final. Nothing is kept between ticks and no rule reads any of it.
+		std::string refineryTurnText;
+		bool refineryTurnDeployer = false;
+
+		if (IsAITickWindow(900, 0) && (newFieldRefinerySlot || ownedRefineries < heldRefineryCap))
+		{
+			auto const& turnMacro = GetMacroState(pHouse);
+
+			auto const turnTypeName = [](int idx) -> const char*
+			{
+				return idx >= 0 && idx < BuildingTypeClass::Array.Count ? BuildingTypeClass::Array.GetItem(idx)->ID : "none";
+			};
+
+			auto const turnTypeKind = [&techStepTypes](int idx) -> const char*
+			{
+				if (idx < 0 || idx >= BuildingTypeClass::Array.Count)
+					return "none";
+
+				auto const pType = BuildingTypeClass::Array.GetItem(idx);
+
+				if (pType->Refinery || pType->ResourceGatherer || pType->ResourceDestination)
+					return "refinery";
+
+				if (std::find(techStepTypes.begin(), techStepTypes.end(), idx) != techStepTypes.end())
+					return "tech";
+
+				if (pType->IsBaseDefense)
+					return "defense";
+
+				if (pType->Factory != AbstractType::None)
+					return "factory";
+
+				return pType->PowerBonus > pType->PowerDrain ? "power" : "other";
+			};
+
+			std::string turnYardBuilds;
+
+			for (auto const pFactory : FactoryClass::Array)
+			{
+				if (pFactory && pFactory->Owner == pHouse && pFactory->Object && pFactory->Object->WhatAmI() == AbstractType::Building)
+				{
+					char part[64];
+					std::snprintf(part, sizeof(part), " %s %d/54%s", static_cast<BuildingClass*>(pFactory->Object)->Type->ID,
+						pFactory->GetProgress(), pFactory->IsSuspended ? " held" : "");
+					turnYardBuilds += part;
+				}
+			}
+
+			char part[1024];
+			std::snprintf(part, sizeof(part), "%d credits, expert %d, %d refineries of %d held and cap %d, yards %d, builds%s, same refinery on its way %d, "
+				"new field %d at (%d,%d) missed %d slot %d, placed %d frames ago, wait new %d held %d, war factories %d, "
+				"income falling %d, dry %d, held ready %d, veto %d step %d",
+				money, pExt->NeuralAI_ActiveExpert, ownedRefineries, heldRefineryCap, fieldRefineryCap, pHouse->ConYards.Count,
+				turnYardBuilds.empty() ? " nothing" : turnYardBuilds.c_str(), isOnTheWay(awaitedRefineryIdx) ? 1 : 0,
+				reachedNewOreField ? 1 : 0, slotFieldCell.X, slotFieldCell.Y, slotFieldMissed ? 1 : 0, newFieldRefinerySlot ? 1 : 0,
+				Unsorted::CurrentFrame - turnMacro.LastRefineryPlacedFrame, effectiveNewFieldRefineryFrames,
+				pExt->NeuralAI_ActiveExpert == 0 ? heldFieldRefineryFrames / 2 : heldFieldRefineryFrames, ownedWarFactories,
+				turnMacro.IncomeFalling ? 1 : 0, turnMacro.DryEconomyActive ? 1 : 0, heldFieldRefinery ? 1 : 0,
+				KnobSkips(pHouse, NeuralKnob::SkipHeldFieldRefinery) ? 1 : 0, KnobStep(pHouse, NeuralKnob::SkipHeldFieldRefinery));
+			refineryTurnText = part;
+			std::snprintf(part, sizeof(part), ", saving refinery %d harvester %d, building income %d, air gun %d, first factory %d, low power %d, "
+				"recovery %d land %d, in progress %d, attacked lately %d (%d frames ago, %d records), counter %d ground %d, "
+				"refinery %s score %d, scored %s (%s) score %d, tech floor %d, before %s (%s) by %s",
+				turnMacro.RefinerySaveTarget, turnMacro.HarvesterSaveTarget, hasActiveBuildingIncome ? 1 : 0, bestFillsAirDeficit ? 1 : 0,
+				firstFactoryPending ? 1 : 0, pHouse->HasLowPower() ? 1 : 0, wantsHarvesterRecoveryViaRefinery ? 1 : 0,
+				orphanRefineryZoneNeedsReplacement, (inProgressBldIdx >= 0 || inProgressDefIdx >= 0) ? 1 : 0, wasRecentlyAttacked ? 1 : 0,
+				pHouse->LATime > 0 ? Unsorted::CurrentFrame - pHouse->LATime : -1, static_cast<int>(turnMacro.AttackedBuildingsLIFO.size()),
+				turnMacro.CounterUnderAttack ? 1 : 0, turnMacro.CounterUnderGroundAttack ? 1 : 0, turnTypeName(awaitedRefineryIdx),
+				awaitedRefineryScore, turnTypeName(scoredBldIdx), turnTypeKind(scoredBldIdx), scoredBuildingScore, techFloorPick ? 1 : 0,
+				turnTypeName(bestBldIdx), turnTypeKind(bestBldIdx), NeuralDecisionNames[static_cast<size_t>(yardRule)]);
+			refineryTurnText += part;
+		}
+
 		// A field we hold has room for a refinery and its turn has come (HeldFieldRefineryFrames): it
 		// takes the pick of the scored loop, paid as it goes. On its score alone it lost to the tech steps
 		// and the towers (2 refineries at minute 20 in the first 34 houses that played it). It comes
@@ -5392,6 +5470,14 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				bestBldIdx = awaitedRefineryIdx;
 				yardRule = NeuralDecision::StartBldHeldField;
 			}
+		}
+
+		if (!refineryTurnText.empty())
+		{
+			refineryTurnText += ", after ";
+			refineryTurnText += bestBldIdx >= 0 ? BuildingTypeClass::Array.GetItem(bestBldIdx)->ID : "none";
+			refineryTurnText += " by ";
+			refineryTurnText += NeuralDecisionNames[static_cast<size_t>(yardRule)];
 		}
 
 		if (bestBldIdx >= 0)
@@ -5514,6 +5600,9 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 					}
 				}
 			}
+
+			// Only for the TEMP line of the refinery turns.
+			refineryTurnDeployer = deployerBrings;
 
 			if (deployerBrings || !yardBuildsPick)
 			{
@@ -5662,6 +5751,14 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			static_cast<int8_t>(wasRecentlyAttacked ? 80 : -80),
 			ClampInt8((maxEnemyWarFactories - ownedWarFactories) * 20)
 		};
+
+		if (!refineryTurnText.empty())
+		{
+			Debug::Log("[NeuralAI] House %d refinery turns (TEMP): %s, deployer %d, final %s by %s, frame %d.\n", pHouse->ArrayIndex,
+				refineryTurnText.c_str(), refineryTurnDeployer ? 1 : 0,
+				bestBldIdx >= 0 ? BuildingTypeClass::Array.GetItem(bestBldIdx)->ID : "none",
+				NeuralDecisionNames[static_cast<size_t>(yardRule)], Unsorted::CurrentFrame);
+		}
 
 		pExt->NeuralAI_NextBuildingTarget = bestBldIdx;
 
