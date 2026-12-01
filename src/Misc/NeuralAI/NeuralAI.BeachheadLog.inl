@@ -238,18 +238,42 @@ namespace
 		}
 	};
 
-	// A known enemy building: its cell, the zone of its ground (of this call only) and the reach of a
-	// base defense in cells (0 for any other building).
+	// A known enemy building: its cell, the zone of its ground (of this call only) and, of a base defense,
+	// its type and its reach in cells (0 for any other building, and until the site pass asks for it).
 	struct BeachheadLogEnemy
 	{
 		CellStruct Cell;
 		int Zone;
-		int Reach;
+		BuildingTypeClass* Defense;
+		int Reach { 0 };
 	};
 
-	std::vector<BeachheadLogEnemy> CollectBeachheadLogEnemies(HouseClass* pHouse)
+	// The known enemy buildings of one look: the buildings of the map are gone through once, the first time
+	// something asks for them. A look that never does goes through none.
+	struct BeachheadLogEnemies
 	{
-		std::vector<BeachheadLogEnemy> enemies;
+		HouseClass* House;
+		bool Ready { false };
+		std::vector<BeachheadLogEnemy> List {};
+		// The zones of the list, each once.
+		std::vector<int> Zones {};
+		bool HasReaches { false };
+		// Set when none of our land buildings stands on an enemy's landmass: no other one of ours does then
+		// (the land of a naval one is that of a land building).
+		bool NoneThere { false };
+	};
+
+	const std::vector<BeachheadLogEnemy>& CollectBeachheadLogEnemies(BeachheadLogEnemies& enemies)
+	{
+		if (enemies.Ready)
+			return enemies.List;
+
+		enemies.Ready = true;
+		auto const pHouse = enemies.House;
+
+		// IsEnemyBuildingKnown takes only these.
+		if (GetMacroState(pHouse).SeenEnemyBuildings.empty())
+			return enemies.List;
 
 		for (auto const pBld : BuildingClass::Array)
 		{
@@ -260,13 +284,14 @@ namespace
 				continue;
 			}
 
-			const int reach = pBld->Type->IsBaseDefense
-				? (GroundRangeOf(pBld->Type) + Unsorted::LeptonsPerCell - 1) / Unsorted::LeptonsPerCell
-				: 0;
-			enemies.push_back({ pBld->GetMapCoords(), ObjectZone(pBld, MovementZone::Normal), reach });
+			const int zone = ObjectZone(pBld, MovementZone::Normal);
+			enemies.List.push_back({ pBld->GetMapCoords(), zone, pBld->Type->IsBaseDefense ? pBld->Type : nullptr });
+
+			if (std::find(enemies.Zones.begin(), enemies.Zones.end(), zone) == enemies.Zones.end())
+				enemies.Zones.push_back(zone);
 		}
 
-		return enemies;
+		return enemies.List;
 	}
 
 	int BeachheadLogHomeZone(const BeachheadLogState& log)
@@ -277,10 +302,14 @@ namespace
 	}
 
 	// Ground other than the land of the first yard, with a known enemy building on it.
-	bool IsBeachheadLogLand(int zone, int homeZone, const std::vector<BeachheadLogEnemy>& enemies)
+	bool IsBeachheadLogLand(int zone, int homeZone, BeachheadLogEnemies& enemies)
 	{
-		return IsGroundZone(zone) && IsGroundZone(homeZone) && zone != homeZone
-			&& std::any_of(enemies.begin(), enemies.end(), [zone](const BeachheadLogEnemy& enemy) { return enemy.Zone == zone; });
+		if (!IsGroundZone(zone) || !IsGroundZone(homeZone) || zone == homeZone)
+			return false;
+
+		CollectBeachheadLogEnemies(enemies);
+
+		return std::find(enemies.Zones.begin(), enemies.Zones.end(), zone) != enemies.Zones.end();
 	}
 
 	// The land of a building of ours, or of the cell one goes to. A naval one stands on water: the land
@@ -310,9 +339,9 @@ namespace
 		return pNearest ? ObjectZone(pNearest, MovementZone::Normal) : -1;
 	}
 
-	bool IsBeachheadLogBuildingThere(HouseClass* pHouse, const BuildingClass* pBld, int homeZone, const std::vector<BeachheadLogEnemy>& enemies)
+	bool IsBeachheadLogBuildingThere(HouseClass* pHouse, const BuildingClass* pBld, int homeZone, BeachheadLogEnemies& enemies)
 	{
-		return !enemies.empty() && pBld && pBld->Type
+		return !enemies.NoneThere && pBld && pBld->Type
 			&& IsBeachheadLogLand(BeachheadLogLandOf(pHouse, pBld->GetMapCoords(), pBld->Type->Naval, pBld->OnBridge), homeZone, enemies);
 	}
 
@@ -395,7 +424,7 @@ namespace
 			return;
 
 		pLog->Transfers++;
-		auto const enemies = CollectBeachheadLogEnemies(pHouse);
+		BeachheadLogEnemies enemies { pHouse };
 		const int homeZone = BeachheadLogHomeZone(*pLog);
 		const bool toThere = IsBeachheadLogBuildingThere(pHouse, pNew, homeZone, enemies);
 		const bool fromThere = IsBeachheadLogBuildingThere(pHouse, pOld, homeZone, enemies);
@@ -417,13 +446,14 @@ namespace
 	}
 
 	// Whether a usable factory that may build the product stands on an enemy's landmass (first) and
-	// elsewhere (second). Elsewhere may be any land of ours, near the place the product is for or not.
+	// elsewhere (second), for those who ask for both. Elsewhere may be any land of ours, near the place the
+	// product is for or not.
 	std::pair<bool, bool> FindBeachheadLogChoice(HouseClass* pHouse, AbstractType kind, bool naval, const TechnoTypeClass* pProduct,
-		int homeZone, const std::vector<BeachheadLogEnemy>& enemies)
+		int homeZone, BeachheadLogEnemies& enemies)
 	{
 		std::pair<bool, bool> choice { false, false };
 
-		if (enemies.empty())
+		if (enemies.NoneThere)
 			return choice;
 
 		auto const pProductExt = TechnoTypeExt::Fetch(pProduct);
@@ -455,7 +485,7 @@ namespace
 	// The product under way of each queue, looked at once an AI tick: whether a usable factory stands
 	// there and another elsewhere while it is made (once a product), and whether the factory that holds
 	// it changed, whichever rule did it. A move there and back within a tick is not seen.
-	void UpdateBeachheadLogProducts(HouseClass* pHouse, BeachheadLogState& log, const std::vector<BeachheadLogEnemy>& enemies, int homeZone)
+	void UpdateBeachheadLogProducts(HouseClass* pHouse, BeachheadLogState& log, BeachheadLogEnemies& enemies, int homeZone)
 	{
 		std::array<BuildingClass*, 3> holders {};
 
@@ -517,7 +547,7 @@ namespace
 	// A yard of ours on an enemy's landmass that was destroyed (its loss is the one that holds expansion
 	// MCVs back, ConYardLostFrame). A yard missing for another reason since the last tick, with another
 	// one destroyed in that tick, counts too.
-	void UpdateBeachheadLogYards(HouseClass* pHouse, BeachheadLogState& log, const std::vector<BeachheadLogEnemy>& enemies, int homeZone)
+	void UpdateBeachheadLogYards(HouseClass* pHouse, BeachheadLogState& log, BeachheadLogEnemies& enemies, int homeZone)
 	{
 		const int lostFrame = GetMacroState(pHouse).ConYardLostFrame;
 
@@ -597,7 +627,7 @@ namespace
 		const BeachheadLogUnit kind = BeachheadLogUnitOf(pUnit->Type);
 		pLog->Made[static_cast<size_t>(kind)]++;
 
-		auto const enemies = CollectBeachheadLogEnemies(pHouse);
+		BeachheadLogEnemies enemies { pHouse };
 		const int homeZone = BeachheadLogHomeZone(*pLog);
 		const bool isThere = IsBeachheadLogBuildingThere(pHouse, pFactory, homeZone, enemies);
 		auto const choice = FindBeachheadLogChoice(pHouse, AbstractType::UnitType, naval, pUnit->Type, homeZone, enemies);
@@ -658,7 +688,7 @@ namespace
 			return zones;
 
 		const BeachheadLogTimer timer { *pLog };
-		auto const enemies = CollectBeachheadLogEnemies(pHouse);
+		BeachheadLogEnemies enemies { pHouse };
 		const int homeZone = BeachheadLogHomeZone(*pLog);
 
 		for (const int zone : hubZones)
@@ -724,11 +754,10 @@ namespace
 		const BeachheadLogBuilding kind = BeachheadLogBuildingOf(pType);
 		pLog->Placed[static_cast<size_t>(kind)]++;
 
-		auto const enemies = CollectBeachheadLogEnemies(pHouse);
+		BeachheadLogEnemies enemies { pHouse };
 		const int homeZone = BeachheadLogHomeZone(*pLog);
 
-		const bool goesThere = !enemies.empty()
-			&& IsBeachheadLogLand(BeachheadLogLandOf(pHouse, cell, pType->Naval, false), homeZone, enemies);
+		const bool goesThere = IsBeachheadLogLand(BeachheadLogLandOf(pHouse, cell, pType->Naval, false), homeZone, enemies);
 
 		// The first base had this kind of building and has none left: where the new one goes.
 		if (const size_t core = static_cast<size_t>(kind); core < pLog->HomeHad.size())
@@ -846,7 +875,7 @@ namespace
 
 		if (slotYard != CellStruct::Empty && pLog->SlotFrame == now)
 		{
-			auto const enemies = CollectBeachheadLogEnemies(pHouse);
+			BeachheadLogEnemies enemies { pHouse };
 			const int homeZone = BeachheadLogHomeZone(*pLog);
 			slotThere = IsBeachheadLogLand(BeachheadLogLandOf(pHouse, slotYard, false, false), homeZone, enemies);
 
@@ -992,7 +1021,7 @@ namespace
 			pLog->SizeOnlyUnits += !manyBuildings ? 1 : 0;
 		}
 
-		auto const enemies = CollectBeachheadLogEnemies(pHouse);
+		BeachheadLogEnemies enemies { pHouse };
 		const int homeZone = BeachheadLogHomeZone(*pLog);
 		int yardsThere = 0;
 		int buildingsThere = 0;
@@ -1117,15 +1146,18 @@ namespace
 	// the known defenses plus BeachheadLogReachMargin, and with room. Distances go between top-left
 	// corners (the design measures them from the foundations). Whether a transport could land near is
 	// not checked, nor is the quiet landing search.
-	void ScanBeachheadLogSites(HouseClass* pHouse, BeachheadLogState& log, const std::vector<BeachheadLogEnemy>& enemies, int homeZone)
+	void ScanBeachheadLogSites(HouseClass* pHouse, BeachheadLogState& log, BeachheadLogEnemies& enemies, int homeZone)
 	{
 		auto& scan = log.Scan;
 		const int now = Unsorted::CurrentFrame;
 
 		if (scan.Cursor < 0)
 		{
-			if (scan.StartFrame >= 0 && now - scan.StartFrame < BeachheadLogQuietFrames)
+			if ((scan.StartFrame >= 0 && now - scan.StartFrame < BeachheadLogQuietFrames)
+				|| CollectBeachheadLogEnemies(enemies).empty())
+			{
 				return;
+			}
 
 			scan = BeachheadLogScan {};
 			scan.Cursor = 0;
@@ -1158,11 +1190,30 @@ namespace
 			bool nearBuilding = false;
 			bool nearDefense = false;
 
-			for (auto const& enemy : enemies)
+			// Once a look, for the first cell on an enemy's landmass.
+			if (!enemies.HasReaches)
 			{
-				const double dist = enemy.Cell.DistanceFrom(cell);
-				nearBuilding = nearBuilding || dist < BeachheadLogQuietCells;
-				nearDefense = nearDefense || (enemy.Reach > 0 && dist <= enemy.Reach + BeachheadLogReachMargin);
+				enemies.HasReaches = true;
+
+				for (auto& enemy : enemies.List)
+				{
+					if (enemy.Defense)
+						enemy.Reach = (GroundRangeOf(enemy.Defense) + Unsorted::LeptonsPerCell - 1) / Unsorted::LeptonsPerCell;
+				}
+			}
+
+			// Squares of whole numbers of cells: the answers are those of the distances.
+			for (auto const& enemy : enemies.List)
+			{
+				const int dx = enemy.Cell.X - cell.X;
+				const int dy = enemy.Cell.Y - cell.Y;
+				const int square = dx * dx + dy * dy;
+				const int reach = enemy.Reach + BeachheadLogReachMargin;
+				nearBuilding = nearBuilding || square < BeachheadLogQuietCells * BeachheadLogQuietCells;
+				nearDefense = nearDefense || (enemy.Reach > 0 && square <= reach * reach);
+
+				if (nearBuilding && nearDefense)
+					break;
 			}
 
 			if (nearBuilding || nearDefense)
@@ -1308,8 +1359,9 @@ namespace
 	// (see the top of the file): { on the land of the first base, known; there, unknown; on other land,
 	// known; there, unknown }. Unknown is ground the house does not know now, so with fog of war a field
 	// seen before counts as unknown.
-	std::array<int, 4> CountBeachheadLogFields(HouseClass* pHouse, int homeZone, const std::vector<BeachheadLogEnemy>& enemies)
+	std::array<int, 4> CountBeachheadLogFields(HouseClass* pHouse, int homeZone, BeachheadLogEnemies& enemies)
 	{
+		auto const& enemyList = CollectBeachheadLogEnemies(enemies);
 		std::array<int, 4> counts {};
 		std::vector<CellStruct> hubs;
 
@@ -1332,7 +1384,8 @@ namespace
 
 			if (!IsGroundZone(zone)
 				|| std::any_of(hubs.begin(), hubs.end(), [&isWithin](const CellStruct& hub) { return isWithin(hub, 14); })
-				|| std::any_of(enemies.begin(), enemies.end(), [&isWithin](const BeachheadLogEnemy& enemy) { return isWithin(enemy.Cell, 12); }))
+				|| std::any_of(enemyList.begin(), enemyList.end(),
+					[&isWithin](const BeachheadLogEnemy& enemy) { return isWithin(enemy.Cell, 12); }))
 			{
 				continue;
 			}
@@ -1415,7 +1468,7 @@ namespace
 	// A sample of the house every BeachheadLogFrames: what a beachhead group would need to start, and what
 	// the bases of today on an enemy's landmass did so far. The first line is printed when one of the
 	// conditions changes too, the others only every BeachheadLogQuietFrames.
-	void LogBeachheadSummary(HouseClass* pHouse, BeachheadLogState& log, const std::vector<BeachheadLogEnemy>& enemies, int homeZone)
+	void LogBeachheadSummary(HouseClass* pHouse, BeachheadLogState& log, BeachheadLogEnemies& enemies, int homeZone)
 	{
 		auto const& macro = GetMacroState(pHouse);
 		const int now = Unsorted::CurrentFrame;
@@ -1588,14 +1641,20 @@ namespace
 
 		UpdateBeachheadLogPacks(pHouse, *pLog);
 
-		auto const enemies = CollectBeachheadLogEnemies(pHouse);
+		BeachheadLogEnemies enemies { pHouse };
 		const int homeZone = BeachheadLogHomeZone(*pLog);
 		const int now = Unsorted::CurrentFrame;
 
 		pLog->Ticks++;
 
-		if (std::any_of(pHouse->Buildings.begin(), pHouse->Buildings.end(), [pHouse, homeZone, &enemies](BuildingClass* pBld)
-			{ return pBld && pBld->IsAlive && !pBld->InLimbo && IsBeachheadLogBuildingThere(pHouse, pBld, homeZone, enemies); }))
+		// The land buildings are enough: the land of a naval one is that of the nearest of them.
+		enemies.NoneThere = std::none_of(pHouse->Buildings.begin(), pHouse->Buildings.end(), [pHouse, homeZone, &enemies](BuildingClass* pBld)
+			{
+				return pBld && pBld->IsAlive && !pBld->InLimbo && pBld->Type && !pBld->Type->Naval
+					&& IsBeachheadLogBuildingThere(pHouse, pBld, homeZone, enemies);
+			});
+
+		if (!enemies.NoneThere)
 		{
 			pLog->BaseThereTicks++;
 
@@ -1635,8 +1694,7 @@ namespace
 			}
 		}
 
-		if (!enemies.empty() || pLog->Scan.Cursor >= 0)
-			ScanBeachheadLogSites(pHouse, *pLog, enemies, homeZone);
+		ScanBeachheadLogSites(pHouse, *pLog, enemies, homeZone);
 
 		// Apart from each other: no tick samples every house.
 		if (now - pLog->SummaryFrame >= BeachheadLogFrames
