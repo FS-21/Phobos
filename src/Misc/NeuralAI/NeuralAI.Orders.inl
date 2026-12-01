@@ -361,7 +361,17 @@ namespace
 			pPassenger->SetTargetForPassengers(nullptr);
 
 		pPassenger->Undiscover();
-		FootExt::Fetch(pPassenger)->ResetLocomotor = true;
+
+		// A new locomotor at once, as the fast enter action installs it. ResetLocomotor is read only after
+		// the passenger's first move back on the map, and one taken aboard in the middle of a track
+		// would go back to that track then, next to where it boarded.
+		while (LocomotionClass::End_Piggyback(pPassenger->Locomotor));
+
+		if (auto const pNewLoco = LocomotionClass::CreateInstance(pPassenger->GetTechnoType()->Locomotor))
+		{
+			pPassenger->Locomotor = pNewLoco;
+			pPassenger->Locomotor->Link_To_Object(pPassenger);
+		}
 
 		return true;
 	}
