@@ -1591,6 +1591,90 @@ namespace
 		return false;
 	}
 
+	// Whether a heavy ship was let go for being too few to set out with (UpdateCapitalGroups), and still is.
+	bool IsShipLetGoAsTooFew(HouseClass* pHouse, DWORD uid)
+	{
+		auto const& group = GetMacroState(pHouse).CapitalGroups[2];
+
+		return group.LetGo.contains(uid) && group.Waited.contains(uid);
+	}
+
+	// How far a type of defense fires at a type of ship, in leptons, 0 when it cannot: the weapons the
+	// counters take (CollectCounterWeapons) that can fire at it (CounterWeaponHits: the projectile, and
+	// NavalTargeting for a surface, submerged or organic ship), whatever they do on land. For one that
+	// launches aircraft, the range of its launcher.
+	int DefenseReachAgainstShip(BuildingTypeClass* pDefense, const UnitTypeClass* pShip)
+	{
+		std::array<CounterWeaponSlot, 4> weapons {};
+		const int count = CollectCounterWeapons(pDefense, weapons);
+		NeuralCounterTarget target {};
+		target.Category = EnemyForceCategory::Naval;
+		target.Submerged = pShip->Underwater;
+		target.Organic = pShip->Organic;
+		int reach = 0;
+
+		for (int i = 0; i < count; ++i)
+		{
+			auto const& counter = weapons[static_cast<size_t>(i)];
+
+			if (!CounterWeaponHits(counter, target))
+				continue;
+
+			if (counter.Platform == pDefense)
+			{
+				reach = std::max(reach, static_cast<int>(counter.Weapon->Range));
+				continue;
+			}
+
+			for (int slot = 0; slot < 2; ++slot)
+			{
+				auto const pWS = pDefense->GetWeapon(slot);
+
+				if (pWS && pWS->WeaponType && pWS->WeaponType->Spawner)
+					reach = std::max(reach, static_cast<int>(pWS->WeaponType->Range));
+			}
+		}
+
+		return reach;
+	}
+
+	// A known enemy defense that can fire at a type of ship: its centre and how far it does, in leptons.
+	struct NeuralShipThreat
+	{
+		CoordStruct Center;
+		int Reach;
+	};
+
+	// Powered or not, as IsCellInKnownEnemyDefenseReach takes them: our house cannot know the power of an
+	// enemy.
+	std::vector<NeuralShipThreat> KnownDefensesAgainstShip(HouseClass* pHouse, const UnitTypeClass* pShip)
+	{
+		std::vector<NeuralShipThreat> threats;
+
+		for (auto const& info : GetKnownEnemyBuildingCache(pHouse).Entries)
+		{
+			const int reach = info.IsDefense ? DefenseReachAgainstShip(info.Building->Type, pShip) : 0;
+
+			if (reach > 0)
+				threats.push_back({ info.Building->GetCenterCoords(), reach });
+		}
+
+		return threats;
+	}
+
+	// Whether one of them reaches a place. From its centre: from its corner cell, as
+	// IsCellInKnownEnemyDefenseReach measures, one of 2x2 cells falls up to 1.4 cells short.
+	bool IsInShipThreatReach(const CoordStruct& at, const std::vector<NeuralShipThreat>& threats)
+	{
+		return std::any_of(threats.begin(), threats.end(), [&at](const NeuralShipThreat& threat)
+		{
+			const long long dx = at.X - threat.Center.X;
+			const long long dy = at.Y - threat.Center.Y;
+
+			return dx * dx + dy * dy <= static_cast<long long>(threat.Reach) * threat.Reach;
+		});
+	}
+
 	// What the units of a kind can do (UpdateCapitalGroups): attack no known building, attack one that too
 	// few units ready near home can attack, or set out.
 	enum class CapitalOutlook

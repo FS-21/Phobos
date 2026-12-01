@@ -4643,6 +4643,7 @@ namespace
 	constexpr int NavalShorePreyCells = 30;
 	constexpr int NavalPreyPickFrames = 90;
 	constexpr int NavalPickLogLines = 40;
+	constexpr int ShipLetGoLogLines = 80;
 	// Naval sweep: with no target found by the pick and no shot of a warship of ours for NavalSweepIdleFrames, and at least
 	// NavalSweepMinShips idle warships with nothing in reach, up to NavalSweepShips of them at a time look at the places of
 	// a NavalSweepStepCells grid over their sea, NavalSweepTripFrames at most for each trip, NavalSweepLogLines lines a match.
