@@ -1494,6 +1494,9 @@ namespace
 {
 	// TEMP diagnostic, defined in NeuralAI.TransportLog.inl.
 	void LogTransportLogAtEnd();
+
+	// TEMP diagnostic, defined in NeuralAI.BeachheadLog.inl.
+	void LogBeachheadTotalsAtEnd();
 }
 
 void NeuralAI::OnScenarioEnd(bool playerWon)
@@ -1502,6 +1505,7 @@ void NeuralAI::OnScenarioEnd(bool playerWon)
 		return;
 
 	LogTransportLogAtEnd();
+	LogBeachheadTotalsAtEnd();
 
 	int bestHouseIdx = -1;
 	int bestScore = -1;

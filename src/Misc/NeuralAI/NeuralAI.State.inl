@@ -4051,7 +4051,8 @@ namespace
 	// BeachheadLogOreCells or not. Reaches in cells: the first base, what a yard has near, the land a
 	// naval building belongs to, the factory a vehicle came out of, the vehicle of a packed building
 	// (looked for BeachheadLogPackWaitFrames; BeachheadLogPacksMost followed at once). Then the lines of
-	// each kind a house and match: a summary is six lines, a change of the conditions one.
+	// each kind a house and match: a summary is seven lines, a change of the conditions one. The four of the
+	// totals come once more at the end of the match, whatever the limit.
 	constexpr int BeachheadLogFrames = 900;
 	constexpr int BeachheadLogHouseGap = 105;
 	constexpr int BeachheadLogQuietFrames = 4500;

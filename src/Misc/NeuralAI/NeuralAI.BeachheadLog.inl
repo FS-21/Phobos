@@ -165,6 +165,10 @@ namespace
 		int PieceFactories { -1 };
 		int PieceFrame { -100000 };
 		int SummaryFrame { -100000 };
+		// Read by the totals at the end of the match only (LogBeachheadTotalsAtEnd): the frame of the last
+		// totals, and whether those of the end are out.
+		int TotalsFrame { -1 };
+		bool Ended { false };
 		std::array<int, 3> IncomeRun {};
 		int ConditionMask { -1 };
 		std::vector<BeachheadLogPack> Packs {};
@@ -1339,6 +1343,75 @@ namespace
 		return counts;
 	}
 
+	// The totals of a house so far, for its summary and, marked as final, for the end of the match. It only
+	// reads the state: it takes no sample and looks at nothing on the map.
+	void LogBeachheadTotals(int house, const BeachheadLogState& log, bool isFinal)
+	{
+		const char* const mark = isFinal ? "final " : "";
+		const int now = Unsorted::CurrentFrame;
+
+		Debug::Log("[NeuralAI] House %d beachhead log (TEMP) %sunits: made there of all: MCVs %d/%d, harvesters %d/%d, refinery deployers %d/%d, "
+			"other deployers %d/%d, carriers %d/%d, other %d/%d; products moved %d, to enemy land %d; ticks of the primary there: "
+			"war factory %d/%d, barracks %d/%d, shipyard %d/%d; AI ticks with a building there %d/%d, the first at frame %d, frame %d.\n",
+			house, mark,
+			log.MadeThere[0], log.Made[0], log.MadeThere[1], log.Made[1], log.MadeThere[2], log.Made[2], log.MadeThere[3], log.Made[3],
+			log.MadeThere[4], log.Made[4], log.MadeThere[5], log.Made[5], log.Transfers, log.TransfersThere,
+			log.PrimaryThereTicks[0], log.PrimaryTicks[0], log.PrimaryThereTicks[1], log.PrimaryTicks[1],
+			log.PrimaryThereTicks[2], log.PrimaryTicks[2], log.BaseThereTicks, log.Ticks, log.BaseThereFrame, now);
+
+		Debug::Log("[NeuralAI] House %d beachhead log (TEMP) %sbuildings: placed there of all: refineries %d/%d, war factories %d/%d, barracks %d/%d, "
+			"shipyards %d/%d, defenses %d/%d, power %d/%d, other %d/%d; factory over a refinery in %d of %d picks; "
+			"ore samples %d, urgency hidden %d, shuttles kept from starting %d, ended %d; "
+			"cost of the log %.3f ms in %d calls, worst %.3f ms, frame %d.\n",
+			house, mark, log.PlacedThere[0], log.Placed[0], log.PlacedThere[1], log.Placed[1], log.PlacedThere[2], log.Placed[2],
+			log.PlacedThere[3], log.Placed[3], log.PlacedThere[4], log.Placed[4], log.PlacedThere[5], log.Placed[5],
+			log.PlacedThere[6], log.Placed[6], log.PickOverRefinery, log.PickSamples,
+			log.OreSamples, log.OreHidesUrgent, log.OreShutsShuttle, log.OreEndsShuttle, log.TotalMs, log.Calls, log.MaxMs, now);
+
+		Debug::Log("[NeuralAI] House %d beachhead log (TEMP) %schances: came out there of those made with a usable factory there and another elsewhere: "
+			"MCVs %d/%d, harvesters %d/%d, refinery deployers %d/%d, other deployers %d/%d, carriers %d/%d, other %d/%d, carriers of a shipyard %d/%d; "
+			"products with both: vehicles %d (moved %d, to enemy land %d), infantry %d (%d, %d), ships %d (%d, %d); "
+			"refinery slot there, with yards that want it there and elsewhere %d/%d; placed there after the first base lost its last one: "
+			"refineries %d/%d, war factories %d/%d, barracks %d/%d, frame %d.\n",
+			house, mark, log.ChoiceThere[0], log.Choice[0], log.ChoiceThere[1], log.Choice[1], log.ChoiceThere[2], log.Choice[2],
+			log.ChoiceThere[3], log.Choice[3], log.ChoiceThere[4], log.Choice[4], log.ChoiceThere[5], log.Choice[5],
+			log.ChoiceThere[6], log.Choice[6], log.ProductChoices[0], log.ProductMoves[0], log.ProductMovesThere[0],
+			log.ProductChoices[1], log.ProductMoves[1], log.ProductMovesThere[1],
+			log.ProductChoices[2], log.ProductMoves[2], log.ProductMovesThere[2], log.SlotChoicesThere, log.SlotChoices,
+			log.HomeLostThere[0], log.HomeLost[0], log.HomeLostThere[1], log.HomeLost[1], log.HomeLostThere[2], log.HomeLost[2], now);
+
+		Debug::Log("[NeuralAI] House %d beachhead log (TEMP) %sgates: MCV samples %d (%d need a crossing, left out), only the size gate shut with a free "
+			"field %d (%d by buildings alone, %d by units alone), only for the buildings there %d/%d; yard cap only for the yards there %d/%d; "
+			"yards there destroyed %d, only that loss held an MCV back after %d; group: start conditions in %d samples (%d in a row at most), "
+			"gathers %d, with the pieces %d, out of time %d, cancelled %d, open %d; requests it could take: factories %d of %d, defenses %d of %d, "
+			"frame %d.\n",
+			house, mark, log.GateSamples, log.GateCrossing, log.SizeOnly, log.SizeOnlyBuildings, log.SizeOnlyUnits, log.SizeThere,
+			log.SizeChances, log.CapThere, log.CapChances, log.LostThere, log.LostThereHeld, log.StartSamples, log.StartRunMost, log.Gathers,
+			log.GathersWithPieces, log.GathersOutOfTime, log.GathersCancelled, log.GatherSince >= 0 ? 1 : 0, log.FactoryRequestsFree,
+			log.FactoryRequests, log.DefenseRequestsFree, log.DefenseRequests, now);
+	}
+
+	// The totals of every house when the match is over, once: what came after its last ones would be lost.
+	// None for a house whose last ones are of this very frame. A house out of the match keeps its totals.
+	void LogBeachheadTotalsAtEnd()
+	{
+		if (BeachheadLogSerial != NeuralMatchSerial)
+			return;
+
+		for (int house = 0; house < static_cast<int>(BeachheadLogs.size()); ++house)
+		{
+			auto& log = BeachheadLogs[house];
+
+			if (log.Ticks == 0 || log.Ended)
+				continue;
+
+			log.Ended = true;
+
+			if (log.TotalsFrame != Unsorted::CurrentFrame)
+				LogBeachheadTotals(house, log, true);
+		}
+	}
+
 	// A sample of the house every BeachheadLogFrames: what a beachhead group would need to start, and what
 	// the bases of today on an enemy's landmass did so far. The first line is printed when one of the
 	// conditions changes too, the others only every BeachheadLogQuietFrames.
@@ -1485,46 +1558,12 @@ namespace
 			pHouse->ArrayIndex, log.LastScanFrame, scan.Waits, scan.Land, scan.NearBuilding, scan.NearDefense, scan.NoRoom, scan.Good, scan.GoodOre,
 			scan.GoodOwnLand, scan.Best.X, scan.Best.Y, scan.BestOre ? 1 : 0, now);
 
-		Debug::Log("[NeuralAI] House %d beachhead log (TEMP) units: on enemy land now: yards %d, refineries %d, war factories %d, barracks %d, "
-			"shipyards %d, defenses %d, power %d, other %d; made there of all: MCVs %d/%d, harvesters %d/%d, refinery deployers %d/%d, "
-			"other deployers %d/%d, carriers %d/%d, other %d/%d; products moved %d, to enemy land %d; ticks of the primary there: "
-			"war factory %d/%d, barracks %d/%d, shipyard %d/%d; AI ticks with a building there %d/%d, the first at frame %d, frame %d.\n",
-			pHouse->ArrayIndex, yardsThere, there[0], there[1], there[2], there[3], there[4], there[5], there[6],
-			log.MadeThere[0], log.Made[0], log.MadeThere[1], log.Made[1], log.MadeThere[2], log.Made[2], log.MadeThere[3], log.Made[3],
-			log.MadeThere[4], log.Made[4], log.MadeThere[5], log.Made[5], log.Transfers, log.TransfersThere,
-			log.PrimaryThereTicks[0], log.PrimaryTicks[0], log.PrimaryThereTicks[1], log.PrimaryTicks[1],
-			log.PrimaryThereTicks[2], log.PrimaryTicks[2], log.BaseThereTicks, log.Ticks, log.BaseThereFrame, now);
+		Debug::Log("[NeuralAI] House %d beachhead log (TEMP) there now: yards %d, refineries %d, war factories %d, barracks %d, shipyards %d, "
+			"defenses %d, power %d, other %d, frame %d.\n",
+			pHouse->ArrayIndex, yardsThere, there[0], there[1], there[2], there[3], there[4], there[5], there[6], now);
 
-		Debug::Log("[NeuralAI] House %d beachhead log (TEMP) buildings: placed there of all: refineries %d/%d, war factories %d/%d, barracks %d/%d, "
-			"shipyards %d/%d, defenses %d/%d, power %d/%d, other %d/%d; factory over a refinery in %d of %d picks; "
-			"ore samples %d, urgency hidden %d, shuttles kept from starting %d, ended %d; "
-			"cost of the log %.3f ms in %d calls, worst %.3f ms, frame %d.\n",
-			pHouse->ArrayIndex, log.PlacedThere[0], log.Placed[0], log.PlacedThere[1], log.Placed[1], log.PlacedThere[2], log.Placed[2],
-			log.PlacedThere[3], log.Placed[3], log.PlacedThere[4], log.Placed[4], log.PlacedThere[5], log.Placed[5],
-			log.PlacedThere[6], log.Placed[6], log.PickOverRefinery, log.PickSamples,
-			log.OreSamples, log.OreHidesUrgent, log.OreShutsShuttle, log.OreEndsShuttle, log.TotalMs, log.Calls, log.MaxMs, now);
-
-		Debug::Log("[NeuralAI] House %d beachhead log (TEMP) chances: came out there of those made with a usable factory there and another elsewhere: "
-			"MCVs %d/%d, harvesters %d/%d, refinery deployers %d/%d, other deployers %d/%d, carriers %d/%d, other %d/%d, carriers of a shipyard %d/%d; "
-			"products with both: vehicles %d (moved %d, to enemy land %d), infantry %d (%d, %d), ships %d (%d, %d); "
-			"refinery slot there, with yards that want it there and elsewhere %d/%d; placed there after the first base lost its last one: "
-			"refineries %d/%d, war factories %d/%d, barracks %d/%d, frame %d.\n",
-			pHouse->ArrayIndex, log.ChoiceThere[0], log.Choice[0], log.ChoiceThere[1], log.Choice[1], log.ChoiceThere[2], log.Choice[2],
-			log.ChoiceThere[3], log.Choice[3], log.ChoiceThere[4], log.Choice[4], log.ChoiceThere[5], log.Choice[5],
-			log.ChoiceThere[6], log.Choice[6], log.ProductChoices[0], log.ProductMoves[0], log.ProductMovesThere[0],
-			log.ProductChoices[1], log.ProductMoves[1], log.ProductMovesThere[1],
-			log.ProductChoices[2], log.ProductMoves[2], log.ProductMovesThere[2], log.SlotChoicesThere, log.SlotChoices,
-			log.HomeLostThere[0], log.HomeLost[0], log.HomeLostThere[1], log.HomeLost[1], log.HomeLostThere[2], log.HomeLost[2], now);
-
-		Debug::Log("[NeuralAI] House %d beachhead log (TEMP) gates: MCV samples %d (%d need a crossing, left out), only the size gate shut with a free "
-			"field %d (%d by buildings alone, %d by units alone), only for the buildings there %d/%d; yard cap only for the yards there %d/%d; "
-			"yards there destroyed %d, only that loss held an MCV back after %d; group: start conditions in %d samples (%d in a row at most), "
-			"gathers %d, with the pieces %d, out of time %d, cancelled %d, open %d; requests it could take: factories %d of %d, defenses %d of %d, "
-			"frame %d.\n",
-			pHouse->ArrayIndex, log.GateSamples, log.GateCrossing, log.SizeOnly, log.SizeOnlyBuildings, log.SizeOnlyUnits, log.SizeThere,
-			log.SizeChances, log.CapThere, log.CapChances, log.LostThere, log.LostThereHeld, log.StartSamples, log.StartRunMost, log.Gathers,
-			log.GathersWithPieces, log.GathersOutOfTime, log.GathersCancelled, log.GatherSince >= 0 ? 1 : 0, log.FactoryRequestsFree,
-			log.FactoryRequests, log.DefenseRequestsFree, log.DefenseRequests, now);
+		LogBeachheadTotals(pHouse->ArrayIndex, log, false);
+		log.TotalsFrame = now;
 	}
 
 	// Once an AI tick of the house, after its transport operations. The rest of this file is called by
