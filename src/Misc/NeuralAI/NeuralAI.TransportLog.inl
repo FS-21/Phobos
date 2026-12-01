@@ -29,7 +29,7 @@ namespace
 	constexpr int TransportLogLossesMost = 2;
 	// A unit on one spot: this long, and this many orders to go somewhere else.
 	constexpr int TransportLogSpotFrames = 450;
-	constexpr int TransportLogSpotOrders = 3;
+	constexpr int TransportLogSpotOrdersLeast = 3;
 	constexpr double TransportLogSpotCells = 1.5;
 	constexpr double TransportLogSpotGoalCells = 2.5;
 	// Lines: of each house, but for the types, of the match. A line must fit the buffer of Debug::Log
@@ -43,6 +43,10 @@ namespace
 	constexpr int TransportLogSearchLines = 60;
 	constexpr int TransportLogTakenLines = 40;
 	constexpr int TransportLogTypeLines = 150;
+	// The list of types begins at this frame, with a few of them a tick: the first AI tick of a match is
+	// already one of its heaviest.
+	constexpr int TransportLogTypesFrame = 300;
+	constexpr int TransportLogTypesATick = 8;
 	constexpr size_t TransportLogListChars = 1200;
 
 	constexpr const char* TransportLogKindNames[] = { "MCVs", "other deployers", "engineers", "vehicles", "soldiers" };
@@ -276,15 +280,23 @@ namespace
 		int Line { 0 };
 	};
 
-	// A unit that keeps to one spot: where, since when, where it headed at the last look, the orders to go
-	// somewhere else and those dropped before it got there, and the last changes.
+	// A unit and the spot it keeps to: where, since when, and where it headed at the last look. Noted: it
+	// got orders there (TransportLogSpotOrders). Every unit has one, read twice a tick: it stays small.
 	struct TransportLogSpot
 	{
+		DWORD UnitID { 0 };
 		CellStruct Anchor { CellStruct::Empty };
 		int Since { 0 };
 		int SeenFrame { -1 };
 		CellStruct Goal { CellStruct::Empty };
 		int Mission { -1 };
+		bool Noted { false };
+	};
+
+	// The orders of a unit to go somewhere else while it keeps to its spot and those dropped before it got
+	// there, and the last changes. Lines: those of the unit on all its spots.
+	struct TransportLogSpotOrders
+	{
 		int Orders { 0 };
 		int Dropped { 0 };
 		bool Told { false };
@@ -465,8 +477,10 @@ namespace
 		// with no seat; and the last order noted on the needed ones out of the operations.
 		std::map<std::string, std::pair<int, int>> ArmedWork {};
 		std::map<std::string, int> ArmedOrders {};
-		// Key access only, but to forget the old ones.
-		std::unordered_map<DWORD, TransportLogSpot> Spots {};
+		// Of the vehicles (0) and of the soldiers (1), each list by ID.
+		std::array<std::vector<TransportLogSpot>, 2> Spots {};
+		// By unit, of those that ever got such orders. Key access only.
+		std::unordered_map<DWORD, TransportLogSpotOrders> SpotOrders {};
 		int SpotUnits { 0 };
 		std::map<std::string, int> SpotChanges {};
 		// By MCV. SearchesBegun counts every search, also those still open.
@@ -564,12 +578,23 @@ namespace
 		std::vector<FootClass*> Carriers {};
 	};
 
-	// The transports and the operations of the house now. The pointers are good until the next order.
-	TransportLogView LookAtTransports(HouseClass* pHouse)
+	// The transports and the operations of the house now. The pointers are good until the next order. All
+	// that its callers work out depends on an operation, but for the sample of the carriers, which asks
+	// for all of them (allCarriers): with none to look at, the rest get an empty view.
+	TransportLogView LookAtTransports(HouseClass* pHouse, bool allCarriers)
 	{
 		TransportLogView view {};
 		auto const& macro = GetMacroState(pHouse);
 		const int now = Unsorted::CurrentFrame;
+
+		auto const isSkipped = [](const NeuralTransportOperation& op)
+		{
+			return op.Over || op.Client == NeuralOpClient::Shuttle || op.Staging == CellStruct::Empty || op.Landing == CellStruct::Empty;
+		};
+
+		if (!allCarriers && std::all_of(macro.TransportOps.begin(), macro.TransportOps.end(), isSkipped))
+			return view;
+
 		// Key access only.
 		std::unordered_map<DWORD, FootClass*> members;
 
@@ -601,7 +626,7 @@ namespace
 
 		for (auto const& op : macro.TransportOps)
 		{
-			if (op.Over || op.Client == NeuralOpClient::Shuttle || op.Staging == CellStruct::Empty || op.Landing == CellStruct::Empty)
+			if (isSkipped(op))
 				continue;
 
 			TransportLogOperation operation {};
@@ -706,23 +731,36 @@ namespace
 		return "idle";
 	}
 
-	// Once a match: every type whose answer changes with the new definition, or that is a carrier that
-	// crosses though no operation takes it.
-	void LogTransportLogTypes()
+	// The list of types of the match so far: the kind (vehicles, aircraft, soldiers) and the type it goes on
+	// with, and what it found.
+	struct TransportLogTypeList
 	{
-		static int serial = -1;
+		int MatchSerial { -1 };
+		int Kind { 0 };
+		int Next { 0 };
+		int Taken { 0 };
+		int Carriers { 0 };
+		int Crossing { 0 };
+		int Armed { 0 };
+		int Listed { 0 };
+	};
 
-		if (serial == NeuralMatchSerial)
+	// Once a match: every type whose answer changes with the new definition, or that is a carrier that
+	// crosses though no operation takes it. A few types a tick, or all those left when the match is over.
+	void LogTransportLogTypes(bool matchOver)
+	{
+		static TransportLogTypeList list;
+
+		if (list.MatchSerial != NeuralMatchSerial)
+		{
+			list = TransportLogTypeList {};
+			list.MatchSerial = NeuralMatchSerial;
+		}
+
+		if (list.Kind > 2 || (!matchOver && Unsorted::CurrentFrame < TransportLogTypesFrame))
 			return;
 
-		serial = NeuralMatchSerial;
-		int taken = 0;
-		int carriers = 0;
-		int crossing = 0;
-		int armed = 0;
-		int listed = 0;
-
-		auto const note = [&](const TechnoTypeClass* pType)
+		auto const note = [](const TechnoTypeClass* pType)
 		{
 			if (!pType)
 				return;
@@ -733,15 +771,15 @@ namespace
 			const bool wouldTake = crossingCarrier && !pType->Gunner && !facts.NoUnload
 				&& pType->WhatAmI() != AbstractType::InfantryType;
 
-			taken += takes ? 1 : 0;
-			carriers += facts.Carrier ? 1 : 0;
-			crossing += crossingCarrier ? 1 : 0;
-			armed += crossingCarrier && facts.Armed ? 1 : 0;
+			list.Taken += takes ? 1 : 0;
+			list.Carriers += facts.Carrier ? 1 : 0;
+			list.Crossing += crossingCarrier ? 1 : 0;
+			list.Armed += crossingCarrier && facts.Armed ? 1 : 0;
 
 			if (wouldTake == takes && (takes || !crossingCarrier))
 				return;
 
-			if (listed++ >= TransportLogTypeLines)
+			if (list.Listed++ >= TransportLogTypeLines)
 				return;
 
 			Debug::Log("[NeuralAI] Transport log (TEMP) type %s: an operation takes it %d (%s), would %d, carrier %d, crosses %d, armed %d, "
@@ -753,18 +791,35 @@ namespace
 				static_cast<int>(pType->MovementZone), static_cast<int>(pType->SpeedType), pType->TechLevel);
 		};
 
-		for (auto const pType : UnitTypeClass::Array)
-			note(pType);
+		int looked = 0;
 
-		for (auto const pType : AircraftTypeClass::Array)
-			note(pType);
+		auto const look = [&note, &looked, matchOver](auto const& types)
+		{
+			for (; list.Next < types.Count && (matchOver || looked < TransportLogTypesATick); ++looked)
+				note(types.GetItem(list.Next++));
 
-		for (auto const pType : InfantryTypeClass::Array)
-			note(pType);
+			if (list.Next >= types.Count)
+			{
+				list.Kind++;
+				list.Next = 0;
+			}
+		};
+
+		if (list.Kind == 0)
+			look(UnitTypeClass::Array);
+
+		if (list.Kind == 1)
+			look(AircraftTypeClass::Array);
+
+		if (list.Kind == 2)
+			look(InfantryTypeClass::Array);
+
+		if (list.Kind <= 2)
+			return;
 
 		Debug::Log("[NeuralAI] Transport log (TEMP) types: an operation takes %d, %d are carriers by the new definition, %d of them cross "
-			"(%d armed), %d types to look at (%d lines at most), frame %d.\n", taken, carriers, crossing, armed, listed,
-			TransportLogTypeLines, Unsorted::CurrentFrame);
+			"(%d armed), %d types to look at (%d lines at most), frame %d.\n", list.Taken, list.Carriers, list.Crossing, list.Armed,
+			list.Listed, TransportLogTypeLines, Unsorted::CurrentFrame);
 	}
 
 	void AddTransportLogStep(TransportLogSteps& steps, int frames)
@@ -871,16 +926,41 @@ namespace
 		if (macro.TransportOps.empty() && log.Members.empty() && log.OpEnds.empty())
 			return;
 
-		// Key access only.
-		std::unordered_map<DWORD, FootClass*> foots;
+		// The units of the operations and the members that are followed, by ID, with those found below. Only
+		// the IDs come from the maps, and they are sorted: the order of the maps changes nothing.
+		std::vector<std::pair<DWORD, FootClass*>> foots;
+		foots.reserve(macro.TransportOpOf.size() + log.Members.size());
 
-		auto const collect = [&](FootClass* pFoot)
+		for (auto const& entry : macro.TransportOpOf)
+			foots.emplace_back(entry.first, nullptr);
+
+		for (auto const& entry : log.Members)
+			foots.emplace_back(entry.first, nullptr);
+
+		std::sort(foots.begin(), foots.end(), [](auto const& a, auto const& b) { return a.first < b.first; });
+		foots.erase(std::unique(foots.begin(), foots.end(), [](auto const& a, auto const& b) { return a.first == b.first; }), foots.end());
+
+		auto const findEntry = [&foots](DWORD uid) -> std::pair<DWORD, FootClass*>*
 		{
-			if (pFoot && pFoot->Owner == pHouse && pFoot->IsAlive && pFoot->Health > 0
-				&& (macro.TransportOpOf.contains(pFoot->UniqueID) || log.Members.contains(pFoot->UniqueID)))
-			{
-				foots[pFoot->UniqueID] = pFoot;
-			}
+			auto const itFoot = std::lower_bound(foots.begin(), foots.end(), uid, [](auto const& foot, DWORD id) { return foot.first < id; });
+
+			return itFoot != foots.end() && itFoot->first == uid ? &*itFoot : nullptr;
+		};
+
+		auto const findFoot = [&findEntry](DWORD uid) -> FootClass*
+		{
+			auto const pEntry = findEntry(uid);
+
+			return pEntry ? pEntry->second : nullptr;
+		};
+
+		auto const collect = [pHouse, &findEntry](FootClass* pFoot)
+		{
+			if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->Health <= 0)
+				return;
+
+			if (auto const pEntry = findEntry(pFoot->UniqueID))
+				pEntry->second = pFoot;
 		};
 
 		for (auto const pUnit : UnitClass::Array)
@@ -915,8 +995,8 @@ namespace
 
 			for (auto const& member : op.Members)
 			{
-				auto const itFoot = foots.find(member.UniqueID);
-				auto const pType = itFoot != foots.end() ? itFoot->second->GetTechnoType() : nullptr;
+				auto const pFoot = findFoot(member.UniqueID);
+				auto const pType = pFoot ? pFoot->GetTechnoType() : nullptr;
 
 				if (!pType)
 					continue;
@@ -946,14 +1026,14 @@ namespace
 				entry.Target = member.Target;
 				entry.Building = pType->DeploysInto;
 
-				if (!itFoot->second->InLimbo)
-					entry.Cell = itFoot->second->GetMapCoords();
+				if (!pFoot->InLimbo)
+					entry.Cell = pFoot->GetMapCoords();
 
 				entry.SeenFrame = now;
 				entry.LeftFrame = -1;
 				entry.WasNoSeat = !member.Aboard && !member.Transport && member.Work == NeuralShuttleWork::None;
 				entry.WasAtBeach = entry.WasNoSeat && op.Staging != CellStruct::Empty
-					&& itFoot->second->GetMapCoords().DistanceFrom(op.Staging) <= TransportLogBeachCells;
+					&& pFoot->GetMapCoords().DistanceFrom(op.Staging) <= TransportLogBeachCells;
 				entry.WasNoTransport = entry.WasNoSeat && op.Transports.empty();
 				noteWait(entry);
 			}
@@ -971,8 +1051,7 @@ namespace
 				continue;
 			}
 
-			auto const itFoot = foots.find(it->first);
-			auto const pFoot = itFoot != foots.end() ? itFoot->second : nullptr;
+			auto const pFoot = findFoot(it->first);
 			const bool leaves = entry.LeftFrame < 0;
 
 			if (leaves)
@@ -1169,14 +1248,14 @@ namespace
 
 		const TransportLogTimer timer { *pLog };
 		const int now = Unsorted::CurrentFrame;
-		LogTransportLogTypes();
+		LogTransportLogTypes(false);
 		FollowTransportLogMembers(pHouse, *pLog);
 
 		if (pLog->SampleFrame >= 0 && now - pLog->SampleFrame < TransportLogSampleFrames)
 			return;
 
 		pLog->SampleFrame = now;
-		const TransportLogView view = LookAtTransports(pHouse);
+		const TransportLogView view = LookAtTransports(pHouse, true);
 		SampleTransportLogCarriers(pHouse, *pLog, view);
 
 		if (pLog->CarrierSamples % 2 == 1)
@@ -1278,9 +1357,16 @@ namespace
 	// holds back, and whether someone without a seat could use it.
 	void NoteTransportLogTier(HouseClass* pHouse, const UnitTypeClass* pType)
 	{
+		if (!pType)
+			return;
+
+		// Most types stop here: without seats and unable to lift, no type is a carrier (TransportLogTypeOf).
+		if (auto const pTypeExt = TechnoTypeExt::Fetch(pType); pType->Passengers <= 0 && !(pTypeExt && pTypeExt->Carryall))
+			return;
+
 		auto const pLog = GetTransportLog(pHouse);
 
-		if (!pLog || !pType)
+		if (!pLog)
 			return;
 
 		const TransportLogTimer timer { *pLog };
@@ -1295,7 +1381,7 @@ namespace
 		if (tier.Frame >= 0 && now - tier.Frame < TransportLogSampleFrames)
 			return;
 
-		const TransportLogView view = LookAtTransports(pHouse);
+		const TransportLogView view = LookAtTransports(pHouse, false);
 		bool needed = false;
 		bool starved = false;
 
@@ -1361,7 +1447,7 @@ namespace
 			return;
 
 		const TransportLogTimer timer { *pLog };
-		const TransportLogView view = LookAtTransports(pHouse);
+		const TransportLogView view = LookAtTransports(pHouse, false);
 		bool serves = false;
 		bool noneFree = false;
 
@@ -1397,7 +1483,7 @@ namespace
 		const TransportLogTimer timer { *pLog };
 		auto const& macro = GetMacroState(pHouse);
 		const int now = Unsorted::CurrentFrame;
-		const TransportLogView view = LookAtTransports(pHouse);
+		const TransportLogView view = LookAtTransports(pHouse, false);
 		const int loads = score.Seats * OpTripsPlanned;
 		const int richLoads = (macro.BankIncomeRate >= TransportLogRichIncome && score.Demand >= score.Seats * 4)
 			? std::max(1, (score.Seats * 3 + 1) / 2)
@@ -1520,7 +1606,7 @@ namespace
 		if (GetMacroState(pHouse).TransportOps.empty())
 			return;
 
-		const TransportLogView view = LookAtTransports(pHouse);
+		const TransportLogView view = LookAtTransports(pHouse, false);
 		bool starved = false;
 		bool noneFree = false;
 
@@ -1558,8 +1644,8 @@ namespace
 
 	// The trace of a unit that keeps to one spot and gets orders to go somewhere else: the last change
 	// with the state of the unit, and with `past` the changes before it.
-	void LogTransportLogSpot(HouseClass* pHouse, FootClass* pFoot, const TransportLogSpot& spot, const TransportLogChange& change,
-		int missionBefore, bool past)
+	void LogTransportLogSpot(HouseClass* pHouse, FootClass* pFoot, const TransportLogSpot& spot, const TransportLogSpotOrders& orders,
+		const TransportLogChange& change, int missionBefore, bool past)
 	{
 		auto const pType = pFoot->GetTechnoType();
 		const CellStruct here = pFoot->GetMapCoords();
@@ -1571,11 +1657,11 @@ namespace
 
 		if (past)
 		{
-			const int size = static_cast<int>(spot.Changes.size());
+			const int size = static_cast<int>(orders.Changes.size());
 
-			for (int i = std::max(0, spot.ChangeCount - size); i < spot.ChangeCount - 1; ++i)
+			for (int i = std::max(0, orders.ChangeCount - size); i < orders.ChangeCount - 1; ++i)
 			{
-				auto const& old = spot.Changes[static_cast<size_t>(i % size)];
+				auto const& old = orders.Changes[static_cast<size_t>(i % size)];
 				char item[160];
 				std::snprintf(item, sizeof(item), " frame %d (%d,%d) -> (%d,%d) by %s:%d;", old.Frame, old.From.X, old.From.Y, old.To.X,
 					old.To.Y, old.File, old.Line);
@@ -1586,7 +1672,7 @@ namespace
 		Debug::Log("[NeuralAI] House %d transport log (TEMP) spot: %s %u at (%d,%d) keeps to it for %d frames with %d orders to go "
 			"elsewhere and %d dropped: (%d,%d) -> (%d,%d) by %s:%d, mission %d -> %d (queued %d, mega %d), moving %d, path %d (waits %d, "
 			"delay %d), on bridge %d (bridge cell %d), zone %d to %d, target %u (%d cells away), %d passengers, work %s, frame %d%s%s\n",
-			pHouse->ArrayIndex, pType->ID, pFoot->UniqueID, here.X, here.Y, change.Frame - spot.Since, spot.Orders, spot.Dropped,
+			pHouse->ArrayIndex, pType->ID, pFoot->UniqueID, here.X, here.Y, change.Frame - spot.Since, orders.Orders, orders.Dropped,
 			change.From.X, change.From.Y, change.To.X, change.To.Y, change.File, change.Line, missionBefore, spot.Mission,
 			static_cast<int>(pFoot->QueuedMission), static_cast<int>(pFoot->MegaMission), pFoot->Locomotor->Is_Moving() ? 1 : 0,
 			pFoot->PathDirections[0], pFoot->PathWaitTimes, pFoot->PathDelayTimer.GetTimeLeft(), pFoot->OnBridge ? 1 : 0,
@@ -1603,9 +1689,10 @@ namespace
 	void FollowTransportLogSpots(HouseClass* pHouse, TransportLogHouse& log, bool tickEnd)
 	{
 		const int now = Unsorted::CurrentFrame;
-		auto const& orders = LastOrderCaller[static_cast<size_t>(pHouse->ArrayIndex)];
+		auto const& callers = LastOrderCaller[static_cast<size_t>(pHouse->ArrayIndex)];
 
-		auto const look = [&](FootClass* pFoot, const TechnoTypeClass* pType)
+		// next: the place in the list after the unit before this one.
+		auto const look = [&](std::vector<TransportLogSpot>& spots, size_t& next, FootClass* pFoot, const TechnoTypeClass* pType)
 		{
 			if (!pType || !pFoot->IsAlive || pFoot->InLimbo || pFoot->SlaveOwner || pType->ResourceGatherer || pFoot->IsInAir())
 				return;
@@ -1613,28 +1700,55 @@ namespace
 			const CellStruct here = pFoot->GetMapCoords();
 			const CellStruct goal = TransportLogGoalOf(pFoot);
 			const int mission = static_cast<int>(pFoot->CurrentMission);
-			auto& spot = log.Spots[pFoot->UniqueID];
+			const DWORD uid = pFoot->UniqueID;
+
+			// New units get higher IDs, so this one should be the next of the list. If it is not, it is
+			// searched for: the order only changes the cost.
+			if (next >= spots.size() || spots[next].UnitID != uid)
+			{
+				auto itSpot = std::lower_bound(spots.begin(), spots.end(), uid,
+					[](const TransportLogSpot& entry, DWORD id) { return entry.UnitID < id; });
+
+				if (itSpot == spots.end() || itSpot->UnitID != uid)
+				{
+					TransportLogSpot added {};
+					added.UnitID = uid;
+					itSpot = spots.insert(itSpot, added);
+				}
+
+				next = static_cast<size_t>(itSpot - spots.begin());
+			}
+
+			// Good until the next unit is looked at.
+			auto& spot = spots[next++];
 
 			if (spot.SeenFrame < 0 || now - spot.SeenFrame > TransportLogSpotFrames || pFoot->IsFiring
 				|| spot.Anchor.DistanceFrom(here) > TransportLogSpotCells)
 			{
-				if (spot.Told && log.SpotLines < TransportLogSpotLines)
+				if (spot.Noted)
 				{
-					log.SpotLines++;
-					Debug::Log("[NeuralAI] House %d transport log (TEMP) spot: %s %u left (%d,%d) after %d frames with %d orders to go "
-						"elsewhere and %d dropped, at (%d,%d), firing %d, frame %d.\n", pHouse->ArrayIndex, pType->ID, pFoot->UniqueID,
-						spot.Anchor.X, spot.Anchor.Y, now - spot.Since, spot.Orders, spot.Dropped, here.X, here.Y,
-						pFoot->IsFiring ? 1 : 0, now);
+					auto& orders = log.SpotOrders[uid];
+
+					if (orders.Told && log.SpotLines < TransportLogSpotLines)
+					{
+						log.SpotLines++;
+						Debug::Log("[NeuralAI] House %d transport log (TEMP) spot: %s %u left (%d,%d) after %d frames with %d orders to go "
+							"elsewhere and %d dropped, at (%d,%d), firing %d, frame %d.\n", pHouse->ArrayIndex, pType->ID, uid,
+							spot.Anchor.X, spot.Anchor.Y, now - spot.Since, orders.Orders, orders.Dropped, here.X, here.Y,
+							pFoot->IsFiring ? 1 : 0, now);
+					}
+
+					const int lines = orders.Lines;
+					orders = TransportLogSpotOrders {};
+					orders.Lines = lines;
+					spot.Noted = false;
 				}
 
-				const int lines = spot.Lines;
-				spot = TransportLogSpot {};
 				spot.Anchor = here;
 				spot.Since = now;
 				spot.SeenFrame = now;
 				spot.Goal = goal;
 				spot.Mission = mission;
-				spot.Lines = lines;
 				return;
 			}
 
@@ -1657,48 +1771,54 @@ namespace
 
 			if (tickEnd)
 			{
-				auto const itOrder = orders.find(pFoot->UniqueID);
+				auto const itCaller = callers.find(uid);
 
-				if (itOrder != orders.end() && itOrder->second.File && itOrder->second.Frame == now)
+				if (itCaller != callers.end() && itCaller->second.File && itCaller->second.Frame == now)
 				{
-					change.File = itOrder->second.File;
-					change.Line = itOrder->second.Line;
+					change.File = itCaller->second.File;
+					change.Line = itCaller->second.Line;
 				}
 			}
 
-			spot.Orders += order ? 1 : 0;
-			spot.Dropped += dropped ? 1 : 0;
-			spot.Changes[static_cast<size_t>(spot.ChangeCount) % spot.Changes.size()] = change;
-			spot.ChangeCount++;
+			spot.Noted = true;
+			auto& orders = log.SpotOrders[uid];
+			orders.Orders += order ? 1 : 0;
+			orders.Dropped += dropped ? 1 : 0;
+			orders.Changes[static_cast<size_t>(orders.ChangeCount) % orders.Changes.size()] = change;
+			orders.ChangeCount++;
 
-			if (now - spot.Since < TransportLogSpotFrames || spot.Orders < TransportLogSpotOrders)
+			if (now - spot.Since < TransportLogSpotFrames || orders.Orders < TransportLogSpotOrdersLeast)
 				return;
 
 			char key[128];
 			std::snprintf(key, sizeof(key), "%s by %s:%d", order ? "given" : "dropped", change.File, change.Line);
 			log.SpotChanges[key]++;
-			const bool first = !spot.Told;
-			spot.Told = true;
+			const bool first = !orders.Told;
+			orders.Told = true;
 			log.SpotUnits += first ? 1 : 0;
 
-			if (log.SpotLines >= TransportLogSpotLines || spot.Lines >= TransportLogSpotUnitLines)
+			if (log.SpotLines >= TransportLogSpotLines || orders.Lines >= TransportLogSpotUnitLines)
 				return;
 
 			log.SpotLines++;
-			spot.Lines++;
-			LogTransportLogSpot(pHouse, pFoot, spot, change, missionBefore, first);
+			orders.Lines++;
+			LogTransportLogSpot(pHouse, pFoot, spot, orders, change, missionBefore, first);
 		};
+
+		size_t next = 0;
 
 		for (auto const pUnit : UnitClass::Array)
 		{
 			if (pUnit && pUnit->Owner == pHouse)
-				look(pUnit, pUnit->Type);
+				look(log.Spots[0], next, pUnit, pUnit->Type);
 		}
+
+		next = 0;
 
 		for (auto const pInf : InfantryClass::Array)
 		{
 			if (pInf && pInf->Owner == pHouse)
-				look(pInf, pInf->Type);
+				look(log.Spots[1], next, pInf, pInf->Type);
 		}
 	}
 
@@ -2565,7 +2685,19 @@ namespace
 		Debug::Log("[NeuralAI] House %d transport log (TEMP) cost: %.3f ms a tick, %.3f ms at most, %d ticks, frame %d.\n", house,
 			log.Ticks > 0 ? log.TotalMs / log.Ticks : 0.0, log.WorstMs, log.Ticks, now);
 
-		std::erase_if(log.Spots, [now](const auto& entry) { return now - entry.second.SeenFrame > 2 * TransportLogSpotFrames; });
+		// The units not seen for long, and their orders with them.
+		auto const isOld = [now](const TransportLogSpot& spot) { return now - spot.SeenFrame > 2 * TransportLogSpotFrames; };
+
+		for (auto& spots : log.Spots)
+		{
+			for (auto const& spot : spots)
+			{
+				if (isOld(spot))
+					log.SpotOrders.erase(spot.UnitID);
+			}
+
+			std::erase_if(spots, isOld);
+		}
 	}
 
 	// The totals of every house when the match is over, once: those since the last ones would be lost. A
@@ -2584,6 +2716,8 @@ namespace
 
 			if (log.MatchSerial != NeuralMatchSerial || log.Ticks == 0 || log.Ended)
 				continue;
+
+			LogTransportLogTypes(true);
 
 			// The units lost since the last tick of a house out of the match end their waits here.
 			log.Ended = true;
