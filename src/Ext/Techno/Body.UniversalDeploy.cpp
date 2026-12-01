@@ -678,8 +678,14 @@ TechnoClass* TechnoExt::UniversalDeployConversion(TechnoClass* pOld, TechnoTypeC
 	auto pNewTypeExt = TechnoTypeExt::ExtMap.Find(pNewType);
 	auto const pOwner = pOld->Owner;
 	pOld->InAir = (pOld->GetHeight() > 0); // Force the update
+	const bool isOnBridge = pOld->OnBridge;
 	CoordStruct deployerLocation = pOld->GetCoords();
 	CoordStruct deploymentLocation = isOldInfantry && isNewInfantry ? deployerLocation : pOld->GetCell()->GetCenterCoords(); // infantry into infantry allows unlimbo into a sub-cell
+
+	// If the cell has a bridge then its center is on the bridge, but a new unit must stay under it if the old object was there
+	if (!isNewBuilding && !isOnBridge && pOld->Location.Z < deploymentLocation.Z)
+		deploymentLocation = pOld->GetCell()->GetCoords();
+
 	DirType currentDir = pOld->PrimaryFacing.Current().GetDir(); // Returns current position in format [0 - 7] x 32
 	DirType currentTurretDir = pOld->SecondaryFacing.Current().GetDir(); // Returns current position in format [0 - 7] x 32
 
@@ -706,6 +712,11 @@ TechnoClass* TechnoExt::UniversalDeployConversion(TechnoClass* pOld, TechnoTypeC
 
 	++Unsorted::ScenarioInit;
 	pOld->Limbo();
+
+	// The object list of the cell depends on this value, it must be set before entering the map
+	if (!isNewBuilding)
+		pNew->OnBridge = isOnBridge;
+
 	bool unlimboed = pNew->Unlimbo(deploymentLocation, currentDir);
 	--Unsorted::ScenarioInit;
 
@@ -714,6 +725,7 @@ TechnoClass* TechnoExt::UniversalDeployConversion(TechnoClass* pOld, TechnoTypeC
 		// I think here won't enter because I avoided checks
 		++Unsorted::ScenarioInit;
 		pNew->UnInit();
+		pOld->OnBridge = isOnBridge;
 		pOld->Unlimbo(deployerLocation, currentDir);
 		--Unsorted::ScenarioInit;
 	}
