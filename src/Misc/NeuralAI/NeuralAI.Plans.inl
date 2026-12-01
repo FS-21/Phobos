@@ -1754,6 +1754,18 @@ namespace
 			return isNearHome(pUnit) && pUnit->GetHealthPercentage() >= 0.6;
 		};
 
+		// The way home of one that set out with too few. A move order alone keeps its target and its
+		// attack-move, and the lease of its march turns down a routine order from another line.
+		auto const sendHome = [&](UnitClass* pUnit)
+		{
+			const NeuralOrderPriorityScope orderPriority { NeuralOrderPriority::Operation };
+			macro.CapitalHeld.insert(pUnit->UniqueID);
+			pUnit->ClearMegaMissionData();
+
+			if (IssueMoveOrder(pUnit, pRally, 6.0))
+				pUnit->SetTarget(nullptr);
+		};
+
 		int checks = 0;
 		int defenseChecks = 0;
 		int kindCount = 0;
@@ -2195,15 +2207,11 @@ namespace
 					continue;
 
 				// One that set out with too few turns back at once. Its march would take it to the fallen building,
-				// where it fights whatever it reaches, even a building a defense reaches. A move order alone keeps
-				// its target and its attack-move, and the lease of that march turns down a routine order from
-				// another line.
+				// where it fights whatever it reaches, even a building a defense reaches.
 				if (group.Few.erase(pUnit->UniqueID) > 0)
 				{
-					const NeuralOrderPriorityScope orderPriority { NeuralOrderPriority::Operation };
 					pUnit->SetTarget(nullptr);
-					pUnit->ClearMegaMissionData();
-					IssueMoveOrder(pUnit, pRally, 6.0);
+					sendHome(pUnit);
 				}
 
 				group.Members.erase(pUnit->UniqueID);
@@ -2385,6 +2393,13 @@ namespace
 						group.Waited.insert(pUnit->UniqueID);
 
 					++(isTooFew ? tooFewGone : noTargetGone);
+				}
+				else if (domain != 1 && group.Waited.contains(pUnit->UniqueID) && !isNearHome(pUnit))
+				{
+					// Still on its way back from a building it went for with too few. Its course can change with
+					// no order of ours (to a soldier that shot at it, to crush it), and where it then stops it
+					// attacks what is near: it is sent home again.
+					sendHome(pUnit);
 				}
 				else
 				{
