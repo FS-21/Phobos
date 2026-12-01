@@ -14807,7 +14807,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// guns of 5 cells at buildings they never hit, the ships parked at the nearest water for good
 		// (match #9846). isAllowed is asked last, only about one that would be among the best four.
 		auto findCoastalNavalBombardmentTarget
-			= [pHouse](UnitClass* pShip, const WeaponTypeClass* pLandGun, int otherReach, auto const& isAllowed) -> BuildingClass*
+			= [pHouse](UnitClass* pShip, const WeaponTypeClass* pLandGun, int otherReach, DWORD keptID, auto const& isAllowed) -> BuildingClass*
 		{
 			struct NavalCand
 			{
@@ -14845,6 +14845,9 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 				if (!IsNavalShoreWithin(ebc, shipMZ, shipZone, reach))
 					continue;
+
+				if (keptID != 0 && pEB->UniqueID == keptID && isAllowed(pEB))
+					return pEB;
 
 				const int distCells = std::abs(ebc.X - shipCoords.X) + std::abs(ebc.Y - shipCoords.Y);
 				int prio = 200;
@@ -14896,10 +14899,15 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// nearest the ship; nullptr when there is none.
 		// minLeptons: the minimum range of the weapon that fires; the cell keeps one cell more off the
 		// target (match #11450: a missile ship with a minimum range of 8 cells was sent closer, where it
-		// cannot fire). pThreats: no cell that one of these defenses reaches (nullptr for none to ask).
+		// cannot fire). pThreats: for a ship let go as too few, the defenses that can fire at it (nullptr
+		// for any other ship). Then it is the cell the ship ends up in: an order passes through
+		// NearestReachableNavalCell, which leaves a cell of its own sea as it is, and SpreadDestination. No
+		// unit of ours holds or heads to it, it meets all the same conditions, and no such defense reaches
+		// it, with a margin of ShipThreatMarginLeptons. pTries: its tries at this building (nullptr for
+		// none): the cell it is on its way to comes first, and the bad ones are left out.
 		auto findOffshoreFiringWaterCell
 			= [](UnitClass* pShip, BuildingClass* pTarget, int reachLeptons, int minLeptons,
-				const std::vector<NeuralShipThreat>* pThreats) -> CellClass*
+				const std::vector<NeuralShipThreat>* pThreats, const NeuralFiringTries* pTries) -> CellClass*
 		{
 			const MovementZone shipMZ = pShip->Type->MovementZone;
 			const int shipZone = ObjectZone(pShip, shipMZ);
@@ -14914,7 +14922,10 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 			auto const firesFrom = [&](const CellStruct& c, CellClass* pWC)
 			{
-				if (pThreats && IsInShipThreatReach(CellClass::Cell2Coord(c), *pThreats))
+				if (pThreats && IsInShipThreatReach(CellClass::Cell2Coord(c), *pThreats, ShipThreatMarginLeptons))
+					return false;
+
+				if (pTries && std::find(pTries->BadCells.begin(), pTries->BadCells.end(), c) != pTries->BadCells.end())
 					return false;
 
 				if (!pWC || MapClass::Instance.GetMovementZoneType(c, shipMZ, false) != shipZone
@@ -14931,6 +14942,46 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 					&& (minLeptons <= 0 || reach >= minLeptons + Unsorted::LeptonsPerCell);
 			};
 
+			// A unit of ours holds the cell or heads to it, as SpreadDestination counts them. With no free cell
+			// near it, SpreadDestination gives such a cell back as it is.
+			auto const isTaken = [pShip](const CellStruct& c)
+			{
+				return std::any_of(UnitClass::Array.begin(), UnitClass::Array.end(), [pShip, &c](UnitClass* pOther)
+				{
+					if (!pOther || pOther == pShip || pOther->Owner != pShip->Owner || !pOther->IsAlive || pOther->InLimbo)
+						return false;
+
+					auto const pOtherDest = abstract_cast<CellClass*>(pOther->Destination);
+
+					return (pOtherDest ? pOtherDest->MapCoords : pOther->GetMapCoords()) == c;
+				});
+			};
+
+			// The cell the order ends at, nullptr when it cannot be fired from or a further order would move
+			// on. For any other ship, the cell itself. SpreadDestination goes through all the units: asked
+			// last.
+			auto const settledAt = [&](CellClass* pWC) -> CellClass*
+			{
+				if (!pThreats)
+					return pWC;
+
+				auto const pEnd = SpreadDestination(pShip, pWC);
+
+				if (pEnd != pWC && (!firesFrom(pEnd->MapCoords, pEnd) || SpreadDestination(pShip, pEnd) != pEnd))
+					return nullptr;
+
+				return isTaken(pEnd->MapCoords) ? nullptr : pEnd;
+			};
+
+			// The line below follows the ship as it moves: without this, the cell would change on the way.
+			if (pTries && pTries->Cell != CellStruct::Empty)
+			{
+				auto const pKept = MapClass::Instance.TryGetCellAt(pTries->Cell);
+
+				if (pKept && firesFrom(pTries->Cell, pKept) && settledAt(pKept) == pKept)
+					return pKept;
+			}
+
 			const CellStruct sc = pShip->GetMapCoords();
 			const int dx = sc.X - targetCoords.X;
 			const int dy = sc.Y - targetCoords.Y;
@@ -14945,9 +14996,14 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 					static_cast<short>(targetCoords.Y + (dy * r) / dist + perpY) };
 
 				if (auto const pWC = MapClass::Instance.TryGetCellAt(probe); pWC && firesFrom(probe, pWC))
-					return pWC;
+				{
+					if (auto const pEnd = settledAt(pWC))
+						return pEnd;
+				}
 			}
 
+			// With defenses to keep away from, the nearest to the ship that is settled, in scan order among equals.
+			std::vector<std::pair<int, CellClass*>> clearCells;
 			CellClass* pBestWater = nullptr;
 			int bestWaterDist = INT_MAX;
 
@@ -14963,10 +15019,24 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 					if (auto const pWC = MapClass::Instance.TryGetCellAt(wc); pWC && firesFrom(wc, pWC))
 					{
+						if (pThreats)
+						{
+							clearCells.emplace_back(dShip, pWC);
+							continue;
+						}
+
 						bestWaterDist = dShip;
 						pBestWater = pWC;
 					}
 				}
+			}
+
+			std::stable_sort(clearCells.begin(), clearCells.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+
+			for (auto const& [distance, pWC] : clearCells)
+			{
+				if (auto const pEnd = settledAt(pWC))
+					return pEnd;
 			}
 
 			return pBestWater;
@@ -15272,11 +15342,14 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				// One of the heavy ships let go as too few shells no building from where a known defense
 				// reaches it, neither from where it is nor from an offshore cell (user, 2026-12-01: «Sí, todas»).
 				// It may still attack ships and other units. With no such defense known, and for any other ship,
-				// nothing is asked: nullptr. On its way on an attack-move, the engine can still pick a target by
-				// itself, from a place nothing was asked about.
+				// nothing is asked: nullptr. It goes to an offshore cell by a plain move (sendToFiringCell). The
+				// engine can still pick a building by itself, while the ship stands still or on an attack-move to
+				// a unit or to the staging cell.
 				const std::vector<NeuralShipThreat>* pThreats = nullptr;
 				int buildingsAsked = 0;
 				CellStruct firingCell = CellStruct::Empty;
+				CellStruct legCell = CellStruct::Empty;
+				CellStruct headingCell = CellStruct::Empty;
 				LARGE_INTEGER pickStart {};
 
 				if (pLandSiegeWpn && IsShipLetGoAsTooFew(pHouse, pBeachU->UniqueID))
@@ -15291,6 +15364,13 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 						pThreats = &itThreats->second;
 				}
 
+				auto const firingTriesAt = [&](DWORD buildingID) -> NeuralFiringTries*
+				{
+					auto const itTries = pThreats ? lastPick.FiringTries.find(buildingID) : lastPick.FiringTries.end();
+
+					return itTries != lastPick.FiringTries.end() ? &itTries->second : nullptr;
+				};
+
 				// The engine's own reach test: it can fire from where it is.
 				auto const firesFromHere = [&](BuildingClass* pBld)
 				{
@@ -15300,17 +15380,52 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				auto const offshoreCellFor = [&](BuildingClass* pBld)
 				{
 					return findOffshoreFiringWaterCell(pBeachU, pBld, pLandGun ? WeaponReachAgainst(pLandGun, pBld->Type) : otherReach,
-						pLandGun ? pLandGun->MinimumRange : pLandSiegeWpn->MinimumRange, pThreats);
+						pLandGun ? pLandGun->MinimumRange : pLandSiegeWpn->MinimumRange, pThreats, firingTriesAt(pBld->UniqueID));
 				};
+
+				// The cell it was last sent to is no good when it still cannot fire at the building and either is
+				// there, its move over, or has not moved since.
+				const DWORD keptBuildingID = pThreats ? lastPick.FiringTarget : 0;
+				lastPick.FiringTarget = 0;
+
+				if (auto const pTries = firingTriesAt(keptBuildingID))
+				{
+					auto const pKeptBld = FindBuildingByID(keptBuildingID);
+					const CellStruct here = pBeachU->GetMapCoords();
+
+					if (pKeptBld && !firesFromHere(pKeptBld))
+					{
+						if (here == pTries->From || (here == pTries->Cell && !pBeachU->Destination))
+						{
+							pTries->BadCells.push_back(pTries->Cell);
+							pTries->Cell = CellStruct::Empty;
+						}
+
+						pTries->LeftOut = pTries->BadCells.size() >= ShipFiringCells || pTries->Orders >= ShipFiringOrders;
+						pTries->Frame = pickFrame;
+					}
+				}
+
+				// After that: a ship stuck on its way for longer still gets its cell marked as bad.
+				if (pThreats)
+				{
+					std::erase_if(lastPick.FiringTries, [pickFrame](const auto& entry)
+						{ return pickFrame < entry.second.Frame || pickFrame - entry.second.Frame >= ShipFiringForgetFrames; });
+				}
 
 				if (pLandSiegeWpn)
 				{
 					otherReach = std::max(static_cast<int>(pLandSiegeWpn->Range),
 						isCarrierSpawner ? (NavalSpawnerReachCells * Unsorted::LeptonsPerCell) : 1536);
-					pNavalTargetBld = findCoastalNavalBombardmentTarget(pBeachU, pLandGun, otherReach, [&](BuildingClass* pBld)
+					// The building it was sent to fire at stays its target while it can fire at it from somewhere: the
+					// pick depends on where the ship is, so it could go between two with no shot at either.
+					pNavalTargetBld = findCoastalNavalBombardmentTarget(pBeachU, pLandGun, otherReach, keptBuildingID, [&](BuildingClass* pBld)
 					{
 						if (!pThreats)
 							return true;
+
+						if (auto const pTries = firingTriesAt(pBld->UniqueID); pTries && pTries->LeftOut)
+							return false;
 
 						++buildingsAsked;
 
@@ -15326,6 +15441,44 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 					}
 				}
 
+				// A ship let go as too few goes to the cell to fire from by a plain move. On an attack-move, in 7
+				// of 9 cases a ship first stopped to fire more than 3 cells from such a cell (trace of 2026-12-01).
+				// A long way goes in legs, as an attack-move does (NavalRouteHop), and only its end is asked about.
+				// On its way the ship is not idle and picks nothing. At the end of each leg, and within 1.5 cells
+				// of its last cell, it picks between this building and ships or other units. An attack-move has
+				// more ways out of a jam, not used here: JamRerouteHop, ResourceDetourHop and, after 300 frames
+				// still, GroundRouteHop.
+				auto const sendToFiringCell = [&](CellClass* pEnd) -> bool
+				{
+					constexpr int shipFiringLine = __LINE__;
+					auto const pLeg = NavalRouteHop(pBeachU, pEnd->MapCoords, 25);
+					auto const pGoal = pLeg ? pLeg : pEnd;
+
+					// Refused: its attack-move and its target stay as they are.
+					if (IsHeldByTransportOp(pBeachU) || !MayOrderUnit(pBeachU, pGoal->MapCoords, __FILE__, shipFiringLine))
+						return false;
+
+					auto& tries = lastPick.FiringTries[pNavalTargetBld->UniqueID];
+					tries.Cell = pEnd->MapCoords;
+					tries.From = pBeachU->GetMapCoords();
+					tries.Frame = pickFrame;
+					++tries.Orders;
+					lastPick.FiringTarget = pNavalTargetBld->UniqueID;
+
+					pBeachU->ClearMegaMissionData();
+					pBeachU->SetTarget(nullptr);
+					// 0 cells: at 1.5 it could stay beside the cell, where it may not fire.
+					IssueMoveOrder(pBeachU, pGoal, 0.0, __FILE__, shipFiringLine);
+
+					if (pLeg)
+						legCell = pLeg->MapCoords;
+
+					if (pBeachU->Destination)
+						headingCell = CellClass::Coord2Cell(pBeachU->Destination->GetCoords());
+
+					return true;
+				};
+
 				auto const orderBuilding = [&]() -> bool
 				{
 					// The attack order only when it can fire from here.
@@ -15336,13 +15489,18 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 						pBeachU->QueueMission(Mission::Attack, true);
 						navalAtBuilding++;
 						firingCell = pBeachU->GetMapCoords();
+						lastPick.FiringTries.erase(pNavalTargetBld->UniqueID);
 
 						return true;
 					}
 
 					if (CellClass* pOffshoreFireCell = offshoreCellFor(pNavalTargetBld))
 					{
-						OrderFootToAttackMove(pBeachU, pOffshoreFireCell);
+						if (!pThreats)
+							OrderFootToAttackMove(pBeachU, pOffshoreFireCell);
+						else if (!sendToFiringCell(pOffshoreFireCell))
+							return false;
+
 						navalAtBuilding++;
 						firingCell = pOffshoreFireCell->MapCoords;
 
@@ -15405,7 +15563,9 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				if (!hasTarget && pNavalTargetBld && !buildingFirst)
 					hasTarget = orderBuilding();
 
-				lastPick = { pickFrame, hasTarget, pickedPreyID };
+				lastPick.Frame = pickFrame;
+				lastPick.HadTarget = hasTarget;
+				lastPick.PreyID = pickedPreyID;
 
 				// TEMP diagnostic: what those ships got, from where, and how long the pick took.
 				if (pThreats)
@@ -15425,11 +15585,16 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 						const bool goesForBuilding = firingCell != CellStruct::Empty;
 						const CellStruct shipCell = pBeachU->GetMapCoords();
 						const CellStruct goalCell = goesForBuilding ? pNavalTargetBld->GetMapCoords() : CellStruct::Empty;
+						auto const pTries = goesForBuilding ? firingTriesAt(pNavalTargetBld->UniqueID) : nullptr;
+						const int leftOut = static_cast<int>(std::count_if(lastPick.FiringTries.begin(), lastPick.FiringTries.end(),
+							[](const auto& entry) { return entry.second.LeftOut; }));
 						Debug::Log("[NeuralAI] House %d ship let go as too few (TEMP): %s %u at (%d,%d), %d known defenses can fire at it, %d "
-							"buildings asked about: %s (%d,%d) from (%d,%d), unit %u; %.3f ms, frame %d.\n", pHouse->ArrayIndex,
-							pBeachU->Type->ID, pBeachU->UniqueID, shipCell.X, shipCell.Y, static_cast<int>(pThreats->size()), buildingsAsked,
+							"buildings asked about, %d left out with no shot: %s (%d,%d) from (%d,%d), leg to (%d,%d), heading to (%d,%d), "
+							"order %d, %d bad cells, unit %u; %.3f ms, frame %d.\n", pHouse->ArrayIndex, pBeachU->Type->ID,
+							pBeachU->UniqueID, shipCell.X, shipCell.Y, static_cast<int>(pThreats->size()), buildingsAsked, leftOut,
 							goesForBuilding ? pNavalTargetBld->Type->ID : "no building", goalCell.X, goalCell.Y, firingCell.X, firingCell.Y,
-							pickedPreyID, pickMs, pickFrame);
+							legCell.X, legCell.Y, headingCell.X, headingCell.Y, pTries ? pTries->Orders : 0,
+							pTries ? static_cast<int>(pTries->BadCells.size()) : 0, pickedPreyID, pickMs, pickFrame);
 					}
 				}
 

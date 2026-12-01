@@ -1659,16 +1659,18 @@ namespace
 		return threats;
 	}
 
-	// Whether one of them reaches a place. From its centre: from its corner cell, as
-	// IsCellInKnownEnemyDefenseReach measures, one of 2x2 cells falls up to 1.4 cells short.
-	bool IsInShipThreatReach(const CoordStruct& at, const std::vector<NeuralShipThreat>& threats)
+	// Whether one of them reaches a place, or falls short of it by less than marginLeptons. From its
+	// centre: from its corner cell, as IsCellInKnownEnemyDefenseReach measures, one of 2x2 cells falls up
+	// to 1.4 cells short.
+	bool IsInShipThreatReach(const CoordStruct& at, const std::vector<NeuralShipThreat>& threats, int marginLeptons = 0)
 	{
-		return std::any_of(threats.begin(), threats.end(), [&at](const NeuralShipThreat& threat)
+		return std::any_of(threats.begin(), threats.end(), [&at, marginLeptons](const NeuralShipThreat& threat)
 		{
 			const long long dx = at.X - threat.Center.X;
 			const long long dy = at.Y - threat.Center.Y;
+			const long long reach = threat.Reach + marginLeptons;
 
-			return dx * dx + dy * dy <= static_cast<long long>(threat.Reach) * threat.Reach;
+			return dx * dx + dy * dy <= reach * reach;
 		});
 	}
 

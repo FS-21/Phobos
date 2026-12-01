@@ -285,6 +285,20 @@ namespace
 		int Frame { 0 };
 	};
 
+	// How a ship let go as too few (IsShipLetGoAsTooFew) goes to fire at one building: the cell it is to fire from,
+	// kept while it can be used, where the ship was when last sent there, the cells that were no good and its orders
+	// so far, legs too. After too many of either (ShipFiringCells, ShipFiringOrders) the building is left out. It is
+	// all forgotten ShipFiringForgetFrames after Frame, its last change.
+	struct NeuralFiringTries
+	{
+		CellStruct Cell { CellStruct::Empty };
+		CellStruct From { CellStruct::Empty };
+		std::vector<CellStruct> BadCells {};
+		int Orders { 0 };
+		bool LeftOut { false };
+		int Frame { 0 };
+	};
+
 	// The last target pick of an idle warship of ours (NavalPreyPickFrames): when, whether it found a target, and the
 	// UniqueID of the enemy unit it went for (0 none).
 	struct NeuralNavalPick
@@ -292,6 +306,10 @@ namespace
 		int Frame { 0 };
 		bool HadTarget { false };
 		DWORD PreyID { 0 };
+		// Only for a ship let go as too few: the building this pick sent it to a cell to fire at (0 none), and
+		// its tries at each building.
+		DWORD FiringTarget { 0 };
+		std::map<DWORD, NeuralFiringTries> FiringTries {};
 	};
 
 	// Where a wave sent a unit, the ground zone of that cell and when (KeptWaveGoal).
@@ -4638,6 +4656,12 @@ namespace
 	constexpr int NavalPreyPickFrames = 90;
 	constexpr int NavalPickLogLines = 40;
 	constexpr int ShipLetGoLogLines = 80;
+	// A ship let go as too few goes to fire at a building only to a cell this much farther than a known
+	// defense reaches: it can stop off the cell's centre. The limits of its tries: NeuralFiringTries.
+	constexpr int ShipThreatMarginLeptons = 256;
+	constexpr size_t ShipFiringCells = 3;
+	constexpr int ShipFiringOrders = 20;
+	constexpr int ShipFiringForgetFrames = 1800;
 	// Naval sweep: with no target found by the pick and no shot of a warship of ours for NavalSweepIdleFrames, and at least
 	// NavalSweepMinShips idle warships with nothing in reach, up to NavalSweepShips of them at a time look at the places of
 	// a NavalSweepStepCells grid over their sea, NavalSweepTripFrames at most for each trip, NavalSweepLogLines lines a match.
