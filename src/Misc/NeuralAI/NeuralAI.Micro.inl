@@ -14805,9 +14805,9 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// A building counts only when water of the ship's own sea lies within the reach of its land gun
 		// against it (otherReach for a ship without one): coarse probes for any water within 6 cells sent
 		// guns of 5 cells at buildings they never hit, the ships parked at the nearest water for good
-		// (match #9846).
+		// (match #9846). isAllowed is asked last, only about one that would be among the best four.
 		auto findCoastalNavalBombardmentTarget
-			= [pHouse](UnitClass* pShip, const WeaponTypeClass* pLandGun, int otherReach) -> BuildingClass*
+			= [pHouse](UnitClass* pShip, const WeaponTypeClass* pLandGun, int otherReach, auto const& isAllowed) -> BuildingClass*
 		{
 			struct NavalCand
 			{
@@ -14862,6 +14862,9 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 				const int sc = prio - (distCells * 2);
 
+				if (sc > topCands[3].Score && !isAllowed(pEB))
+					continue;
+
 				for (int k = 0; k < 4; ++k)
 				{
 					if (sc > topCands[k].Score)
@@ -14893,9 +14896,10 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// nearest the ship; nullptr when there is none.
 		// minLeptons: the minimum range of the weapon that fires; the cell keeps one cell more off the
 		// target (match #11450: a missile ship with a minimum range of 8 cells was sent closer, where it
-		// cannot fire).
+		// cannot fire). pThreats: no cell that one of these defenses reaches (nullptr for none to ask).
 		auto findOffshoreFiringWaterCell
-			= [](UnitClass* pShip, BuildingClass* pTarget, int reachLeptons, int minLeptons) -> CellClass*
+			= [](UnitClass* pShip, BuildingClass* pTarget, int reachLeptons, int minLeptons,
+				const std::vector<NeuralShipThreat>* pThreats) -> CellClass*
 		{
 			const MovementZone shipMZ = pShip->Type->MovementZone;
 			const int shipZone = ObjectZone(pShip, shipMZ);
@@ -14910,6 +14914,9 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 			auto const firesFrom = [&](const CellStruct& c, CellClass* pWC)
 			{
+				if (pThreats && IsInShipThreatReach(CellClass::Cell2Coord(c), *pThreats))
+					return false;
+
 				if (!pWC || MapClass::Instance.GetMovementZoneType(c, shipMZ, false) != shipZone
 					|| !pWC->IsClearToMove(pShip->Type->SpeedType, true, true, -1, shipMZ, -1, false))
 				{
@@ -15154,6 +15161,10 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 		std::vector<PendingPush> pendingPushes;
 
+		// The known defenses that can fire at each type of ship, for those let go as too few only. By key
+		// alone, never gone through.
+		std::unordered_map<const UnitTypeClass*, std::vector<NeuralShipThreat>> shipThreats;
+
 		for (auto const pBeachU : idleCombatUnits)
 		{
 			if (!pBeachU || !pBeachU->Type || IsAmphibiousOrAirTransport(pBeachU->Type)
@@ -15258,11 +15269,53 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				int buildingScore = INT_MIN;
 				int otherReach = 0;
 
+				// One of the heavy ships let go as too few shells no building from where a known defense
+				// reaches it, neither from where it is nor from an offshore cell (user, 2026-12-01: «Sí, todas»).
+				// It may still attack ships and other units. With no such defense known, and for any other ship,
+				// nothing is asked: nullptr. On its way on an attack-move, the engine can still pick a target by
+				// itself, from a place nothing was asked about.
+				const std::vector<NeuralShipThreat>* pThreats = nullptr;
+				int buildingsAsked = 0;
+				CellStruct firingCell = CellStruct::Empty;
+				LARGE_INTEGER pickStart {};
+
+				if (pLandSiegeWpn && IsShipLetGoAsTooFew(pHouse, pBeachU->UniqueID))
+				{
+					QueryPerformanceCounter(&pickStart);
+					auto const [itThreats, isNewType] = shipThreats.try_emplace(pBeachU->Type);
+
+					if (isNewType)
+						itThreats->second = KnownDefensesAgainstShip(pHouse, pBeachU->Type);
+
+					if (!itThreats->second.empty())
+						pThreats = &itThreats->second;
+				}
+
+				// The engine's own reach test: it can fire from where it is.
+				auto const firesFromHere = [&](BuildingClass* pBld)
+				{
+					return pBeachU->IsCloseEnoughToAttack(pBld) && !(pThreats && IsInShipThreatReach(pBeachU->GetCoords(), *pThreats));
+				};
+
+				auto const offshoreCellFor = [&](BuildingClass* pBld)
+				{
+					return findOffshoreFiringWaterCell(pBeachU, pBld, pLandGun ? WeaponReachAgainst(pLandGun, pBld->Type) : otherReach,
+						pLandGun ? pLandGun->MinimumRange : pLandSiegeWpn->MinimumRange, pThreats);
+				};
+
 				if (pLandSiegeWpn)
 				{
 					otherReach = std::max(static_cast<int>(pLandSiegeWpn->Range),
 						isCarrierSpawner ? (NavalSpawnerReachCells * Unsorted::LeptonsPerCell) : 1536);
-					pNavalTargetBld = findCoastalNavalBombardmentTarget(pBeachU, pLandGun, otherReach);
+					pNavalTargetBld = findCoastalNavalBombardmentTarget(pBeachU, pLandGun, otherReach, [&](BuildingClass* pBld)
+					{
+						if (!pThreats)
+							return true;
+
+						++buildingsAsked;
+
+						return firesFromHere(pBld) || offshoreCellFor(pBld) != nullptr;
+					});
 
 					if (pNavalTargetBld)
 					{
@@ -15275,23 +15328,23 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 				auto const orderBuilding = [&]() -> bool
 				{
-					// The engine's own reach test: the attack order only when it can fire from here.
-					if (pBeachU->IsCloseEnoughToAttack(pNavalTargetBld))
+					// The attack order only when it can fire from here.
+					if (firesFromHere(pNavalTargetBld))
 					{
 						pBeachU->ClearMegaMissionData();
 						pBeachU->SetTarget(pNavalTargetBld);
 						pBeachU->QueueMission(Mission::Attack, true);
 						navalAtBuilding++;
+						firingCell = pBeachU->GetMapCoords();
 
 						return true;
 					}
 
-					if (CellClass* pOffshoreFireCell = findOffshoreFiringWaterCell(pBeachU, pNavalTargetBld,
-						pLandGun ? WeaponReachAgainst(pLandGun, pNavalTargetBld->Type) : otherReach,
-						pLandGun ? pLandGun->MinimumRange : pLandSiegeWpn->MinimumRange))
+					if (CellClass* pOffshoreFireCell = offshoreCellFor(pNavalTargetBld))
 					{
 						OrderFootToAttackMove(pBeachU, pOffshoreFireCell);
 						navalAtBuilding++;
+						firingCell = pOffshoreFireCell->MapCoords;
 
 						return true;
 					}
@@ -15353,6 +15406,32 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 					hasTarget = orderBuilding();
 
 				lastPick = { pickFrame, hasTarget, pickedPreyID };
+
+				// TEMP diagnostic: what those ships got, from where, and how long the pick took.
+				if (pThreats)
+				{
+					static int shipLetGoLogSerial = -1;
+					static int shipLetGoLogLines = 0;
+					const double pickMs = ElapsedMs(pickStart);
+
+					if (shipLetGoLogSerial != NeuralMatchSerial)
+					{
+						shipLetGoLogSerial = NeuralMatchSerial;
+						shipLetGoLogLines = 0;
+					}
+
+					if (shipLetGoLogLines++ < ShipLetGoLogLines)
+					{
+						const bool goesForBuilding = firingCell != CellStruct::Empty;
+						const CellStruct shipCell = pBeachU->GetMapCoords();
+						const CellStruct goalCell = goesForBuilding ? pNavalTargetBld->GetMapCoords() : CellStruct::Empty;
+						Debug::Log("[NeuralAI] House %d ship let go as too few (TEMP): %s %u at (%d,%d), %d known defenses can fire at it, %d "
+							"buildings asked about: %s (%d,%d) from (%d,%d), unit %u; %.3f ms, frame %d.\n", pHouse->ArrayIndex,
+							pBeachU->Type->ID, pBeachU->UniqueID, shipCell.X, shipCell.Y, static_cast<int>(pThreats->size()), buildingsAsked,
+							goesForBuilding ? pNavalTargetBld->Type->ID : "no building", goalCell.X, goalCell.Y, firingCell.X, firingCell.Y,
+							pickedPreyID, pickMs, pickFrame);
+					}
+				}
 
 				if (hasTarget)
 				{
