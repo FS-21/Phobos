@@ -1,7 +1,8 @@
 // NeuralAI.TransportLog.inl: TEMP diagnostic (transport design, commit T1, 2026-12-01). Before any new
 // rule for the transports is written, it measures what they would change: how long the members of the
 // transport operations go without a seat, how many transports the rule of today and the new ones
-// want, the carriers no operation takes, what the armed carriers do, what gives and takes away the
+// want, the rides that MCVs look for out of the operations and why they have none, the carriers no
+// operation takes, what the armed carriers do, what gives and takes away the
 // destination of the units that keep to one spot, and where the carryalls leave the deployers.
 // It only reads the game and the state of the AI, and no decision reads what it keeps. It takes no
 // random numbers, calls nothing that keeps or drops an answer (GetOpCarrier, HasNoManualEnter,
@@ -39,6 +40,7 @@ namespace
 	constexpr int TransportLogSpotLines = 80;
 	constexpr int TransportLogSpotUnitLines = 10;
 	constexpr int TransportLogAirliftLines = 60;
+	constexpr int TransportLogSearchLines = 60;
 	constexpr int TransportLogTypeLines = 150;
 	constexpr size_t TransportLogListChars = 1200;
 
@@ -341,6 +343,76 @@ namespace
 		int AwayFromSite { 0 };
 	};
 
+	// How the search of an MCV for a ride ended (Open: it has not). LandField and LandUnpack: by the rule of
+	// land before islands (IslandMcvWaitFrames).
+	enum class TransportLogSearchEnd : uint8_t
+	{
+		Boarded,
+		Airlifted,
+		Operation,
+		LandField,
+		LandUnpack,
+		Unpacked,
+		Other,
+		Lost,
+		Taken,
+		Open
+	};
+
+	constexpr const char* TransportLogSearchEndNames[] = { "boarded a transport", "lifted by a carryall", "joined an operation",
+		"land rule, to a field", "land rule, unpacked", "unpacked by another rule", "another reason", "lost", "new owner" };
+	constexpr size_t TransportLogSearchEnds = 9;
+
+	// Waits without a ride that count apart, and the reasons of the criterion, in its order.
+	constexpr std::array<int, 3> TransportLogSearchMarks { 900, 1800, 2250 };
+	constexpr int TransportLogSearchDecides = 1800;
+	constexpr const char* TransportLogReasonNames[] = { "no transport can carry it there", "all of them in operations",
+		"the loader looks after another deployer", "the troops go first", "one is reserved but not there", "other or not known" };
+	constexpr size_t TransportLogReasons = 6;
+	constexpr size_t TransportLogReasonUnknown = 5;
+
+	// A search of a yard MCV for a ride to an island: from when its wait (IslandMcvWaits, as WaitSince) is
+	// first seen refreshed, or from when it wants the island again after a ride. NoRide: the frames that the
+	// looks found no ride under way (IsIslandMcvRideUnderWay). LastFrame: the last look that found the wait
+	// refreshed. FreeTurns: the AI ticks with no ride and a transport that could carry it out of the
+	// operations; TroopTurns: of those, the ones when the loader let the troops go first.
+	struct TransportLogSearch
+	{
+		int WaitSince { -1 };
+		int Since { -1 };
+		int LastFrame { -1 };
+		const char* TypeId { "" };
+		const BuildingTypeClass* Building { nullptr };
+		CellStruct Cell { CellStruct::Empty };
+		bool Ride { false };
+		int NoRide { 0 };
+		std::array<bool, 3> Reached {};
+		int FreeTurns { 0 };
+		int TroopTurns { 0 };
+		bool Over { false };
+		bool Seen { false };
+	};
+
+	// Searches: how many, how many reached each mark, and the waits without a ride and in all.
+	struct TransportLogSearchTotals
+	{
+		int Searches { 0 };
+		std::array<int, 3> Reached {};
+		TransportLogSteps NoRide {};
+		TransportLogSteps All {};
+	};
+
+	// What the ferry loader did in its last tick: the deployer it looks after, the island goal, the
+	// transports it gave to the troops before that deployer, and the one it reserved for the deployer.
+	struct TransportLogLoader
+	{
+		int Frame { -1 };
+		DWORD Deployer { 0 };
+		CellStruct Goal { CellStruct::Empty };
+		std::vector<DWORD> TroopsFirst {};
+		DWORD Reserved { 0 };
+	};
+
 	struct TransportLogHouse
 	{
 		int MatchSerial { -1 };
@@ -386,6 +458,24 @@ namespace
 		std::unordered_map<DWORD, TransportLogSpot> Spots {};
 		int SpotUnits { 0 };
 		std::map<std::string, int> SpotChanges {};
+		// By MCV. SearchesBegun counts every search, also those still open.
+		std::map<DWORD, TransportLogSearch> Searches {};
+		int SearchesBegun { 0 };
+		std::array<TransportLogSearchTotals, TransportLogSearchEnds> SearchEnds {};
+		// Why those that reached each mark had no ride then. SearchBusy: the transports in operations of the
+		// searches with the second reason at 1800 frames, by client (waves, economy, others).
+		std::array<std::array<int, TransportLogReasons>, 3> SearchReasons {};
+		std::array<int, 3> SearchBusy {};
+		// FreeTurns and TroopTurns of all the searches, and of those that reached 1800 frames, until then,
+		// with how many of these had such turns at all. UnseenTurns: turns with no ride and no loader seen.
+		int FreeTurns { 0 };
+		int TroopTurns { 0 };
+		int FreeTurnsMark { 0 };
+		int TroopTurnsMark { 0 };
+		int SearchesTroops { 0 };
+		int UnseenTurns { 0 };
+		int SearchLines { 0 };
+		TransportLogLoader Loader {};
 		// By carryall.
 		std::map<DWORD, TransportLogAirlift> Airlifts {};
 		TransportLogAirlifts AirliftTotals {};
@@ -703,8 +793,10 @@ namespace
 		return zone >= 0 && zone == OpCellGroundZone(entry.Target, false);
 	}
 
-	// How an MCV or another deployer that is gone ended.
-	TransportLogOutcome EndOfTransportLogDeployer(HouseClass* pHouse, DWORD uid, const TransportLogMember& entry)
+	// How an MCV or another deployer that is gone ended. Building: what it deploys into; cell: where it was
+	// last seen.
+	TransportLogOutcome EndOfTransportLogDeployer(HouseClass* pHouse, DWORD uid, const BuildingTypeClass* pBuilding,
+		const CellStruct& cell)
 	{
 		for (auto const pUnit : UnitClass::Array)
 		{
@@ -719,8 +811,8 @@ namespace
 
 		for (auto const pBld : pHouse->Buildings)
 		{
-			if (pBld && pBld->IsAlive && !pBld->InLimbo && pBld->Type && pBld->Type == entry.Building && pBld->UniqueID > uid
-				&& pBld->GetMapCoords().DistanceFrom(entry.Cell) <= TransportLogUnpackCells)
+			if (pBld && pBld->IsAlive && !pBld->InLimbo && pBld->Type && pBld->Type == pBuilding && pBld->UniqueID > uid
+				&& pBld->GetMapCoords().DistanceFrom(cell) <= TransportLogUnpackCells)
 			{
 				return TransportLogOutcome::Unpacked;
 			}
@@ -881,7 +973,8 @@ namespace
 
 			if (!pFoot)
 			{
-				FinishTransportLogMember(pHouse, log, it->first, entry, deployer ? EndOfTransportLogDeployer(pHouse, it->first, entry)
+				FinishTransportLogMember(pHouse, log, it->first, entry, deployer
+					? EndOfTransportLogDeployer(pHouse, it->first, entry.Building, entry.Cell)
 					: (leaves ? TransportLogOutcome::Lost : TransportLogOutcome::LetGo));
 				it = log.Members.erase(it);
 			}
@@ -1762,6 +1855,382 @@ namespace
 		}
 	}
 
+	// The ferry loader chose its deployer (Micro). Its steps of this tick come after.
+	void NoteTransportLogLoader(HouseClass* pHouse, const UnitClass* pDeployer, const CellClass* pGoal)
+	{
+		auto const pLog = GetTransportLog(pHouse);
+
+		if (!pLog)
+			return;
+
+		pLog->Loader = TransportLogLoader {};
+		pLog->Loader.Frame = Unsorted::CurrentFrame;
+		pLog->Loader.Deployer = pDeployer ? pDeployer->UniqueID : 0;
+		pLog->Loader.Goal = pGoal ? pGoal->MapCoords : CellStruct::Empty;
+	}
+
+	// A transport came to the step that reserves one for the deployer (Micro).
+	void NoteTransportLogLoaderStep(HouseClass* pHouse, const UnitClass* pTransport, bool troopsFirst, bool reserved)
+	{
+		auto const pLog = GetTransportLog(pHouse);
+
+		if (!pLog || !pTransport || pLog->Loader.Frame != Unsorted::CurrentFrame)
+			return;
+
+		if (troopsFirst)
+			pLog->Loader.TroopsFirst.push_back(pTransport->UniqueID);
+
+		if (reserved)
+			pLog->Loader.Reserved = pTransport->UniqueID;
+	}
+
+	// The transports of the house that could take an MCV to the island goal: one with the seats and the size
+	// for it, of the kinds the ferry loader takes, or a carryall that can lift it. Each comes to it and
+	// makes the crossing by its zones (CanTransportTypeLink), whatever it does now. Busy: those in
+	// operations, by client (waves, economy, others); Outside: the rest.
+	struct TransportLogRides
+	{
+		int Able { 0 };
+		std::vector<DWORD> Outside {};
+		std::array<int, 3> Busy {};
+	};
+
+	TransportLogRides FindTransportLogRides(HouseClass* pHouse, UnitClass* pMcv, const CellStruct& goal)
+	{
+		TransportLogRides rides {};
+		auto const& macro = GetMacroState(pHouse);
+		const CellStruct from = pMcv->GetMapCoords();
+		const int size = std::max(1, static_cast<int>(pMcv->Type->TechnoTypeClass::Size));
+
+		auto const note = [&](FootClass* pFoot)
+		{
+			if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->Health <= 0 || pFoot->InLimbo || pFoot == pMcv)
+				return;
+
+			auto const pType = pFoot->GetTechnoType();
+
+			if (!pType)
+				return;
+
+			const bool lifts = TransportLogTypeOf(pType).Carryall && CarryallTypeCanLiftType(pType, pMcv->Type);
+			const bool seats = pFoot->WhatAmI() == AbstractType::Unit && IsAmphibiousOrAirTransport(pType)
+				&& size <= static_cast<int>(pType->SizeLimit) && size <= pType->Passengers;
+
+			if ((!lifts && !seats) || !CanTransportTypeLink(pType, pFoot->GetMapCoords(), from) || !CanTransportTypeLink(pType, from, goal))
+				return;
+
+			rides.Able++;
+			auto const itOp = macro.TransportOpOf.find(pFoot->UniqueID);
+
+			if (itOp == macro.TransportOpOf.end())
+			{
+				rides.Outside.push_back(pFoot->UniqueID);
+				return;
+			}
+
+			size_t client = 2;
+
+			for (auto const& op : macro.TransportOps)
+			{
+				if (op.Id == itOp->second && !op.Over)
+				{
+					client = op.Client == NeuralOpClient::Wave ? 0 : (op.Client == NeuralOpClient::Economy ? 1 : 2);
+					break;
+				}
+			}
+
+			rides.Busy[client]++;
+		};
+
+		for (auto const pUnit : UnitClass::Array)
+			note(pUnit);
+
+		for (auto const pAir : AircraftClass::Array)
+			note(pAir);
+
+		return rides;
+	}
+
+	// Adds the time up to a frame to a search, as its last look found it. A longer gap than the rule
+	// allows (IslandMcvWaitGapFrames) does not count.
+	void AddTransportLogSearchTime(TransportLogSearch& search, int until)
+	{
+		const int frames = until - search.LastFrame;
+
+		if (frames < 0 || frames > IslandMcvWaitGapFrames)
+			return;
+
+		search.NoRide += search.Ride ? 0 : frames;
+		search.LastFrame = until;
+	}
+
+	// The marks a search has reached, each once, with its reason. True when it has just reached 1800 frames.
+	bool MarkTransportLogSearch(TransportLogHouse& log, TransportLogSearch& search, size_t reason)
+	{
+		bool decides = false;
+
+		for (size_t i = 0; i < TransportLogSearchMarks.size(); ++i)
+		{
+			if (search.Reached[i] || search.NoRide < TransportLogSearchMarks[i])
+				continue;
+
+			search.Reached[i] = true;
+			log.SearchReasons[i][reason]++;
+
+			if (TransportLogSearchMarks[i] != TransportLogSearchDecides)
+				continue;
+
+			decides = true;
+			log.FreeTurnsMark += search.FreeTurns;
+			log.TroopTurnsMark += search.TroopTurns;
+			log.SearchesTroops += search.TroopTurns > 0 ? 1 : 0;
+		}
+
+		return decides;
+	}
+
+	void AddTransportLogSearch(TransportLogSearchTotals& totals, const TransportLogSearch& search)
+	{
+		totals.Searches++;
+
+		for (size_t i = 0; i < search.Reached.size(); ++i)
+			totals.Reached[i] += search.Reached[i] ? 1 : 0;
+
+		AddTransportLogStep(totals.NoRide, search.NoRide);
+		AddTransportLogStep(totals.All, search.LastFrame - search.Since);
+	}
+
+	void EndTransportLogSearch(TransportLogHouse& log, TransportLogSearch& search, TransportLogSearchEnd end)
+	{
+		AddTransportLogSearchTime(search, Unsorted::CurrentFrame);
+		MarkTransportLogSearch(log, search, TransportLogReasonUnknown);
+		AddTransportLogSearch(log.SearchEnds[static_cast<size_t>(end)], search);
+		search.Over = true;
+	}
+
+	// Whether the rule of land before islands unpacked an MCV where it waited since its last look: it notes
+	// the cell in the tick it gives the order.
+	bool HasTransportLogLandUnpacked(HouseClass* pHouse, const CellStruct& cell, int since)
+	{
+		auto const& yards = GetMacroState(pHouse).IslandWaitYards;
+
+		return std::any_of(yards.begin(), yards.end(), [&cell, since](const std::pair<CellStruct, int>& yard)
+			{ return yard.second >= since && yard.first.DistanceFrom(cell) <= TransportLogSpotCells; });
+	}
+
+	// How the search of an MCV that is still ours ended. The rule takes the wait away in the tick it
+	// unpacks it or it no longer wants the island, so its absence tells no more than that.
+	TransportLogSearchEnd HowTransportLogSearchEnds(HouseClass* pHouse, const UnitClass* pUnit, const TransportLogSearch& search,
+		const NeuralIslandMcvWait* pWait)
+	{
+		if (IsInTransportOp(pHouse, pUnit->UniqueID))
+			return TransportLogSearchEnd::Operation;
+
+		if (pUnit->IsOnCarryall || abstract_cast<AircraftClass*>(pUnit->Transporter))
+			return TransportLogSearchEnd::Airlifted;
+
+		if (pUnit->Transporter)
+			return TransportLogSearchEnd::Boarded;
+
+		if (pUnit->InLimbo)
+			return TransportLogSearchEnd::Other;
+
+		if (pWait && pWait->SinceFrame == search.WaitSince)
+		{
+			if (pWait->Released)
+				return pWait->LandField != CellStruct::Empty ? TransportLogSearchEnd::LandField : TransportLogSearchEnd::LandUnpack;
+
+			return Unsorted::CurrentFrame - pWait->SeenFrame > IslandMcvWaitGapFrames ? TransportLogSearchEnd::Other
+				: TransportLogSearchEnd::Open;
+		}
+
+		if (HasTransportLogLandUnpacked(pHouse, pUnit->GetMapCoords(), search.LastFrame))
+			return TransportLogSearchEnd::LandUnpack;
+
+		if (pUnit->IsDeploying || pUnit->CurrentMission == Mission::Unload || pUnit->QueuedMission == Mission::Unload)
+			return TransportLogSearchEnd::Unpacked;
+
+		return TransportLogSearchEnd::Other;
+	}
+
+	// The search goes on with no ride now: whether a transport out of the operations could take it, and why
+	// it has none (the first reason that holds, in the order of the criterion). What the loader did counts
+	// only from this tick. A ride under way leaves the reason unknown.
+	void FollowTransportLogSearch(HouseClass* pHouse, TransportLogHouse& log, UnitClass* pUnit, TransportLogSearch& search)
+	{
+		const int now = Unsorted::CurrentFrame;
+		auto const& loader = log.Loader;
+		size_t reason = TransportLogReasonUnknown;
+		TransportLogRides rides {};
+		bool troopsFirst = false;
+		search.Ride = IsIslandMcvRideUnderWay(pHouse, pUnit);
+
+		if (!search.Ride)
+		{
+			if (loader.Frame != now || loader.Goal == CellStruct::Empty)
+			{
+				log.UnseenTurns++;
+			}
+			else
+			{
+				const bool chosen = loader.Deployer == pUnit->UniqueID;
+				rides = FindTransportLogRides(pHouse, pUnit, loader.Goal);
+				troopsFirst = chosen && std::any_of(rides.Outside.begin(), rides.Outside.end(), [&loader](DWORD uid)
+					{ return std::find(loader.TroopsFirst.begin(), loader.TroopsFirst.end(), uid) != loader.TroopsFirst.end(); });
+
+				if (!rides.Outside.empty())
+				{
+					search.FreeTurns++;
+					log.FreeTurns++;
+					search.TroopTurns += troopsFirst ? 1 : 0;
+					log.TroopTurns += troopsFirst ? 1 : 0;
+				}
+
+				if (rides.Able == 0)
+					reason = 0;
+				else if (rides.Outside.empty())
+					reason = 1;
+				else if (!chosen && loader.Deployer != 0)
+					reason = 2;
+				else if (troopsFirst)
+					reason = 3;
+				else if (chosen && loader.Reserved != 0)
+					reason = 4;
+			}
+		}
+
+		if (!MarkTransportLogSearch(log, search, reason))
+			return;
+
+		if (reason == 1)
+		{
+			for (size_t i = 0; i < log.SearchBusy.size(); ++i)
+				log.SearchBusy[i] += rides.Busy[i];
+		}
+
+		if (log.SearchLines >= TransportLogSearchLines)
+			return;
+
+		log.SearchLines++;
+		Debug::Log("[NeuralAI] House %d transport log (TEMP) search: %s %u at (%d,%d) wants an island for %d frames, %d without a ride (one "
+			"under way now %d); why: %s; %d transports could carry it, %d out of the operations, in them %d of waves, %d of the "
+			"economy, %d others; the loader seen in this tick %d, goal (%d,%d), looks after %u, reserved %u, troops first %d; turns "
+			"with one out of the operations %d, with the troops first %d, frame %d.\n", pHouse->ArrayIndex, search.TypeId,
+			pUnit->UniqueID, search.Cell.X, search.Cell.Y, now - search.Since, search.NoRide, search.Ride ? 1 : 0,
+			TransportLogReasonNames[reason], rides.Able, static_cast<int>(rides.Outside.size()), rides.Busy[0], rides.Busy[1],
+			rides.Busy[2], loader.Frame == now ? 1 : 0, loader.Goal.X, loader.Goal.Y, loader.Deployer, loader.Reserved,
+			troopsFirst ? 1 : 0, search.FreeTurns, search.TroopTurns, now);
+	}
+
+	// Follows the waits of the yard MCVs for a ride to an island (IslandMcvWaits, only found by key: an
+	// entry may stay for long with no MCV behind it). A wait that begins again (SinceFrame) or is not refreshed
+	// for IslandMcvWaitGapFrames ends its search. So does a ride: one after it that wants the island
+	// again is another search, though the rule may go on with the same wait. The last look when the match
+	// is over only ends searches: it is no AI tick.
+	void FollowTransportLogSearches(HouseClass* pHouse, TransportLogHouse& log, bool matchOver)
+	{
+		auto const& waits = GetMacroState(pHouse).IslandMcvWaits;
+		const int now = Unsorted::CurrentFrame;
+
+		if (waits.empty() && log.Searches.empty())
+			return;
+
+		for (auto& [uid, search] : log.Searches)
+			search.Seen = false;
+
+		for (auto const pUnit : UnitClass::Array)
+		{
+			if (!pUnit || pUnit->Owner != pHouse || !pUnit->IsAlive || pUnit->Health <= 0 || !pUnit->Type)
+				continue;
+
+			auto const itWait = waits.find(pUnit->UniqueID);
+			auto itSearch = log.Searches.find(pUnit->UniqueID);
+			const NeuralIslandMcvWait* const pWait = itWait != waits.end() ? &itWait->second : nullptr;
+
+			if (itSearch != log.Searches.end())
+			{
+				auto& search = itSearch->second;
+				search.Seen = true;
+
+				if (!search.Over)
+				{
+					const TransportLogSearchEnd end = HowTransportLogSearchEnds(pHouse, pUnit, search, pWait);
+
+					if (end != TransportLogSearchEnd::Open)
+						EndTransportLogSearch(log, search, end);
+				}
+
+				if (!pWait || pWait->SinceFrame != search.WaitSince)
+				{
+					log.Searches.erase(itSearch);
+					itSearch = log.Searches.end();
+				}
+			}
+
+			// Only with a wait that the rule has refreshed in this tick.
+			if (matchOver || !pWait || pWait->SeenFrame != now)
+				continue;
+
+			if (itSearch == log.Searches.end() || itSearch->second.Over)
+			{
+				if (pWait->Released || pUnit->InLimbo || pUnit->Transporter || pUnit->IsOnCarryall
+					|| IsInTransportOp(pHouse, pUnit->UniqueID))
+				{
+					continue;
+				}
+
+				TransportLogSearch search {};
+				search.WaitSince = pWait->SinceFrame;
+				search.Since = now;
+				search.LastFrame = now;
+				search.TypeId = pUnit->Type->ID;
+				search.Building = pUnit->Type->DeploysInto;
+				search.Seen = true;
+				itSearch = log.Searches.insert_or_assign(pUnit->UniqueID, search).first;
+				log.SearchesBegun++;
+			}
+
+			auto& search = itSearch->second;
+			AddTransportLogSearchTime(search, now);
+			search.Cell = pUnit->GetMapCoords();
+			FollowTransportLogSearch(pHouse, log, pUnit, search);
+		}
+
+		// The MCVs that are no longer ours.
+		for (auto it = log.Searches.begin(); it != log.Searches.end();)
+		{
+			auto& search = it->second;
+
+			if (search.Seen)
+			{
+				++it;
+				continue;
+			}
+
+			if (!search.Over)
+			{
+				auto end = TransportLogSearchEnd::Lost;
+
+				switch (EndOfTransportLogDeployer(pHouse, it->first, search.Building, search.Cell))
+				{
+				case TransportLogOutcome::Taken:
+					end = TransportLogSearchEnd::Taken;
+					break;
+				case TransportLogOutcome::Unpacked:
+					end = HasTransportLogLandUnpacked(pHouse, search.Cell, search.LastFrame) ? TransportLogSearchEnd::LandUnpack
+						: TransportLogSearchEnd::Unpacked;
+					break;
+				default:
+					break;
+				}
+
+				EndTransportLogSearch(log, search, end);
+			}
+
+			it = log.Searches.erase(it);
+		}
+	}
+
 	std::string DescribeTransportLogWaits(std::vector<int> waits)
 	{
 		if (waits.empty())
@@ -1958,6 +2427,50 @@ namespace
 				"then:%s frame %d.\n", house, log.SpotUnits, listOf(log.SpotChanges).c_str(), now);
 		}
 
+		// Always: a house with no such line has no totals at all.
+		{
+			auto const tell = [house, now](const char* how, const TransportLogSearchTotals& totals)
+			{
+				if (totals.Searches == 0)
+					return;
+
+				Debug::Log("[NeuralAI] House %d transport log (TEMP) searches of MCVs, %s: %d; %d waited 900 frames or more without a ride, "
+					"%d 1800, %d 2250; in steps of 450 frames (step:searches), without a ride%s; in all%s; frame %d.\n", house, how,
+					totals.Searches, totals.Reached[0], totals.Reached[1], totals.Reached[2],
+					DescribeTransportLogSteps(totals.NoRide).c_str(), DescribeTransportLogSteps(totals.All).c_str(), now);
+			};
+
+			TransportLogSearchTotals notOver {};
+
+			for (auto const& [uid, search] : log.Searches)
+			{
+				if (!search.Over)
+					AddTransportLogSearch(notOver, search);
+			}
+
+			for (size_t i = 0; i < log.SearchEnds.size(); ++i)
+				tell(TransportLogSearchEndNames[i], log.SearchEnds[i]);
+
+			tell("not over, at least", notOver);
+			std::string reasons;
+
+			for (size_t i = 0; i < log.SearchReasons.size(); ++i)
+			{
+				char item[128];
+				auto const& counts = log.SearchReasons[i];
+				std::snprintf(item, sizeof(item), " at %d: %d, %d, %d, %d, %d, %d;", TransportLogSearchMarks[i], counts[0], counts[1],
+					counts[2], counts[3], counts[4], counts[5]);
+				AddToTransportLogList(reasons, item);
+			}
+
+			Debug::Log("[NeuralAI] House %d transport log (TEMP) searches of MCVs: %d begun, %d not over; why none had a ride when it reached "
+				"each mark (the reasons of the criterion, 1 to 6):%s transports in operations with reason 2 at 1800: %d of waves, %d "
+				"of the economy, %d others; turns with one out of the operations %d, of them with the troops first %d; up to 1800 in "
+				"the searches that reached it: %d and %d (%d searches with any); turns without the loader %d, frame %d.\n", house,
+				log.SearchesBegun, notOver.Searches, reasons.c_str(), log.SearchBusy[0], log.SearchBusy[1], log.SearchBusy[2],
+				log.FreeTurns, log.TroopTurns, log.FreeTurnsMark, log.TroopTurnsMark, log.SearchesTroops, log.UnseenTurns, now);
+		}
+
 		if (auto const& airlifts = log.AirliftTotals; airlifts.Jobs > 0)
 		{
 			Debug::Log("[NeuralAI] House %d transport log (TEMP) airlifts: %d jobs over (%d set down, %d never aboard, %d vehicles gone), %d of "
@@ -1994,6 +2507,7 @@ namespace
 			// The units lost since the last tick of a house out of the match end their waits here.
 			log.Ended = true;
 			FollowTransportLogMembers(pHouse, log);
+			FollowTransportLogSearches(pHouse, log, true);
 			LogTransportLogSummary(pHouse->ArrayIndex, log);
 		}
 	}
@@ -2032,6 +2546,7 @@ namespace
 				FollowTransportLogSpots(this->House, *pLog, true);
 				CountTransportLogSample(this->House, *pLog);
 				FollowTransportLogAirlifts(this->House, *pLog);
+				FollowTransportLogSearches(this->House, *pLog, false);
 
 				if (now - pLog->SummaryFrame >= TransportLogSummaryFrames)
 				{

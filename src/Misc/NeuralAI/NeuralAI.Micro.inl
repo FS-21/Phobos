@@ -99,6 +99,10 @@ namespace
 
 	bool MoveTransportToLoadingCell(HouseClass* pHouse, UnitClass* pTransport, const CellStruct& from, int landZone, bool passengersWaiting);
 
+	// TEMP diagnostic, defined in NeuralAI.TransportLog.inl.
+	void NoteTransportLogLoader(HouseClass* pHouse, const UnitClass* pDeployer, const CellClass* pGoal);
+	void NoteTransportLogLoaderStep(HouseClass* pHouse, const UnitClass* pTransport, bool troopsFirst, bool reserved);
+
 	// The yards island expansion MCVs unfolded while no ride came that still stand (a yard of ours
 	// within 3 cells of the cell, or an entry too new for the yard to be up). Entries never expire by
 	// timer alone while the yard still stands, so Production never forgets the waiting yard and builds
@@ -15787,6 +15791,9 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		}
 	}
 
+	// TEMP diagnostic (transport log): the deployer the ferry loader looks after, and the island goal.
+	NoteTransportLogLoader(pHouse, pHomeExpansionDeployer, pIslandResourceGoalCell);
+
 	InfantryClass* pHomeIslandEngineer = nullptr;
 	if (homeGroundZone >= 0 && pIslandTechGoalCell != nullptr)
 	{
@@ -18566,6 +18573,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				// its pick above).
 				&& pIslandResourceGoalCell != nullptr
 				&& CanTransportTypeLink(pTrans->Type, pHomeExpansionDeployer->GetMapCoords(), pIslandResourceGoalCell->MapCoords));
+			// TEMP diagnostic (transport log): the troops go first here, or this transport is for the deployer.
+			NoteTransportLogLoaderStep(pHouse, pTrans, prioritizeCombatInvasionNow, canCarryHomeDeployer);
 			const int reservedSizeForDeployer
 				= canCarryHomeDeployer ? static_cast<int>(pHomeExpansionDeployer->Type->TechnoTypeClass::Size) : 0;
 
