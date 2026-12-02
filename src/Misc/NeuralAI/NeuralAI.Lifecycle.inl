@@ -1518,10 +1518,22 @@ void NeuralAI::OnScenarioStart()
 	}
 }
 
+namespace
+{
+	// TEMP diagnostic, defined in NeuralAI.TransportLog.inl.
+	void LogTransportLogAtEnd();
+
+	// TEMP diagnostic, defined in NeuralAI.BeachheadLog.inl.
+	void LogBeachheadTotalsAtEnd();
+}
+
 void NeuralAI::OnScenarioEnd(bool playerWon)
 {
 	if (SessionClass::IsCampaign())
 		return;
+
+	LogTransportLogAtEnd();
+	LogBeachheadTotalsAtEnd();
 
 	// The engine can end a match without the headless tick. The trainer ends the game once the telemetry says
 	// that the match is over.

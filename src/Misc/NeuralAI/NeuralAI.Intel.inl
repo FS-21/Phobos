@@ -1151,6 +1151,9 @@ namespace
 	CellStruct CaptureEngineerGoal(HouseClass* pHouse);
 	void NoteCaptureEngineerRouted(HouseClass* pHouse, const TechnoClass* pEngineer, const BuildingClass* pBarracks);
 
+	// TEMP diagnostic (NeuralAI.BeachheadLog.inl).
+	void LogBeachheadTransfer(HouseClass* pHouse, BuildingClass* pNew, AbstractType kind, bool naval);
+
 	// Updates PrimaryFactory for Infantry, Vehicles, and Naval units to the factory
 	// closest & zone-connected to the frontline target. Vehicles leave by the primary war factory:
 	// one closed in by the base (HasFactoryRoadOut) is taken only when none has a road out.
@@ -1258,6 +1261,8 @@ namespace
 
 			if (!pBestFactory || pBestFactory->IsPrimaryFactory)
 				return;
+
+			LogBeachheadTransfer(pHouse, pBestFactory, type, isNaval);
 
 			for (auto const pBld : pHouse->Buildings)
 			{

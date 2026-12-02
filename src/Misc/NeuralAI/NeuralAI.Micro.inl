@@ -99,6 +99,10 @@ namespace
 
 	bool MoveTransportToLoadingCell(HouseClass* pHouse, UnitClass* pTransport, const CellStruct& from, int landZone, bool passengersWaiting);
 
+	// TEMP diagnostic, defined in NeuralAI.TransportLog.inl.
+	void NoteTransportLogLoader(HouseClass* pHouse, const UnitClass* pDeployer, const CellClass* pGoal);
+	void NoteTransportLogLoaderStep(HouseClass* pHouse, const UnitClass* pTransport, bool troopsFirst, bool reserved);
+
 	// The yards island expansion MCVs unfolded while no ride came that still stand (a yard of ours
 	// within 3 cells of the cell, or an entry too new for the yard to be up). Entries never expire by
 	// timer alone while the yard still stands, so Production never forgets the waiting yard and builds
@@ -2754,10 +2758,10 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			if (deployerLog())
 			{
 				Debug::Log("[NeuralAI] House %d deployer not moving: %s %u (%s) at (%d,%d) for %d frames, site (%d,%d) %d cells away, mission %d, "
-					"around it %s, frame %d.\n",
+					"around it %s; %s, frame %d.\n",
 					pHouse->ArrayIndex, pType->ID, pUnit->UniqueID, buildingName, here.X, here.Y, now - order.LastCellFrame,
 					order.Site.X, order.Site.Y, static_cast<int>(siteDist), static_cast<int>(pUnit->CurrentMission),
-					DescribeCellsAround(pUnit, here).c_str(), now);
+					DescribeCellsAround(pUnit, here).c_str(), DescribeDeployerHold(pUnit).c_str(), now);
 			}
 
 			order.FailedSites.push_back(order.Site);
@@ -15787,6 +15791,9 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		}
 	}
 
+	// TEMP diagnostic (transport log): the deployer the ferry loader looks after, and the island goal.
+	NoteTransportLogLoader(pHouse, pHomeExpansionDeployer, pIslandResourceGoalCell);
+
 	InfantryClass* pHomeIslandEngineer = nullptr;
 	if (homeGroundZone >= 0 && pIslandTechGoalCell != nullptr)
 	{
@@ -18566,6 +18573,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				// its pick above).
 				&& pIslandResourceGoalCell != nullptr
 				&& CanTransportTypeLink(pTrans->Type, pHomeExpansionDeployer->GetMapCoords(), pIslandResourceGoalCell->MapCoords));
+			// TEMP diagnostic (transport log): the troops go first here, or this transport is for the deployer.
+			NoteTransportLogLoaderStep(pHouse, pTrans, prioritizeCombatInvasionNow, canCarryHomeDeployer);
 			const int reservedSizeForDeployer
 				= canCarryHomeDeployer ? static_cast<int>(pHomeExpansionDeployer->Type->TechnoTypeClass::Size) : 0;
 

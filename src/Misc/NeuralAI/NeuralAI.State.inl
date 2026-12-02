@@ -4044,6 +4044,48 @@ namespace
 	// stalled deployer and lines a match, all houses together.
 	constexpr int DeployerStallLogLinesEach = 6;
 	constexpr int DeployerStallLogLinesMost = 60;
+	// TEMP diagnostic of the island beachheads (NeuralAI.BeachheadLog.inl; user, 2026-11-30: «Sí, F
+	// completa»; measured before anything changes). Each house is sampled every BeachheadLogFrames, the
+	// first time BeachheadLogHouseGap frames after the house before it. Its state is printed when a
+	// condition changes and every BeachheadLogQuietFrames, which also part the site passes and the ore
+	// lines; the building pick, the deployer types and the gates of the MCV are looked at every
+	// BeachheadLogPickFrames. An income holds after BeachheadLogIncomeSamples samples in a row, and a
+	// group would wait for its pieces for BeachheadLogGatherFrames. A site pass looks at one cell of
+	// every BeachheadLogScanStep in each direction, BeachheadLogScanCells of them an AI tick, for a
+	// square of BeachheadLogRoomCells cells BeachheadLogQuietCells from the known enemy buildings and
+	// BeachheadLogReachMargin out of the reach of the known defenses, with ore within
+	// BeachheadLogOreCells or not. Reaches in cells: the first base, what a yard has near, the land a
+	// naval building belongs to, the factory a vehicle came out of, the vehicle of a packed building
+	// (looked for BeachheadLogPackWaitFrames; BeachheadLogPacksMost followed at once). Then the lines of
+	// each kind a house and match: a summary is seven lines, a change of the conditions one. The four of the
+	// totals come once more at the end of the match, whatever the limit.
+	constexpr int BeachheadLogFrames = 900;
+	constexpr int BeachheadLogHouseGap = 105;
+	constexpr int BeachheadLogQuietFrames = 4500;
+	constexpr int BeachheadLogPickFrames = 450;
+	constexpr int BeachheadLogIncomeSamples = 4;
+	constexpr int BeachheadLogGatherFrames = 5400;
+	constexpr int BeachheadLogScanStep = 4;
+	constexpr int BeachheadLogScanCells = 64;
+	constexpr int BeachheadLogRoomCells = 4;
+	constexpr int BeachheadLogQuietCells = 25;
+	constexpr int BeachheadLogReachMargin = 6;
+	constexpr int BeachheadLogOreCells = 12;
+	constexpr int BeachheadLogHomeCells = 24;
+	constexpr int BeachheadLogYardCells = 18;
+	constexpr int BeachheadLogShoreCells = 22;
+	constexpr int BeachheadLogExitCells = 8;
+	constexpr int BeachheadLogPackCells = 4;
+	constexpr int BeachheadLogPackWaitFrames = 60;
+	constexpr int BeachheadLogPacksMost = 16;
+	constexpr int BeachheadLogUnitLines = 40;
+	constexpr int BeachheadLogEventLines = 40;
+	constexpr int BeachheadLogPlacementLines = 40;
+	constexpr int BeachheadLogPickLines = 30;
+	constexpr int BeachheadLogOreLines = 20;
+	constexpr int BeachheadLogPackLines = 30;
+	constexpr int BeachheadLogSummaryLines = 60;
+	constexpr int BeachheadLogChangeLines = 40;
 	// Reversible buildings in danger (user, 2026-11-21: conservative, with the criteria of the yard): one
 	// attacked with an enemy unit within ReversibleFleeEnemyLeptons (the last yard's rule) packs up when
 	// its health is under ReversibleFleeHealth (the last yard's rule) or falls so fast it would be gone
