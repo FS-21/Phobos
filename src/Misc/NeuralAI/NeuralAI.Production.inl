@@ -524,6 +524,22 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 	// LAN desync test only: house checksum before and after this tick.
 	const NeuralDesyncTraceScope desyncTrace { pHouse };
 
+	// Combat clock of windowed games. They have no headless tick, so `LastCombatFrame` stayed at 0 and every hunt took hidden
+	// ships and cloaked or disguised units as known from frame 5401 on (user, 2026-12-02: «Sí, todas», decision 2). Counted
+	// here, in the synchronized logic and before anything of this turn reads it, so all clients of a LAN game count the same.
+	// Headless games keep the count of OnHeadlessFrameTick, so training does not change.
+	if (!NeuralAI::HeadlessMode)
+	{
+		const int killsAndCaptures = CountKillsAndCaptures();
+
+		if (killsAndCaptures > NeuralAI::LastTotalKillsAndCaptures)
+		{
+			NeuralAI::LastTotalKillsAndCaptures = killsAndCaptures;
+
+			NeuralAI::LastCombatFrame = Unsorted::CurrentFrame;
+		}
+	}
+
 	// Map class policy correction (outside training: the trainer sends combined policies).
 	if (!NeuralAI::HeadlessMode && MapClassLoaded && !MapClassApplied && NeuralAI::AllowBackpackInference)
 	{
