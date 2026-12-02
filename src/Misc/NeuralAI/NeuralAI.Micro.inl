@@ -12259,6 +12259,14 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 	// their cell leaves them be (match #14836: 300 units stood 20000 frames by three landed jets).
 	if (remnantPhase && IsAITickWindow(150, 15))
 	{
+		// The hunters noted before that are gone or no longer have that target (3A).
+		std::erase_if(GetMacroState(pHouse).RemnantHunters, [pHouse](const auto& entry)
+			{
+				auto const pHunter = FindOwnFootByID(pHouse, entry.first);
+
+				return !pHunter || !pHunter->Target || pHunter->Target->UniqueID != entry.second;
+			});
+
 		int huntedRemnants = 0;
 		int huntersOnThem = 0;
 		int huntersSent = 0;
@@ -12361,6 +12369,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				pHunter->ClearMegaMissionData();
 				pHunter->SetTarget(pRemnant);
 				pHunter->QueueMission(Mission::Attack, true);
+				GetMacroState(pHouse).RemnantHunters[pHunter->UniqueID] = pRemnant->UniqueID;
 				huntersSent++;
 			}
 		}

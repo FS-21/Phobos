@@ -1833,6 +1833,10 @@ namespace
 		// waves and lone strikes (UpdateCapitalGroups).
 		std::array<NeuralCapitalGroup, 3> CapitalGroups {};
 		std::unordered_set<DWORD> CapitalHeld {};
+		// The units the remnant hunt sent (ExecuteTacticalAndSpecOpsMicro), each with the UniqueID of the enemy it sent
+		// it at. A ship of the sea group that hunts it is not sent home meanwhile (UpdateCapitalGroups; user, 2026-12-02:
+		// «Sí, todas», decision 6, 3A). Those that no longer have that target leave it at the next hunt.
+		std::unordered_map<DWORD, DWORD> RemnantHunters {};
 		// The tank guard (UpdateTankGuard): its tanks, and for each the site it guards and since when.
 		std::unordered_set<DWORD> TankGuard {};
 		std::unordered_map<DWORD, std::pair<int, int>> TankGuardPosts {};
@@ -2630,6 +2634,7 @@ namespace
 			this->RaidRecruitWanted = 0;
 			this->CapitalGroups = {};
 			this->CapitalHeld.clear();
+			this->RemnantHunters.clear();
 			this->TankGuard.clear();
 			this->TankGuardPosts.clear();
 			this->TankGuardLogFrame = -100000;

@@ -1954,6 +1954,16 @@ namespace
 				pUnit->SetTarget(nullptr);
 		};
 
+		// A ship the remnant hunt sent at an enemy that is still its target and alive (RemnantHunters): it goes on
+		// with it, and its way home waits until then (user, 2026-12-02: «Sí, todas», decision 6, 3A). Ships only.
+		auto const isHunting = [&macro](UnitClass* pUnit)
+		{
+			auto const it = macro.RemnantHunters.find(pUnit->UniqueID);
+			auto const pPrey = it != macro.RemnantHunters.end() ? abstract_cast<TechnoClass*>(pUnit->Target) : nullptr;
+
+			return pPrey && pPrey->UniqueID == it->second && pPrey->IsAlive && !pPrey->InLimbo;
+		};
+
 		int checks = 0;
 		int defenseChecks = 0;
 		int kindCount = 0;
@@ -2404,11 +2414,19 @@ namespace
 					continue;
 
 				// One that set out with too few turns back at once. Its march would take it to the fallen building,
-				// where it fights whatever it reaches, even a building a defense reaches.
+				// where it fights whatever it reaches, even a building a defense reaches. A ship that hunts a remnant
+				// goes on with it first (3A).
 				if (group.Few.erase(pUnit->UniqueID) > 0)
 				{
-					pUnit->SetTarget(nullptr);
-					sendHome(pUnit);
+					if (domain == 2 && isHunting(pUnit))
+					{
+						macro.CapitalHeld.insert(pUnit->UniqueID);
+					}
+					else
+					{
+						pUnit->SetTarget(nullptr);
+						sendHome(pUnit);
+					}
 
 					if (!isNearHome(pUnit))
 						group.Returning.insert(pUnit->UniqueID);
@@ -2610,8 +2628,12 @@ namespace
 				{
 					// Still on its way back from a building it went for with too few. Its course can change with
 					// no order of ours (to a soldier that shot at it, to crush it), and where it then stops it
-					// attacks what is near: it is sent home again.
-					sendHome(pUnit);
+					// attacks what is near: it is sent home again. A ship that hunts a remnant goes on with it, held,
+					// and is sent home once it no longer does (3A).
+					if (domain == 2 && isHunting(pUnit))
+						macro.CapitalHeld.insert(pUnit->UniqueID);
+					else
+						sendHome(pUnit);
 				}
 				else
 				{
