@@ -1987,6 +1987,23 @@ namespace
 	}
 }
 
+// Kills and captures of every house of the match, the combat clock of the hunts (`LastCombatFrame`). The headless tick adds
+// the same sum in its own loop.
+static int CountKillsAndCaptures()
+{
+	int total = 0;
+
+	for (auto const pHouse : HouseClass::Array)
+	{
+		if (!pHouse || pHouse->IsNeutral() || pHouse->IsObserver())
+			continue;
+
+		total += pHouse->TotalKilledUnits + pHouse->TotalKilledBuildings + pHouse->StolenBuildingsCredits;
+	}
+
+	return total;
+}
+
 void NeuralAI::OnHeadlessFrameTick()
 {
 	if (!NeuralAI::HeadlessMode)
