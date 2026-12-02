@@ -9436,7 +9436,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 					|| (pType->GetWeapon(1) && pType->GetWeapon(1)->WeaponType && pType->GetWeapon(1)->WeaponType->Damage > 0))
 				&& !IsAmphibiousOrAirTransport(pType) && !IsWaitingAtNavalPassage(pUnit) && !IsPlanMember(pHouse, pUnit->UniqueID)
 				&& !GetMacroState(pHouse).CapitalHeld.contains(pUnit->UniqueID) && !GetMacroState(pHouse).NavalSweeps.contains(pUnit->UniqueID)
-				&& (IsAITickWindow(90, 20)))
+				&& !IsLetGoHeavyShip(pHouse, pUnit) && (IsAITickWindow(90, 20)))
 			{
 				if (auto const pStaging = fleetStagingCellFor(pUnit);
 					pStaging && pUnit->GetMapCoords().DistanceFrom(pStaging->MapCoords) > NavalStagingKeepCells)
@@ -12375,6 +12375,9 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 	// still reads), and ships still on such an attack (counted for the shipyard brake, NoteShipsWithoutTarget).
 	std::vector<UnitClass*> releasedShips;
 	int shipsOnUnreachableAttack = 0;
+	// The idle heavy ships let go (IsLetGoHeavyShip): only the naval pick reads them, so no wave, team wave, remnant
+	// search, scout or push takes them, and they count for no brake (user, 2026-12-02: «Sí, todas», decision 6, 1A).
+	std::vector<UnitClass*> letGoShips;
 	// Why combat vehicles were not idle (wave gate log): busy attacking / heading to the enemy, in a
 	// plan, other (health, capital group, Enter, links, mission).
 	int notIdleBusy = 0;
@@ -12543,7 +12546,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		{
 			if (!IsFootHeldStill(pHouse, pUnit, NavalStuckAttackFrames))
 			{
-				++shipsOnUnreachableAttack;
+				if (!IsLetGoHeavyShip(pHouse, pUnit))
+					++shipsOnUnreachableAttack;
 			}
 			else if (!IsAmphibiousOrAirTransport(pUnit->Type))
 			{
@@ -12613,15 +12617,18 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				DropClock(GetMacroState(pHouse), pUnit->UniqueID, NeuralClock::Still);
 				CountDecision(NeuralDecision::NavalStuckReleased, pHouse->ArrayIndex);
 
+				const bool isLetGoShip = IsLetGoHeavyShip(pHouse, pUnit);
+
 				if (pRetreat && IssueMoveOrder(pUnit, pRetreat, 0.0))
 				{
-					++shipsOnUnreachableAttack;
+					if (!isLetGoShip)
+						++shipsOnUnreachableAttack;
 
 					continue;
 				}
 
 				pUnit->QueueMission(Mission::Guard, true);
-				idleCombatUnits.push_back(pUnit);
+				(isLetGoShip ? letGoShips : idleCombatUnits).push_back(pUnit);
 				releasedShips.push_back(pUnit);
 
 				continue;
@@ -12642,7 +12649,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			if (IsPassengerFillHeld(pHouse, pUnit))
 				++notIdlePlan;
 			else if (!IsPlanMember(pHouse, pUnit->UniqueID) && !IsSpecOpsBreacher(pHouse, pUnit->UniqueID))
-				idleCombatUnits.push_back(pUnit);
+				(IsLetGoHeavyShip(pHouse, pUnit) ? letGoShips : idleCombatUnits).push_back(pUnit);
 			else
 				++notIdlePlan;
 		}
@@ -15235,7 +15242,32 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// alone, never gone through.
 		std::unordered_map<const UnitTypeClass*, std::vector<NeuralShipThreat>> shipThreats;
 
-		for (auto const pBeachU : idleCombatUnits)
+		// A heavy ship let go with nothing it is allowed to attack goes home by a plain move, as one that set out with
+		// too few does (UpdateCapitalGroups), when more than 8 cells from it, the reach of their gather order. There
+		// it can set out with too few again (user, 2026-12-02: «Sí, todas», decision 6, 1A).
+		auto const sendLetGoShipHome = [pHouse](UnitClass* pShip)
+		{
+			auto const pRally = CapitalRallyCell(pHouse);
+
+			if (!pRally || pShip->GetMapCoords().DistanceFrom(pRally->MapCoords) <= 8.0)
+				return false;
+
+			const NeuralOrderPriorityScope orderPriority { NeuralOrderPriority::Operation };
+			pShip->ClearMegaMissionData();
+
+			if (!IssueMoveOrder(pShip, pRally, 6.0, __FILE__, __LINE__))
+				return false;
+
+			pShip->SetTarget(nullptr);
+
+			return true;
+		};
+
+		// The heavy ships let go come after the others: no other rule of this tick reads them (1A).
+		std::vector<UnitClass*> navalPickUnits = idleCombatUnits;
+		navalPickUnits.insert(navalPickUnits.end(), letGoShips.begin(), letGoShips.end());
+
+		for (auto const pBeachU : navalPickUnits)
 		{
 			if (!pBeachU || !pBeachU->Type || IsAmphibiousOrAirTransport(pBeachU->Type)
 				|| waveDispatchedUIDs.contains(pBeachU->UniqueID))
@@ -15272,6 +15304,9 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				// A ship that waits outside a crowded narrow passage stays where it is (UpdateNavalPassageGate).
 				if (IsWaitingAtNavalPassage(pBeachU))
 					continue;
+
+				// A heavy ship let go counts for no brake and goes on no sweep (1A).
+				const bool isLetGoShip = IsLetGoHeavyShip(pHouse, pBeachU);
 
 				const bool wpn0HitsLand = pWpn0 && (pWpn0->Damage > 0 || pWpn0->Spawner) && LandTargetingAllows(pBeachU->Type, 0)
 					&& (!pWpn0->Projectile || pWpn0->Projectile->AG || pWpn0->Spawner || isCarrierSpawner);
@@ -15322,7 +15357,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 				if (lastPick.Frame > 0 && pickFrame >= lastPick.Frame && pickFrame - lastPick.Frame < NavalPreyPickFrames)
 				{
-					if (!lastPick.HadTarget && !nearestEnemyShipFor(pBeachU, false))
+					if (!lastPick.HadTarget && !isLetGoShip && !nearestEnemyShipFor(pBeachU, false))
 					{
 						++shipsWithoutTarget;
 						sweepCandidates.push_back(pBeachU);
@@ -15596,6 +15631,9 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				if (!hasTarget && pNavalTargetBld && !buildingFirst)
 					hasTarget = orderBuilding();
 
+				if (!hasTarget && isLetGoShip && sendLetGoShipHome(pBeachU))
+					firingAction = "sent home";
+
 				lastPick.Frame = pickFrame;
 				lastPick.HadTarget = hasTarget;
 				lastPick.PreyID = pickedPreyID;
@@ -15639,7 +15677,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 					if (!pLandSiegeWpn)
 						seaHuntersSent++;
 				}
-				else if (!nearestEnemyShipFor(pBeachU, false))
+				else if (!isLetGoShip && !nearestEnemyShipFor(pBeachU, false))
 				{
 					++shipsWithoutTarget;
 					sweepCandidates.push_back(pBeachU);
@@ -15783,7 +15821,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 					auto const pSweeper = FindOwnFootByID(pHouse, entry.first);
 
 					return !pSweeper || now < entry.second.second || now - entry.second.second > NavalSweepTripFrames
-						|| pSweeper->Target || pSweeper->GetMapCoords().DistanceFrom(entry.second.first) <= 6.0;
+						|| pSweeper->Target || pSweeper->GetMapCoords().DistanceFrom(entry.second.first) <= 6.0
+						|| IsLetGoHeavyShip(pHouse, pSweeper);
 				});
 
 			for (auto const& [uid, trip] : sweeps)

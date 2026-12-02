@@ -1604,6 +1604,32 @@ namespace
 		return group.LetGo.contains(uid) && group.Waited.contains(uid);
 	}
 
+	// A heavy ship let go as too few that moves only on water, and that no plan, transport operation or repair trip
+	// holds (user, 2026-12-02: «Sí, todas», decision 6, 1A): only the naval pick gives it orders, for targets it is
+	// allowed, and home with none. A plan, an operation or a trip that takes it gives it their orders, as to any
+	// ship of the control.
+	bool IsLetGoHeavyShip(HouseClass* pHouse, const FootClass* pFoot)
+	{
+		if (!pHouse || !pFoot || !IsWaterBound(pFoot->GetTechnoType()) || !IsShipLetGoAsTooFew(pHouse, pFoot->UniqueID))
+			return false;
+
+		const DWORD uid = pFoot->UniqueID;
+
+		return !IsPlanMember(pHouse, uid) && !IsInTransportOp(pHouse, uid) && !IsOnRepairTrip(pHouse, uid);
+	}
+
+	// Where the capital groups gather and go home to (UpdateCapitalGroups): our first construction yard, else the
+	// base centre; null with neither.
+	CellClass* CapitalRallyCell(HouseClass* pHouse)
+	{
+		CellStruct home = pHouse->BaseCenter;
+
+		if (pHouse->ConYards.Count > 0 && pHouse->ConYards.GetItem(0))
+			home = pHouse->ConYards.GetItem(0)->GetMapCoords();
+
+		return home != CellStruct::Empty ? MapClass::Instance.TryGetCellAt(home) : nullptr;
+	}
+
 	// How far a type of defense fires at a type of ship, in leptons, 0 when it cannot: the weapons the
 	// counters take (CollectCounterWeapons) that can fire at it (CounterWeaponHits: the projectile, and
 	// NavalTargeting for a surface, submerged or organic ship), whatever they do on land. For one that
@@ -1776,12 +1802,7 @@ namespace
 		const int now = Unsorted::CurrentFrame;
 		macro.CapitalHeld.clear();
 
-		CellStruct home = pHouse->BaseCenter;
-
-		if (pHouse->ConYards.Count > 0 && pHouse->ConYards.GetItem(0))
-			home = pHouse->ConYards.GetItem(0)->GetMapCoords();
-
-		auto const pRally = home != CellStruct::Empty ? MapClass::Instance.TryGetCellAt(home) : nullptr;
+		auto const pRally = CapitalRallyCell(pHouse);
 
 		if (!pRally)
 		{
@@ -1790,6 +1811,8 @@ namespace
 
 			return;
 		}
+
+		const CellStruct home = pRally->MapCoords;
 
 		const size_t need = HasOffensiveBank(pHouse) ? 2 : 3;
 		std::array<std::vector<UnitClass*>, 3> pool;
