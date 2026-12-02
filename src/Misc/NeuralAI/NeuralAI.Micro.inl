@@ -15859,10 +15859,15 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 			std::erase_if(sweepMacro.NavalSweepRetryUntil, [now](const auto& entry) { return now >= entry.second || entry.second - now > NavalSweepRetryFrames; });
 
+			// Past 512 the picks that are not fresh go, but never those of a heavy ship let go while it lives and is let go:
+			// its firing cell and its tries at each building (user, 2026-12-02: «Sí, todas», decision 6, 5A).
 			if (sweepMacro.NavalPicks.size() > 512)
 			{
-				std::erase_if(sweepMacro.NavalPicks, [now](const auto& entry)
-					{ return now < entry.second.Frame || now - entry.second.Frame >= NavalPreyPickFrames; });
+				std::erase_if(sweepMacro.NavalPicks, [now, pHouse](const auto& entry)
+					{
+						return (now < entry.second.Frame || now - entry.second.Frame >= NavalPreyPickFrames)
+							&& !IsShipLetGoAsTooFew(pHouse, entry.first);
+					});
 			}
 
 			std::erase_if(sweepCandidates, [&](UnitClass* pShip)
