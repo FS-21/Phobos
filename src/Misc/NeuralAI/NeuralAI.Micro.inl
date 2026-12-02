@@ -8349,7 +8349,9 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			&& !IsAmphibiousOrAirTransport(pType) && pUnit->GetHealthPercentage() >= 0.45
 			&& pUnit->Passengers.NumPassengers == 0)
 		{
-			if (auto const pLocalTarget = findOpportunityTarget(pUnit, pPrimaryWpn, pSecondaryWpn))
+			// A heavy ship let go takes a building only within its limit (4C).
+			if (auto const pLocalTarget = findOpportunityTarget(pUnit, pPrimaryWpn, pSecondaryWpn);
+				pLocalTarget && LetGoShipMayTarget(pHouse, pUnit, pLocalTarget))
 			{
 				pUnit->ClearMegaMissionData();
 				pUnit->SetTarget(pLocalTarget);
@@ -8749,7 +8751,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		{
 			const int focusRange = std::max(pPrimaryWpn->Range, pSecondaryWpn && pSecondaryWpn->Damage > 0 ? pSecondaryWpn->Range : 0);
 
-			if (auto const pFocusTarget = pickFocusTarget(pUnit, focusRange))
+			// A heavy ship let go takes a building only within its limit (4C).
+			if (auto const pFocusTarget = pickFocusTarget(pUnit, focusRange); pFocusTarget && LetGoShipMayTarget(pHouse, pUnit, pFocusTarget))
 			{
 				pUnit->SetTarget(pFocusTarget);
 
@@ -12432,6 +12435,11 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		if (GetMacroState(pHouse).CapitalHeld.contains(pUnit->UniqueID) || GetMacroState(pHouse).TankGuard.contains(pUnit->UniqueID))
 			continue;
 
+		// A heavy ship let go stays within its limit, whatever it is doing and whoever gave it that (user, 2026-12-02:
+		// «Sí, todas», decision 6, 4C).
+		if (IsLetGoHeavyShip(pHouse, pUnit))
+			KeepLetGoShipInLimit(pHouse, pUnit, "tick");
+
 		// Units and transports of a transport operation are on their way already.
 		if (IsInTransportOp(pHouse, pUnit->UniqueID))
 		{
@@ -14242,8 +14250,11 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				return true;
 			}
 
-			if (!ShipReachesWaterBuilding(pFoot, pWaterWaveBld) || !CanFootDamageBuildings(pFoot))
+			if (!ShipReachesWaterBuilding(pFoot, pWaterWaveBld) || !CanFootDamageBuildings(pFoot)
+				|| !LetGoShipMayTarget(pHouse, pFoot, pWaterWaveBld))
+			{
 				return false;
+			}
 
 			if (pFoot->Target != pWaterWaveBld || pFoot->CurrentMission != Mission::Attack)
 			{
@@ -15376,10 +15387,10 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 				// One of the heavy ships let go as too few shells no building from where a known defense
 				// reaches it, neither from where it is nor from an offshore cell (user, 2026-12-01: «Sí, todas»).
-				// It may still attack ships and other units. With no such defense known, and for any other ship,
-				// nothing is asked: nullptr. It goes to an offshore cell by a plain move (sendToFiringCell). The
-				// engine can still pick a building by itself, while the ship stands still or on an attack-move to
-				// a unit or to the staging cell.
+				// It may still attack ships and other units. For any other ship nothing is asked: nullptr. Such a
+				// ship has the list even with no known defense in it, so it always goes to an offshore cell by a plain
+				// move (sendToFiringCell) and its tries count (user, 2026-12-02, decision 6, 4C). What the engine
+				// picks by itself is checked at each AI tick (KeepLetGoShipInLimit).
 				const std::vector<NeuralShipThreat>* pThreats = nullptr;
 				int buildingsAsked = 0;
 				CellStruct firingCell = CellStruct::Empty;
@@ -15388,7 +15399,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				const char* firingAction = "none";
 				LARGE_INTEGER pickStart {};
 
-				if (pLandSiegeWpn && IsShipLetGoAsTooFew(pHouse, pBeachU->UniqueID))
+				if (pLandSiegeWpn && isLetGoShip)
 				{
 					QueryPerformanceCounter(&pickStart);
 					auto const [itThreats, isNewType] = shipThreats.try_emplace(pBeachU->Type);
@@ -15396,8 +15407,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 					if (isNewType)
 						itThreats->second = KnownDefensesAgainstShip(pHouse, pBeachU->Type);
 
-					if (!itThreats->second.empty())
-						pThreats = &itThreats->second;
+					pThreats = &itThreats->second;
 				}
 
 				auto const firingTriesAt = [&](DWORD buildingID) -> NeuralFiringTries*
@@ -15580,14 +15590,15 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 				// A unit on the ship's sea is attacked at once and the engine chases it (an attack-move to the cell it
 				// stood on was given again at every tick while it moved); one ashore is attacked once in reach, else
-				// the ship attack-moves to the water nearest to it.
+				// the ship attack-moves to the water nearest to it. A heavy ship let go attacks one ashore at once too:
+				// it takes no attack-move (4C), and navalPreyFor gives it only units it can hit from its sea.
 				DWORD pickedPreyID = 0;
 
 				auto const orderPrey = [&]() -> bool
 				{
 					auto const pPreyCell = pPrey->GetCell();
 
-					if (preyAfloat || pBeachU->IsCloseEnoughToAttack(pPrey))
+					if (preyAfloat || isLetGoShip || pBeachU->IsCloseEnoughToAttack(pPrey))
 					{
 						if (pBeachU->Target != pPrey)
 						{
