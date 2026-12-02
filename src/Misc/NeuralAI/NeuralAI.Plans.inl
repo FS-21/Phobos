@@ -1313,6 +1313,14 @@ namespace
 		return (pType->JumpJet || pType->MovementZone == MovementZone::Fly || pType->ConsideredAircraft) ? 1 : 0;
 	}
 
+	// A heavy ship of the sea group that also crosses land (amphibious, hover: not IsWaterBound). As before C, it
+	// waits for no one and is never let go, so it sets out only with a group (user, 2026-12-02: «Sí, todas»,
+	// decision 6, 2B).
+	bool IsAmphibiousCapitalShip(const UnitTypeClass* pType)
+	{
+		return pType && pType->Naval && !IsWaterBound(pType);
+	}
+
 	// Defined in NeuralAI.Scouting.inl: a unit on a scouting trip of this house.
 	bool IsActiveScout(HouseClass* pHouse, DWORD uid);
 
@@ -1754,6 +1762,10 @@ namespace
 	//   new wait, unless the group pulled back. They hold no other group back. See LetGo, Waited and Few
 	//   in NeuralCapitalGroup. The wait for more units does not start or go on while fewer than that least
 	//   number of their domain are held: more have to be built. An airship is never let go.
+	// - An amphibious heavy ship (IsAmphibiousCapitalShip) never waits as above, is never let go, never sets out
+	//   with too few nor goes along with those that do: it gathers at home and sets out with a group, as before
+	//   C. The attack order of its group leaves its attack-move as it is, as then (user, 2026-12-02: «Sí,
+	//   todas», decision 6, 2B).
 	// Units in strategic plans or on repair trips are left out. Every 90 frames.
 	void UpdateCapitalGroups(HouseClass* pHouse)
 	{
@@ -2401,6 +2413,10 @@ namespace
 
 			for (auto const pUnit : others)
 			{
+				// An amphibious heavy ship waits for no one: it gathers (2B).
+				if (domain == 2 && IsAmphibiousCapitalShip(pUnit->Type))
+					continue;
+
 				bool waits = false;
 				// Back from a building it went for with too few: it has waited already.
 				const bool isBack = domain != 1 && group.Waited.contains(pUnit->UniqueID)
@@ -2449,6 +2465,9 @@ namespace
 
 				for (auto const pUnit : rest)
 				{
+					if (domain == 2 && IsAmphibiousCapitalShip(pUnit->Type))
+						continue;
+
 					const bool isFree = group.LetGo.contains(pUnit->UniqueID) ? isFreeAtHome(pUnit)
 						: (isReady(pUnit) && outlookOf(pUnit) == CapitalOutlook::TooFew
 							&& std::find(others.begin(), others.end(), pUnit) != others.end());
@@ -2538,8 +2557,9 @@ namespace
 				if (domain == 1 || SiegeRangeOf(pUnit->Type) >= 8 * Unsorted::LeptonsPerCell)
 				{
 					// An attack order alone keeps the attack-move a unit is still on (idle ships leave on one
-					// for the staging cell of their fleet before a group forms). Airships go on as before.
-					if (domain != 1)
+					// for the staging cell of their fleet before a group forms). Airships go on as before, and so do
+					// amphibious heavy ships (2B).
+					if (domain != 1 && !IsAmphibiousCapitalShip(pUnit->Type))
 						pUnit->ClearMegaMissionData();
 
 					pUnit->SetTarget(pTarget);
