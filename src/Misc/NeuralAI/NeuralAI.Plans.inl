@@ -1708,6 +1708,71 @@ namespace
 		});
 	}
 
+	// Whether a heavy ship let go (IsLetGoHeavyShip) may have this target (user, 2026-12-01: «Sí, todas»; 2026-12-02,
+	// decision 6, 4C): a building only when it fires at it from where it is and no known defense that can fire at
+	// its type reaches that place, as the naval pick asks (KnownDefensesAgainstShip, IsInShipThreatReach). Ships and
+	// other units, and any target of another unit, may be.
+	bool LetGoShipMayTarget(HouseClass* pHouse, FootClass* pFoot, AbstractClass* pTarget)
+	{
+		auto const pBld = abstract_cast<BuildingClass*>(pTarget);
+		auto const pShip = abstract_cast<UnitClass*>(pFoot);
+
+		if (!pBld || !pShip || !IsLetGoHeavyShip(pHouse, pShip))
+			return true;
+
+		return pShip->IsCloseEnoughToAttack(pBld) && !IsInShipThreatReach(pShip->GetCoords(), KnownDefensesAgainstShip(pHouse, pShip->Type));
+	}
+
+	// Keeps a heavy ship let go within its limit, at each AI tick and when it is let go (4C). An attack-move or a hunt
+	// is stopped: the engine's search on them picks buildings with nothing of that asked (the trace of 2026-12-01:
+	// every target of a dreadnought at the pillbox came from it). A building it may not have (LetGoShipMayTarget) is
+	// dropped, whoever picked it: a rule of ours, the engine's guard, its answer to a shot, its fire on the move. A
+	// ship that loses its order so is put on guard, idle for the naval pick; its plain moves (to a firing cell, home)
+	// go on. A shot can still come between two checks. TEMP: a line for each, up to ShipLetGoLogLines a match.
+	void KeepLetGoShipInLimit(HouseClass* pHouse, UnitClass* pShip, const char* when)
+	{
+		const bool attackMoves = pShip->MegaMission == Mission::AttackMove || pShip->CurrentMission == Mission::AttackMove;
+		const bool hunts = pShip->CurrentMission == Mission::Hunt || pShip->QueuedMission == Mission::Hunt;
+		auto const pTarget = pShip->Target;
+		const bool badTarget = pTarget && !LetGoShipMayTarget(pHouse, pShip, pTarget);
+
+		if (!attackMoves && !hunts && !badTarget)
+			return;
+
+		static int keptLogSerial = -1;
+		static int keptLogLines = 0;
+
+		if (keptLogSerial != NeuralMatchSerial)
+		{
+			keptLogSerial = NeuralMatchSerial;
+			keptLogLines = 0;
+		}
+
+		if (keptLogLines++ < ShipLetGoLogLines)
+		{
+			auto const pTargetTechno = abstract_cast<TechnoClass*>(pTarget);
+			const CellStruct here = pShip->GetMapCoords();
+			const CellStruct there = pTarget ? CellClass::Coord2Cell(pTarget->GetCoords()) : CellStruct::Empty;
+			Debug::Log("[NeuralAI] House %d ship let go kept in its limit (TEMP, %s): %s %u at (%d,%d), mission %d, %s%s, target %s "
+				"at (%d,%d)%s, frame %d.\n", pHouse->ArrayIndex, when, pShip->Type->ID, pShip->UniqueID, here.X, here.Y,
+				static_cast<int>(pShip->CurrentMission), attackMoves ? "attack-move stopped" : "no attack-move", hunts ? ", hunt stopped" : "",
+				(pTargetTechno && pTargetTechno->GetTechnoType()) ? pTargetTechno->GetTechnoType()->ID : (pTarget ? "a cell" : "none"),
+				there.X, there.Y, badTarget ? ", dropped" : "", Unsorted::CurrentFrame);
+		}
+
+		if (badTarget)
+			pShip->SetTarget(nullptr);
+
+		if (attackMoves || hunts)
+		{
+			pShip->ClearMegaMissionData();
+			pShip->SetDestination(nullptr, true);
+		}
+
+		if (attackMoves || hunts || (badTarget && pShip->CurrentMission == Mission::Attack))
+			pShip->QueueMission(Mission::Guard, true);
+	}
+
 	// What the units of a kind can do (UpdateCapitalGroups): attack no known building, attack one that too
 	// few units ready near home can attack, or set out.
 	enum class CapitalOutlook
@@ -2534,6 +2599,10 @@ namespace
 
 					if (isTooFew)
 						group.Waited.insert(pUnit->UniqueID);
+
+					// What a ship let go is on stays within its limit from now on: its march to the staging cell stops (4C).
+					if (domain == 2 && IsLetGoHeavyShip(pHouse, pUnit))
+						KeepLetGoShipInLimit(pHouse, pUnit, "let go");
 
 					++(isTooFew ? tooFewGone : noTargetGone);
 				}
