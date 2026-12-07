@@ -7,6 +7,7 @@
 #include <MapClass.h>
 #include <ScenarioClass.h>
 #include <SessionClass.h>
+#include <SlaveManagerClass.h>
 #include <SuperClass.h>
 #include <UnitClass.h>
 #include <Ext/House/Body.h>
@@ -666,6 +667,25 @@ DEFINE_HOOK(0x444F39, BuildingClass_ExitObject_PlaceBuilding_NeuralAI, 0x6)
 	R->Stack<int>(0x34, 0);
 
 	return ApplyCustomCoords;
+}
+
+// SlaveManagerClass::Where_To_Deploy, right after MapClass::Nearby_Location found the spot (its top
+// left cell, EAX points to it) around the cell the slave miner heads for (the argument, at 0x20):
+// for a Neural AI house a spot on a passage mouth moves off it (NeuralAI::MoveSlaveMinerDeploySpot).
+// The stolen bytes then read the spot as usual.
+DEFINE_HOOK(0x6B041C, SlaveManagerClass_WhereToDeploy_PassageMouth_NeuralAI, 0x8)
+{
+	GET(CellStruct* const, pSpot, EAX);
+	GET(SlaveManagerClass* const, pThis, ESI);
+	GET_STACK(const CellStruct, around, 0x20);
+
+	auto const pMiner = pThis ? pThis->Owner : nullptr;
+	auto const pHouse = pMiner ? pMiner->Owner : nullptr;
+
+	if (pSpot && pHouse && NeuralAI::IsEnabledForHouse(pHouse) && !NeuralAI::IsCampaignRestricted(pHouse))
+		NeuralAI::MoveSlaveMinerDeploySpot(pMiner, around, *pSpot);
+
+	return 0;
 }
 
 // TechnoClass::Base_Is_Attacked sends the nearest units of a computer house at whoever hit its base
