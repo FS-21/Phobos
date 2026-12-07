@@ -8,6 +8,8 @@
 // - A structures-only rival (PHOBOS_PRACTICE_RIVAL=structures, the house of policy slot PHOBOS_PRACTICE_RIVAL_SLOT)
 //   builds buildings and economy units only, launches no super weapon, and any other unit it gets (starting units,
 //   survivors, crates, free units, taken units) is removed when the guard finds it, with no kill credited to anyone.
+//   It builds no unit factory it can never use, weighs its defenses as a base under attack, and has no last resort
+//   (it never sells its base when it can produce nothing more).
 // - The Easy AI rival (PHOBOS_PRACTICE_RIVAL=easy) has no rule here: its difficulty comes from spawn.ini.
 // Off, every function returns at once and nothing in a match changes. Integer counts, array order, no random number.
 namespace
@@ -49,6 +51,7 @@ namespace
 		int RemovalFailed { 0 };
 		int FirstLaterFrame { -1 };
 		int SwSkipped { 0 };
+		int EconomyFactoryKinds { -1 }; // bits of PracticeFactoryKind that make an economy unit of the rival's tree; -1 until known
 		std::vector<std::pair<const TechnoClass*, DWORD>> LastRemoved; // pointer and UniqueID, compared only
 		std::array<PracticeHouseStats, 32> Houses {};
 	};
@@ -161,6 +164,123 @@ namespace
 			Practice.SwSkipped++;
 
 		return true;
+	}
+
+	// The unit factory kind of a building type: 0 infantry, 1 vehicles, 2 ships, 3 aircraft (helipads too);
+	// -1 when it makes no unit.
+	int PracticeFactoryKind(const BuildingTypeClass* pBld)
+	{
+		switch (pBld->Factory)
+		{
+		case AbstractType::InfantryType:
+			return 0;
+		case AbstractType::UnitType:
+			return pBld->Naval ? 2 : 1;
+		case AbstractType::AircraftType:
+			return 3;
+		default:
+			return pBld->Helipad ? 3 : -1;
+		}
+	}
+
+	template <typename TArray>
+	void PracticeNoteEconomyKinds(const TArray& array, HouseClass* pHouse, int& kinds)
+	{
+		for (auto const pType : array)
+		{
+			if (!pType || !PracticeIsEconomyType(pType) || pType->TechLevel < 0 || pType->TechLevel > pHouse->TechLevel
+				|| !HouseExt::IsAvailableToHouse(pHouse, pType))
+			{
+				continue;
+			}
+
+			const AbstractType what = pType->WhatAmI();
+			const int kind = what == AbstractType::InfantryType ? 0 : (what == AbstractType::AircraftType ? 3 : (pType->Naval ? 2 : 1));
+			kinds |= 1 << kind;
+		}
+	}
+
+	// The factory kinds that make an economy unit of the rival's tree (a harvester: the war factory), by traits.
+	// Known at the first building pick of the rival, the same frame on every client.
+	int PracticeEconomyFactoryKinds(HouseClass* pHouse)
+	{
+		if (Practice.EconomyFactoryKinds < 0)
+		{
+			int kinds = 0;
+			PracticeNoteEconomyKinds(InfantryTypeClass::Array, pHouse, kinds);
+			PracticeNoteEconomyKinds(UnitTypeClass::Array, pHouse, kinds);
+			PracticeNoteEconomyKinds(AircraftTypeClass::Array, pHouse, kinds);
+			Practice.EconomyFactoryKinds = kinds;
+		}
+
+		return Practice.EconomyFactoryKinds;
+	}
+
+	// The building opens a type the rival has not got yet and may build (UpdateTechUnlocks counts no other type
+	// for it): a defense, a tech building, an economy unit.
+	bool PracticeOpensTypes(const HouseClass* pHouse, const BuildingTypeClass* pBld)
+	{
+		auto const& unlocks = GetMacroState(pHouse).TechUnlocks;
+		auto const it = unlocks.find(pBld->ArrayIndex);
+
+		return it != unlocks.end() && it->second > 0;
+	}
+
+	// The structures-only rival builds no unit factory it can never use (spec 27 §3.2, as amended on 2026-12-07):
+	// - a factory of a kind that makes an economy unit of its tree (the war factory, for harvesters): while it has
+	//   none of that kind;
+	// - any other factory (barracks, shipyard, airfield): only the first of its type, and only while it opens a type
+	//   the rival may build (a barracks opening a pillbox, an airfield that is the radar);
+	// - never a second one of a type.
+	bool PracticeSkipsFactory(HouseClass* pHouse, const BuildingTypeClass* pBld, int owned)
+	{
+		if (Practice.RivalHouse < 0 || !pBld || !PracticeStructuresRival(pHouse))
+			return false;
+
+		const int kind = PracticeFactoryKind(pBld);
+
+		if (kind < 0)
+			return false;
+
+		if (owned > 0)
+			return true;
+
+		if (PracticeEconomyFactoryKinds(pHouse) & (1 << kind))
+		{
+			for (auto const pOwn : pHouse->Buildings)
+			{
+				if (pOwn && pOwn->IsAlive && pOwn->Type && PracticeFactoryKind(pOwn->Type) == kind)
+					return true;
+			}
+
+			return false;
+		}
+
+		return !PracticeOpensTypes(pHouse, pBld);
+	}
+
+	// The building pick of the rival after every rule (some name a building past the scored loop): a factory
+	// PracticeSkipsFactory refuses becomes no pick, counted with the refused unit picks.
+	int PracticeFilterBuildingPick(HouseClass* pHouse, int index)
+	{
+		if (Practice.RivalHouse < 0 || index < 0 || index >= BuildingTypeClass::Array.Count || !PracticeStructuresRival(pHouse))
+			return index;
+
+		auto const pBld = BuildingTypeClass::Array.GetItem(index);
+
+		if (!pBld || !PracticeSkipsFactory(pHouse, pBld, BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pBld, pHouse)))
+			return index;
+
+		Practice.RefusedAtPick++;
+
+		return -1;
+	}
+
+	// The structures-only rival weighs its defenses as a base under attack does, all match long: it has no army,
+	// so its towers are all it has (spec 27 §3.2, as amended on 2026-12-07).
+	bool PracticeDefendsAsAttacked(const HouseClass* pHouse)
+	{
+		return Practice.RivalHouse >= 0 && PracticeStructuresRival(pHouse);
 	}
 
 	// The match begins: the switch, read once. Called after the policy slots are set.
