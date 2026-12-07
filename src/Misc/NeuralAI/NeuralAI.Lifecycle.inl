@@ -1515,6 +1515,8 @@ void NeuralAI::OnScenarioStart()
 
 		StartShadowRecord(shadowToken, shadowSides, NeuralAI::OpponentLoaded, NeuralAI::CurrentRulesSignature,
 			NeuralAI::CurrentBaseSignature);
+		// Step 4 (NeuralAI.Step4.inl) acts only in a recorded match.
+		StartStep4();
 	}
 
 	if (activeAIHouses > 0)
@@ -2258,6 +2260,9 @@ void NeuralAI::OnHeadlessFrameTick()
 	LogDeadAircraft();
 	FlushShadowRecordIfDue();
 	SamplePractice(frame);
+
+	if (frame % Step4SnapshotFrames == 0)
+		TakeStep4Snapshot();
 
 	int totalKillsAndCaptures = 0;
 	int aliveCombatHouses = 0;

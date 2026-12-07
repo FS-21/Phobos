@@ -126,7 +126,11 @@ enum TrajPickFlag : uint8_t
 	Overridden = 2,
 	SingleClass = 4,
 	WinnerFree = 8,
-	RunnerFree = 16
+	RunnerFree = 16,
+	// Step 4: the winner is the option that the draw of its window assigned; Reserved holds the share in percent.
+	Drawn = 32,
+	// Step 4: the draw gave the window to the network.
+	NetworkAssigned = 64
 };
 
 struct AITrajectoryStep
