@@ -3135,6 +3135,51 @@ DEFINE_HOOK(0x54CC16, JumpjetLocomotionClass_CrashDescent_OffMap, 0x8)
 	return 0;
 }
 
+// An aircraft destroyed while a Locomotor warhead holds it crashes on the jumpjet locomotor the warhead
+// put on top of its fly locomotor. That crash only ends on the ground for a unit the firer has let go of,
+// so the dead aircraft kept falling below the ground and was never removed, still counting as owned.
+// Remove it on impact the same way the fly locomotor removes a destroyed aircraft.
+DEFINE_HOOK(0x54D019, JumpjetLocomotionClass_ProcessCrashing_RemoveDeadAircraft, 0x5)
+{
+	enum { SkipGameCode = 0x54D0AD };
+
+	GET(JumpjetLocomotionClass* const, pThis, EDI);
+	GET_STACK(const bool, fellOnBridge, STACK_OFFSET(0x34, -0x24));
+	const auto pLinkedTo = pThis->LinkedTo;
+
+	if (!pLinkedTo || !pLinkedTo->IsAlive || pLinkedTo->Health > 0 || !pLinkedTo->IsAttackedByLocomotor
+		|| pLinkedTo->WhatAmI() != AircraftClass::AbsID)
+	{
+		return 0;
+	}
+
+	if (pLinkedTo->GetHeight() > 0 && !fellOnBridge && MapClass::Instance.IsWithinUsableArea(pLinkedTo->GetCoords()))
+		return 0;
+
+	const auto pCell = pLinkedTo->GetCell();
+
+	if (pCell->Jumpjet == pLinkedTo)
+		pCell->TryAssignJumpjet(nullptr);
+
+	AircraftTrackerClass::Instance.Remove(pLinkedTo);
+	pLinkedTo->SetHeight(0);
+	pLinkedTo->FireDeathWeapon(0);
+
+	const auto pType = pLinkedTo->GetTechnoType();
+	int impactSound = RulesClass::Instance->ImpactLandSound;
+
+	if (pCell->LandType == LandType::Water)
+		impactSound = pType->ImpactWaterSound != -1 ? pType->ImpactWaterSound : RulesClass::Instance->ImpactWaterSound;
+	else if (pType->ImpactLandSound != -1)
+		impactSound = pType->ImpactLandSound;
+
+	if (impactSound != -1)
+		VocClass::PlayAt(impactSound, pLinkedTo->Location);
+
+	pLinkedTo->UnInit();
+	return SkipGameCode;
+}
+
 // RocketLocomotionClass::Process - health check after position update.
 // If off-map, bypass the Health > 0 skip and force detonation/cleanup.
 // Disable it since it prevents the regular OOB missile cruise.

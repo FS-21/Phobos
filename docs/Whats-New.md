@@ -2555,6 +2555,7 @@ PreserveCSFWhitespace=false      ; boolean
 
 ##### Vanilla fixes:
 - Fixed the bug that `IsLocomotor` warhead won't consider deploying units or moving jumpjet units on detonation (by NetsuNegi)
+- Fixed the bug that aircraft destroyed while being pulled by a warhead with `IsLocomotor=yes` kept falling below the ground forever instead of crashing and being removed (by FS-21)
 
 ##### Phobos fixes:
 - Fixed mission music not remembered on load from retry dialog (by Trsdy)
