@@ -3469,8 +3469,9 @@ namespace
 			// What a captured secret lab grants is outside the tech levels on purpose (as in
 			// CanBuildUnderHumanRules): its missing prerequisites count like those of any other type,
 			// so the house builds toward a boon it holds and cannot make yet. So does a building only
-			// the AI builds (IsAIOnlyBuilding); one kept from the AI counts for nothing.
-			if (!pType || (!pHouse->HasFromSecretLab(pType) && !IsAIOnlyBuilding(pType)
+			// the AI builds (IsAIOnlyBuilding); one kept from the AI counts for nothing, and so does a
+			// type the practice ground's structures-only rival may never build (PracticeRefusesType).
+			if (!pType || PracticeRefusesType(pHouse, pType) || (!pHouse->HasFromSecretLab(pType) && !IsAIOnlyBuilding(pType)
 					&& (pType->TechLevel < 0 || pType->TechLevel > pHouse->TechLevel))
 				|| (pType->WhatAmI() == AbstractType::BuildingType && IsKeptFromAI(static_cast<BuildingTypeClass*>(pType)))
 				|| !(HouseExt::IsAvailableToHouse(pHouse, pType) || (pType->OwnerFlags & foreignYardOwners))

@@ -5588,10 +5588,12 @@ namespace
 		return false;
 	}
 
+	// The practice ground's structures-only rival has none (spec 27 §3.2, as amended on 2026-12-07): it has no army to
+	// send and no crate run to make, and its buildings stand until the trained house destroys them.
 	void UpdateLastResort(HouseClass* pHouse)
 	{
 		if (!pHouse || pHouse->Defeated || pHouse->IsNeutral() || pHouse->IsObserver() || !IsAITickWindow(LastResortTickFrames, 7)
-			|| Unsorted::CurrentFrame < LastResortTickFrames || CanHouseStillProduce(pHouse))
+			|| Unsorted::CurrentFrame < LastResortTickFrames || PracticeStructuresRival(pHouse) || CanHouseStillProduce(pHouse))
 		{
 			return;
 		}

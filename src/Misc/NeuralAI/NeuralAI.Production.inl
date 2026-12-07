@@ -130,6 +130,10 @@ namespace
 		if (!pHouse || !pType)
 			return false;
 
+		// The practice ground's structures-only rival builds only buildings and economy units.
+		if (PracticeRefusesType(pHouse, pType))
+			return false;
+
 		auto const pBld = abstract_cast<BuildingTypeClass*>(pType);
 
 		if (pBld && IsKeptFromAI(pBld))
@@ -2103,6 +2107,11 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 		const bool wasRecentlyAttacked = (pHouse->LATime > 0 && (Unsorted::CurrentFrame - pHouse->LATime) < 1350)
 			|| !macroState.AttackedBuildingsLIFO.empty();
+		// What the defense rules read: the practice ground's structures-only rival weighs its towers as a base
+		// under attack all match long (PracticeDefendsAsAttacked); everything else reads the attack itself.
+		const bool defendsAsAttacked = wasRecentlyAttacked || PracticeDefendsAsAttacked(pHouse);
+		// The same rival, with its first refinery standing, weighs its towers as a base under vehicle attack.
+		const bool defendsAsVehicleAttack = PracticeDefendsAsVehicleAttack(pHouse, ownedRefineries);
 
 		bool underInfantryAttack = false;
 		bool underVehicleAttack = false;
@@ -2360,7 +2369,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		const int enemyArmorPressureBonus = (features[65] >= 24) ? 3 : ((features[65] >= 12) ? 2 : (features[80] > 0 ? 1 : 0));
 
 		const int baseGroundDefCap = 2 + ownedRefineries * 2 + ownedWarFactories + ownedTechStructures
-			+ undefendedRemoteAssetsCount + defDensityMod + enemyArmorPressureBonus + (wasRecentlyAttacked ? 3 : 0)
+			+ undefendedRemoteAssetsCount + defDensityMod + enemyArmorPressureBonus + (defendsAsAttacked ? 3 : 0)
 			+ std::max(frontlineDefenseDeficit, frontlineThreatActive ? macroState.FrontlineThreatNeedsDefenses : 0);
 
 		const int maxGroundDefenses = std::clamp(baseGroundDefCap, 4, (hasTechCenter || money > 3000 || effectiveFrontlineThreat) ? 20 : 14);
@@ -2528,7 +2537,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		if (underVehicleAttack || underInfantryAttack)
 			optimalGroundDefenseValue = optimalGroundDefenseValue * 3 / 2;
 
-		if (wasRecentlyAttacked)
+		if (defendsAsAttacked)
 			optimalGroundDefenseValue += DefenseValueRecentAttack;
 
 		// The level stops at DefenseMaxValue; the enemy forces that came at our base come on top of it
@@ -3905,6 +3914,10 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 			const int owned = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pBld, pHouse);
 
+			// The practice ground's structures-only rival: no unit factory it can never use.
+			if (PracticeSkipsFactory(pHouse, pBld, owned))
+				continue;
+
 			// Difficulty cap per factory category (all barracks together, all ground war factories
 			// together, all shipyards together: 4 on Easy, 10 on Normal, on Hard one more than the
 			// main enemy has, 10 to 20; see GetFactoryCategoryCap). At the cap one more is allowed for
@@ -4513,13 +4526,13 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				const bool fillsIslandHold = IslandHoldWants(pHouse, pBld);
 
 				// Army first: no tower while nothing threatens the base.
-				if (armyFirstHolds && !fillsAirDeficit && !fillsIslandHold && !wasRecentlyAttacked && !frontlineThreatActive && !airRaid)
+				if (armyFirstHolds && !fillsAirDeficit && !fillsIslandHold && !defendsAsAttacked && !frontlineThreatActive && !airRaid)
 					continue;
 
 				const bool emergencyAllowedBeforeFirstWF = !groundWarFactoryBuildableNow
 					|| (isPureAA ? (underAirAttack && totalAntiAirDefenses < 1) : (totalGroundDefenses < 1));
 				const bool canBuildEmergencyDefense = (ownedRefineries >= 1 && ownedBarracks >= 1 && emergencyAllowedBeforeFirstWF
-					&& (wasRecentlyAttacked || frontlineThreatActive || undefendedRemoteAssetsCount > 0 || underAirAttack));
+					&& (defendsAsAttacked || frontlineThreatActive || undefendedRemoteAssetsCount > 0 || underAirAttack));
 				// Sides that open with the war factory have no barracks yet when the first raid comes.
 				const bool canBuildRaidDefense = fillsAirDeficit && ownedRefineries >= 1 && (ownedBarracks >= 1 || ownedWarFactories >= 1);
 
@@ -4536,7 +4549,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				// when we already own 2, or when we lack compatible idle units to garrison them!
 				if (isUnarmedBunker)
 				{
-					if (wasRecentlyAttacked || frontlineThreatActive || underVehicleAttack || underInfantryAttack
+					if (defendsAsAttacked || frontlineThreatActive || underVehicleAttack || underInfantryAttack
 						|| underAirAttack)
 					{
 						continue;
@@ -4721,7 +4734,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 					= isPureAA ? (totalAADefenses >= 2) : (totalGroundDefenses >= desiredCoreGroundDefs);
 
 				if (!needsOutpostPointDefense && !effectiveFrontlineThreat && hasInitialCoreDefenses
-					&& !wasRecentlyAttacked && hasPendingCoreTechOrEco && money < 2800)
+					&& !defendsAsAttacked && hasPendingCoreTechOrEco && money < 2800)
 				{
 					score -= 650;
 				}
@@ -4756,13 +4769,14 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				if (fillsCoverage)
 					score += CoverageDefenseBonus;
 
-				if (wasRecentlyAttacked || effectiveFrontlineThreat || (airRaid && isAntiAir))
+				if (defendsAsAttacked || effectiveFrontlineThreat || (airRaid && isAntiAir))
 				{
 					if (airRaid && isAntiAir)
 					{
 						score += 650 + (isPureAA ? 250 : 0);
 					}
-					else if (!isPureAA && (underVehicleAttack || activeThreatCat == NeuralThreatCategory::Vehicle || features[65] >= 18))
+					else if (!isPureAA && (underVehicleAttack || activeThreatCat == NeuralThreatCategory::Vehicle || features[65] >= 18
+						|| defendsAsVehicleAttack))
 					{
 						if (isAntiArmorOrHighTierDefense)
 							score += 780;
@@ -4801,7 +4815,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				// 6000 credits and more stood without one until frame 20000 (14 of 126 houses).
 				constexpr int towerBeforeFirstFactoryPenalty = 3000;
 
-				if (firstFactoryPending && ownedRefineries >= 1 && !wasRecentlyAttacked && !fillsAirDeficit
+				if (firstFactoryPending && ownedRefineries >= 1 && !defendsAsAttacked && !fillsAirDeficit
 					&& !fillsIslandHold && !(airRaid && isAntiAir) && !isBldInProgress)
 				{
 					score -= towerBeforeFirstFactoryPenalty;
@@ -5649,6 +5663,10 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				NoteShadowStep(ShadowBuildings, ShadowRule::YardNext, bestBldIdx);
 			}
 		}
+
+		// The practice ground's structures-only rival: a rule past the scored loop may still name a factory it can
+		// never use (PracticeSkipsFactory).
+		bestBldIdx = PracticeFilterBuildingPick(pHouse, bestBldIdx);
 
 		// The second queue (DeployerSameTypeMost, user, 2026-11-22: a Nanocore nearly doubles how fast a base
 		// grows while the army has no priority): beside the yard's pick, the best other wanted building a
@@ -8517,6 +8535,10 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		ClampInt8((tankFloor - ownedMainTanks) * 6)
 	};
 
+	// The practice ground's structures-only rival: a forced pick it may not build is no pick.
+	bestUnitIdx = PracticeFilterPick(pHouse, bestUnitIdx, UnitTypeClass::Array);
+	bestNavalIdx = PracticeFilterPick(pHouse, bestNavalIdx, UnitTypeClass::Array);
+
 	pExt->NeuralAI_NextUnitTarget = bestUnitIdx;
 
 	if (pHouse->ArrayIndex >= 0 && pHouse->ArrayIndex < 32)
@@ -9159,6 +9181,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		}
 	}
 
+	bestInfIdx = PracticeFilterPick(pHouse, bestInfIdx, InfantryTypeClass::Array);
 	pExt->NeuralAI_NextInfantryTarget = bestInfIdx;
 
 	// The war factories and shipyards get the choice at once, like the barracks and airfields below
@@ -9423,6 +9446,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 						// restore economy/MCV first!
 	}
 
+	bestAirIdx = PracticeFilterPick(pHouse, bestAirIdx, AircraftTypeClass::Array);
 	pExt->NeuralAI_NextAircraftTarget = bestAirIdx;
 
 	// Ares replaces HouseClass::AI_Aircraft the same way (0x4FF210 jumps past the
@@ -9728,6 +9752,7 @@ void NeuralAI::RefreshProductionIndices(HouseClass* pHouse)
 void NeuralAI::OnTechnoProduced(HouseClass* pHouse, TechnoClass* pTechno)
 {
 	NoteShadowProduced(pHouse, pTechno);
+	PracticeNoteProduced(pHouse, pTechno);
 
 	auto const pType = pTechno ? pTechno->GetTechnoType() : nullptr;
 
