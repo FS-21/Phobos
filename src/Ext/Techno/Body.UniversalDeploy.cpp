@@ -859,8 +859,10 @@ bool TechnoExt::Techno2TechnoPropertiesTransfer(TechnoClass* pOld, TechnoClass* 
 			pNewFoot->Team = pOldFoot->Team;
 	}
 
-	// Ammo update
-	pNew->Ammo = pNew->Ammo > pOld->Ammo ? pOld->Ammo : pNew->Ammo;
+	// Ammo update: an old object without an ammo limit (negative ammo) has no ammo to copy, so the new one keeps the ammo
+	// it was created with. Between two types with a limit, the lower ammo is kept.
+	if (pOld->Ammo >= 0)
+		pNew->Ammo = pNew->Ammo > pOld->Ammo ? pOld->Ammo : pNew->Ammo;
 
 	// Mind control update
 	if (pOld->IsMindControlled())
