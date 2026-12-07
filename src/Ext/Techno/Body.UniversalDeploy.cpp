@@ -769,10 +769,6 @@ TechnoClass* TechnoExt::UniversalDeployConversion(TechnoClass* pOld, TechnoTypeC
 	TechnoExt::Techno2TechnoPropertiesTransfer(pOld, pNew);
 
 	pOldExt->Convert_UniversalDeploy_RememberTarget = nullptr;
-	pOwner->RemoveTracking(pOld);
-	pOwner->RegisterLoss(pOld, false);
-	pOwner->AddTracking(pNew);
-	pOwner->RegisterGain(pNew, false);
 	pNew->MarkForRedraw();
 	pNew->Owner->RecheckTechTree = true;
 	pNew->Owner->RecheckPower = true;
