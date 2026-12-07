@@ -720,14 +720,41 @@ TechnoClass* TechnoExt::UniversalDeployConversion(TechnoClass* pOld, TechnoTypeC
 	bool unlimboed = pNew->Unlimbo(deploymentLocation, currentDir);
 	--Unsorted::ScenarioInit;
 
-	if (!unlimboed)
+	// The new object can fail to enter the map, or say that it did and be gone already (a wall that becomes an overlay, an
+	// upgrade that joins its building). Then the conversion stops here and returns no object.
+	if (!unlimboed || !pNew->IsAlive)
 	{
-		// I think here won't enter because I avoided checks
+		if (unlimboed)
+		{
+			// Its place is taken now, so the old object can't come back: it is removed, as it was before.
+			pOld->UnInit();
+			return nullptr;
+		}
+
 		++Unsorted::ScenarioInit;
 		pNew->UnInit();
 		pOld->OnBridge = isOnBridge;
-		pOld->Unlimbo(deployerLocation, currentDir);
+		const bool isBack = pOld->Unlimbo(deployerLocation, currentDir);
 		--Unsorted::ScenarioInit;
+
+		if (!isBack)
+		{
+			pOld->UnInit();
+			return nullptr;
+		}
+
+		// Back as the manual deploy leaves it: no target remembered, on guard, selected again if it was, and its enemies
+		// aim at it again (their destinations aren't changed).
+		pOldExt->Convert_UniversalDeploy_RememberTarget = nullptr;
+		pOld->ForceMission(Mission::Guard);
+
+		if (selected)
+			pOld->Select();
+
+		for (auto pEnemy : enemiesTargetingMeList)
+			pEnemy->SetTarget(pOld);
+
+		return nullptr;
 	}
 
 	// Transfer enemies target (part 2/2)
@@ -773,10 +800,6 @@ TechnoClass* TechnoExt::UniversalDeployConversion(TechnoClass* pOld, TechnoTypeC
 		pNew->Select();
 
 	pOldExt->Convert_UniversalDeploy_RememberTarget = nullptr;
-	pOwner->RemoveTracking(pOld);
-	pOwner->RegisterLoss(pOld, false);
-	pOwner->AddTracking(pNew);
-	pOwner->RegisterGain(pNew, false);
 	pNew->MarkForRedraw();
 	pNew->Owner->RecheckTechTree = true;
 	pNew->Owner->RecheckPower = true;
@@ -864,8 +887,10 @@ bool TechnoExt::Techno2TechnoPropertiesTransfer(TechnoClass* pOld, TechnoClass* 
 			pNewFoot->Team = pOldFoot->Team;
 	}
 
-	// Ammo update
-	pNew->Ammo = pNew->Ammo > pOld->Ammo ? pOld->Ammo : pNew->Ammo;
+	// Ammo update: an old object without an ammo limit (negative ammo) has no ammo to copy, so the new one keeps the ammo
+	// it was created with. Between two types with a limit, the lower ammo is kept.
+	if (pOld->Ammo >= 0)
+		pNew->Ammo = pNew->Ammo > pOld->Ammo ? pOld->Ammo : pNew->Ammo;
 
 	// Mind control update
 	if (pOld->IsMindControlled())
