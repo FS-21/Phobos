@@ -51,10 +51,14 @@ namespace
 		McvHold,
 		Garrison,
 		Unknown,
+		// Step 4 put the network's pick in place of the scored one. Only version 2 of the record has it.
+		Network,
 		Count
 	};
 
 	constexpr size_t ShadowRuleCount = static_cast<size_t>(ShadowRule::Count);
+	// Version 1 of the record has the rule codes up to Unknown.
+	constexpr uint32_t ShadowRulesVersion1 = static_cast<uint32_t>(ShadowRule::Unknown) + 1;
 
 	// What a candidate's flags say.
 	constexpr uint8_t ShadowFree = 1;
@@ -325,7 +329,34 @@ namespace
 		uint64_t BytesBefore;
 		uint32_t MostSeen;
 		uint32_t PicksOverLimit;
-		uint8_t Zero2[24];
+		// Version 2 only: the DRAW and HSNP entries, and the stored picks of step-4 state 4. Zero in version 1.
+		uint32_t DrawEntries;
+		uint32_t SnapshotEntries;
+		uint32_t PicksSubstituted;
+		uint8_t Zero2[12];
+	};
+
+	// What step 4 did in the pass of a pick. Version 2 writes it right after the fixed part of the pick.
+	struct ShadowStep4Block
+	{
+		// 0 queue off for the house, 1 no usable answer, 2 not eligible, 3 eligible in the rules' window, 4 eligible in
+		// the network's window, with the network's pick put in.
+		uint8_t State { 0 };
+		// The answer given at the fix of this pass: 0 not asked, 1 a pick, 2 not sure, 3 the scored pick.
+		uint8_t Answer { 0 };
+		// Why the pass was not eligible (state 2).
+		uint8_t Reason { 0 };
+		uint8_t Share { 0 };
+		uint32_t Window { 0 };
+		int16_t ConsideredType { -1 };
+		int16_t AnsweredType { -1 };
+		int32_t ConsideredConfidence { 0 };
+		int32_t AnsweredConfidence { 0 };
+		// Total of the assigned option minus total of the other one (states 3 and 4).
+		int32_t Margin { 0 };
+		uint32_t ConsideredPick { 0 };
+		uint16_t Draw { 0 };
+		uint16_t Zero { 0 };
 	};
 #pragma pack(pop)
 
@@ -333,10 +364,11 @@ namespace
 	static_assert(sizeof(ShadowTypeRecord) == 128 && sizeof(ShadowWeaponRecord) == 64 && sizeof(ShadowWarheadRecord) == 80);
 	static_assert(sizeof(ShadowStartsHeader) == 16 && sizeof(ShadowPickRecord) == 304 && sizeof(ShadowCandidateRecord) == 16);
 	static_assert(sizeof(ShadowProposalRecord) == 8 && sizeof(ShadowStepRecord) == 4 && sizeof(ShadowStartRecord) == 32);
-	static_assert(sizeof(ShadowLossRecord) == 16 && sizeof(ShadowTailRecord) == 160);
+	static_assert(sizeof(ShadowLossRecord) == 16 && sizeof(ShadowTailRecord) == 160 && sizeof(ShadowStep4Block) == 32);
 	static_assert(offsetof(ShadowHeadRecord, Token) == 32 && offsetof(ShadowHeadRecord, RulesSignature) == 128
 		&& offsetof(ShadowHeadRecord, HousePolicy) == 200 && offsetof(ShadowPickRecord, Inputs) == 48
-		&& offsetof(ShadowTailRecord, StartsLost) == 112 && ShadowRuleCount == 27);
+		&& offsetof(ShadowTailRecord, StartsLost) == 112 && offsetof(ShadowTailRecord, DrawEntries) == 136
+		&& offsetof(ShadowStep4Block, Margin) == 20 && ShadowRulesVersion1 == 27 && ShadowRuleCount == 28);
 
 	// What one policy of the match reads: a base and a policy, as they were loaded.
 	struct ShadowSide
@@ -366,6 +398,7 @@ namespace
 		std::vector<ShadowStepRecord> Steps;
 		std::array<ShadowRuleWork, ShadowRuleCount> Rules {};
 		uint32_t Conditions { 0 };
+		ShadowStep4Block Step4 {};
 
 		void Clear()
 		{
@@ -373,6 +406,7 @@ namespace
 			this->Steps.clear();
 			this->Rules.fill(ShadowRuleWork {});
 			this->Conditions = 0;
+			this->Step4 = ShadowStep4Block {};
 		}
 	};
 
@@ -380,6 +414,7 @@ namespace
 	struct ShadowPick
 	{
 		ShadowPickRecord Record {};
+		ShadowStep4Block Step4 {};
 		std::vector<ShadowCandidateRecord> Candidates;
 		std::vector<ShadowProposalRecord> Proposals;
 		std::vector<ShadowStepRecord> Steps;
@@ -450,6 +485,14 @@ namespace
 	bool ShadowRecording = false;
 	bool ShadowPassOn = false;
 	std::unique_ptr<ShadowRecorder> Shadow;
+
+	// Step 4 of the shadow program (NeuralAI.Step4.inl). It only acts in a match whose record has version 2.
+	void BeginStep4Pass(const HouseClass* pHouse);
+	void FixStep4Pick(const HouseClass* pHouse, int queue, ShadowPick& pick);
+	void NoteStep4Start(const HouseClass* pHouse, int queue, const ShadowPick& pick, DWORD object);
+	void BuildStep4Settings(std::vector<uint8_t>& payload);
+	bool WriteStep4End(ShadowTailRecord& totals);
+	size_t Step4EndBytes();
 
 	constexpr std::array<uint32_t, 256> ShadowCrcTable = []()
 	{
@@ -736,7 +779,16 @@ namespace
 		Shadow->Head.TypeHash = HashBytesFNV1a(types.data(), types.size());
 		std::vector<uint8_t> head;
 		AppendShadow(head, Shadow->Head);
-		return WriteShadowChunk("HEAD", head) && WriteShadowChunk("TYPE", types);
+
+		if (!WriteShadowChunk("HEAD", head) || !WriteShadowChunk("TYPE", types))
+			return false;
+
+		if (Shadow->Head.Version < 2)
+			return true;
+
+		std::vector<uint8_t> settings;
+		BuildStep4Settings(settings);
+		return WriteShadowChunk("STP4", settings);
 	}
 
 	// Writes the starts that wait. False if the record has been stopped.
@@ -976,15 +1028,22 @@ namespace
 			{
 				start.Pick = pPick->Record.Id;
 				start.Repeat = static_cast<uint16_t>(std::min(pPick->Starts++, 65535));
+				NoteStep4Start(pHouse, queue, *pPick, pObject->UniqueID);
 
 				if (!pPick->Written)
 				{
+					const bool step4Block = Shadow->Head.Version >= 2;
 					candidates = LimitShadowCandidates(*pPick);
 					auto record = pPick->Record;
 					record.Candidates = static_cast<uint16_t>(candidates.size());
-					record.Size = static_cast<uint32_t>(sizeof(record) + candidates.size() * sizeof(ShadowCandidateRecord)
-						+ pPick->Proposals.size() * sizeof(ShadowProposalRecord) + pPick->Steps.size() * sizeof(ShadowStepRecord));
+					record.Size = static_cast<uint32_t>(sizeof(record) + (step4Block ? sizeof(ShadowStep4Block) : 0)
+						+ candidates.size() * sizeof(ShadowCandidateRecord) + pPick->Proposals.size() * sizeof(ShadowProposalRecord)
+						+ pPick->Steps.size() * sizeof(ShadowStepRecord));
 					AppendShadow(pickBytes, record);
+
+					if (step4Block)
+						AppendShadow(pickBytes, pPick->Step4);
+
 					AppendShadowAll(pickBytes, candidates);
 					AppendShadowAll(pickBytes, pPick->Proposals);
 					AppendShadowAll(pickBytes, pPick->Steps);
@@ -993,7 +1052,7 @@ namespace
 
 			const size_t pending = Shadow->PendingPicks.size() + Shadow->PendingStarts.size() + pickBytes.size() + sizeof(start);
 
-			if (pending > ShadowMaxBuffer || Shadow->Bytes + pending + ShadowFileReserve > ShadowMaxFile)
+			if (pending > ShadowMaxBuffer || Shadow->Bytes + pending + ShadowFileReserve + Step4EndBytes() > ShadowMaxFile)
 			{
 				NoteShadowLoss(pHouse->ArrayIndex, queue,
 					pending > ShadowMaxBuffer ? ShadowLossReason::Buffer : ShadowLossReason::FileLimit);
@@ -1009,6 +1068,9 @@ namespace
 				Shadow->PendingPickCount++;
 				totals.Picks++;
 				totals.MostSeen = std::max<uint32_t>(totals.MostSeen, pPick->Record.Seen);
+
+				if (pPick->Step4.State == 4)
+					totals.PicksSubstituted++;
 
 				if (pPick->Record.Seen > candidates.size())
 					totals.PicksOverLimit++;
@@ -1041,6 +1103,7 @@ namespace
 			return;
 		}
 
+		BeginStep4Pass(pHouse);
 		ScanShadowStarts(pHouse);
 		ShadowPassOn = true;
 		Shadow->PassOpen = true;
@@ -1277,6 +1340,7 @@ namespace
 		record.Proposals = static_cast<uint16_t>(pPick->Proposals.size());
 		record.Steps = static_cast<uint16_t>(pPick->Steps.size());
 		std::copy(Shadow->PassInputs.begin(), Shadow->PassInputs.end(), record.Inputs);
+		FixStep4Pick(pHouse, queue, *pPick);
 		Shadow->Houses[pHouse->ArrayIndex].Queues[queue].Current = pPick;
 	}
 
@@ -1429,7 +1493,7 @@ namespace
 		head.LossSize = sizeof(ShadowLossRecord);
 		head.TailSize = sizeof(ShadowTailRecord);
 		head.Inputs = NeuralAI::InputVectorSize;
-		head.Rules = static_cast<uint32_t>(ShadowRuleCount);
+		head.Rules = ShadowRulesVersion1;
 		std::memcpy(head.Token, token.data(), sizeof(head.Token));
 		std::memcpy(head.Commit, commit.data(), commit.size());
 		head.Dirty = STR_GIT_DIRTY[0] != '\0' ? 1 : 0;
@@ -1495,6 +1559,9 @@ namespace
 			totals.Frame = static_cast<uint32_t>(Unsorted::CurrentFrame);
 			totals.End = static_cast<uint8_t>(end);
 			totals.NothingLost = Shadow->Losses.empty() ? 1 : 0;
+			if (Shadow->Head.Version >= 2 && !WriteStep4End(totals))
+				return;
+
 			totals.ChunksBefore = Shadow->Chunks;
 			totals.BytesBefore = Shadow->Bytes;
 			std::vector<uint8_t> payload;
