@@ -1556,6 +1556,8 @@ void NeuralAI::UpdateTelemetrySnapshot(bool matchEnded, int winnerHouseIdx, bool
 					decisionsText += "\": ";
 					decisionsText += std::to_string(DecisionCounts[h.ArrayIndex][d]);
 				}
+
+				AppendStep4Decisions(h.ArrayIndex, decisionsText);
 			}
 
 			// The knob steps this house plays now (its phase and map class), in the order of NeuralKnob. Only

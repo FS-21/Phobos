@@ -790,10 +790,38 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 					pick.Flags = flags;
 				}
 
+				// Step 4: a start of the option that the draw assigned. Its pair is the two options of the draw, and it
+				// teaches the pair head with the chance that the draw gave it (spec 26 §6.1).
+				if (auto const pDrawn = FindStep4DrawnStart(hIdx, uid))
+				{
+					pick.Flags = static_cast<uint8_t>(TrajPickFlag::Drawn | TrajPickFlag::WinnerFree | TrajPickFlag::RunnerFree
+						| (pDrawn->NetworkAssigned ? TrajPickFlag::NetworkAssigned : 0));
+					pick.WinnerSlot = pDrawn->WinnerSlot;
+					pick.RunnerSlot = pDrawn->RunnerSlot;
+					pick.Margin = pDrawn->Margin;
+					pick.Reserved = pDrawn->Share;
+				}
+
 				if (win.PickCount < 8u)
+				{
 					win.Picks[win.PickCount++] = pick;
-				else if (win.PicksDropped < 255u)
-					win.PicksDropped++;
+				}
+				else
+				{
+					// A full window drops the new pick, but a drawn one takes the place of the oldest pick that was not drawn.
+					auto const notDrawn = (pick.Flags & TrajPickFlag::Drawn) != 0
+						? std::find_if(win.Picks.begin(), win.Picks.end(), [](const AITrajectoryPick& kept) { return (kept.Flags & TrajPickFlag::Drawn) == 0; })
+						: win.Picks.end();
+
+					if (notDrawn != win.Picks.end())
+					{
+						std::move(notDrawn + 1, win.Picks.end(), notDrawn);
+						win.Picks.back() = pick;
+					}
+
+					if (win.PicksDropped < 255u)
+						win.PicksDropped++;
+				}
 			}
 
 			prevFactoryObjects[hIdx] = std::move(currentObjects);
@@ -8071,6 +8099,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 			NoteRuleAdvice(pHouse, 2, candSlot, candFree, score);
 			NoteShadowCandidate(ShadowVehicles, pUnit->ArrayIndex, candSlot, candFree, score, ownedUnitWithConv);
+			NoteStep4VehicleTraits(pUnit->ArrayIndex, isEconomyUnit || isMCV || isIncomeRecoveryUnit, isNeededIslandFerry);
 
 			if (score > bestUnitScore)
 			{
@@ -8117,6 +8146,9 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 	const int scoredUnitIdx = bestUnitIdx;
 	const int scoredUnitScore = bestUnitScore;
 	NoteShadowStep(ShadowVehicles, ShadowRule::Scored, scoredUnitIdx);
+	// Step 4 (NeuralAI.Step4.inl): the network's answer may take the place of the scored pick, before every rule.
+	ConsiderStep4(pHouse, ShadowVehicles, !hasActiveUnitIncome, belowTankFloor, savingForIslandTransport, bestUnitIdx, bestUnitScore,
+		&bestUnitRestoresIncome, &bestUnitAnswersFerryDemand);
 	NoteShadowStep(ShadowShips, ShadowRule::Scored, bestNavalIdx);
 	// The rule that sets the war factory's pick from here on (StartVeh*), counted when the factory starts it.
 	NeuralDecision vehicleRule = NeuralDecision::StartVehScored;
@@ -8938,6 +8970,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 	}
 
 	NoteShadowStep(ShadowInfantry, ShadowRule::Scored, bestInfIdx);
+	// Step 4 (NeuralAI.Step4.inl): the network's answer may take the place of the scored pick, before every rule.
+	ConsiderStep4(pHouse, ShadowInfantry, !hasActiveUnitIncome, false, savingForIslandTransport, bestInfIdx, bestInfScore);
 	NoteShadowOffer(ShadowInfantry, ShadowRule::Garrison, bestGarrisonIdx);
 
 	// Soldiers for the buildings are trained on purpose (user: do not wait for soldiers that happen
