@@ -20821,7 +20821,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 	// marker ID) is linked to its "finish" SW (kills that marker ID and converts units), so
 	// both stages of a two-step research are valued by the units the finish will upgrade.
 	// Auto-fired SWs are left to the engine and AI-forbidden SWs are never touched.
-	if (homeCoords != CellStruct::Empty && (IsAITickWindow(120, 25)))
+	if (homeCoords != CellStruct::Empty && (IsAITickWindow(120, 25)) && !PracticeSkipsSuperWeapons(pHouse))
 	{
 		auto countOwnedConvertible = [pHouse](const SWTypeExt* pExt) -> int
 		{
@@ -20983,7 +20983,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 	// defenses, on islands, or near neutral Techs Two-Way Subterranean Portal
 	// Micro: load Infantry, Cyborgs, Engineers & Size<=2 Vehicles at Home Tunnel
 	// -> eject at Forward Tunnel!
-	if (homeCoords != CellStruct::Empty && (IsAITickWindow(45, 20)))
+	if (homeCoords != CellStruct::Empty && (IsAITickWindow(45, 20)) && !PracticeSkipsSuperWeapons(pHouse))
 	{
 		BuildingClass* pHomeTunnel = nullptr;
 		BuildingClass* pForwardTunnel = nullptr;
@@ -21368,7 +21368,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 	}
 
 	// Charged Superweapon Execution
-	if (pWaveTargetCell && (IsAITickWindow(150, 30)))
+	if (pWaveTargetCell && (IsAITickWindow(150, 30)) && !PracticeSkipsSuperWeapons(pHouse))
 	{
 		{
 			SuperClass* pChronoWarp = pHouse->FindSuperWeapon(SuperWeaponType::ChronoWarp);

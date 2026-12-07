@@ -130,6 +130,10 @@ namespace
 		if (!pHouse || !pType)
 			return false;
 
+		// The practice ground's structures-only rival builds only buildings and economy units.
+		if (PracticeRefusesType(pHouse, pType))
+			return false;
+
 		auto const pBld = abstract_cast<BuildingTypeClass*>(pType);
 
 		if (pBld && IsKeptFromAI(pBld))
@@ -8501,6 +8505,10 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		ClampInt8((tankFloor - ownedMainTanks) * 6)
 	};
 
+	// The practice ground's structures-only rival: a forced pick it may not build is no pick.
+	bestUnitIdx = PracticeFilterPick(pHouse, bestUnitIdx, UnitTypeClass::Array);
+	bestNavalIdx = PracticeFilterPick(pHouse, bestNavalIdx, UnitTypeClass::Array);
+
 	pExt->NeuralAI_NextUnitTarget = bestUnitIdx;
 
 	if (pHouse->ArrayIndex >= 0 && pHouse->ArrayIndex < 32)
@@ -9143,6 +9151,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		}
 	}
 
+	bestInfIdx = PracticeFilterPick(pHouse, bestInfIdx, InfantryTypeClass::Array);
 	pExt->NeuralAI_NextInfantryTarget = bestInfIdx;
 
 	// The war factories and shipyards get the choice at once, like the barracks and airfields below
@@ -9407,6 +9416,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 						// restore economy/MCV first!
 	}
 
+	bestAirIdx = PracticeFilterPick(pHouse, bestAirIdx, AircraftTypeClass::Array);
 	pExt->NeuralAI_NextAircraftTarget = bestAirIdx;
 
 	// Ares replaces HouseClass::AI_Aircraft the same way (0x4FF210 jumps past the
@@ -9712,6 +9722,7 @@ void NeuralAI::RefreshProductionIndices(HouseClass* pHouse)
 void NeuralAI::OnTechnoProduced(HouseClass* pHouse, TechnoClass* pTechno)
 {
 	NoteShadowProduced(pHouse, pTechno);
+	PracticeNoteProduced(pHouse, pTechno);
 
 	auto const pType = pTechno ? pTechno->GetTechnoType() : nullptr;
 

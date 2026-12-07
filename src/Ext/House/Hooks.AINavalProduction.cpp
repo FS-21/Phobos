@@ -89,6 +89,10 @@ DEFINE_HOOK(0x450319, BuildingClass_AI_Factory_NavalProductionFix, 0x6)
 		break;
 	}
 
+	// The practice ground's structures-only rival (NeuralAI.Practice.inl): nothing else leaves its factories.
+	if (pTechnoType && NeuralAI::PracticeRefusesFactoryType(pHouse, pTechnoType))
+		pTechnoType = nullptr;
+
 	R->EAX(pTechnoType);
 	return SkipGameCode;
 }
