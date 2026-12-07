@@ -2110,6 +2110,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		// What the defense rules read: the practice ground's structures-only rival weighs its towers as a base
 		// under attack all match long (PracticeDefendsAsAttacked); everything else reads the attack itself.
 		const bool defendsAsAttacked = wasRecentlyAttacked || PracticeDefendsAsAttacked(pHouse);
+		// The same rival, with its first refinery standing, weighs its towers as a base under vehicle attack.
+		const bool defendsAsVehicleAttack = PracticeDefendsAsVehicleAttack(pHouse, ownedRefineries);
 
 		bool underInfantryAttack = false;
 		bool underVehicleAttack = false;
@@ -4773,7 +4775,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 					{
 						score += 650 + (isPureAA ? 250 : 0);
 					}
-					else if (!isPureAA && (underVehicleAttack || activeThreatCat == NeuralThreatCategory::Vehicle || features[65] >= 18))
+					else if (!isPureAA && (underVehicleAttack || activeThreatCat == NeuralThreatCategory::Vehicle || features[65] >= 18
+						|| defendsAsVehicleAttack))
 					{
 						if (isAntiArmorOrHighTierDefense)
 							score += 780;
