@@ -1277,7 +1277,7 @@ void NeuralAI::UpdateTelemetrySnapshot(bool matchEnded, int winnerHouseIdx, bool
 			: baseMaxFrames;
 		const int noCombatLimit = (aliveCombatHouses >= 3) ? 12600 : 9000;
 		const bool quietStallActive = curFrameSigned > 16200
-			&& (curFrameSigned - NeuralAI::LastCombatFrame) >= (noCombatLimit / 2);
+			&& (curFrameSigned - NeuralAI::LastCombatFrame) >= (noCombatLimit / 2) && !Practice.On;
 		const int forceEndFrame = quietStallActive
 			? std::min(maxMatchFrames, std::max(16201, NeuralAI::LastCombatFrame + noCombatLimit))
 			: maxMatchFrames;
@@ -2677,6 +2677,8 @@ void NeuralAI::UpdateTelemetrySnapshot(bool matchEnded, int winnerHouseIdx, bool
 			AppendBase64(jsonBuf, exploredGrid.data(), exploredGrid.size());
 			jsonBuf.append("\"}");
 		}
+
+		AppendPracticeTelemetry(jsonBuf);
 
 		jsonBuf.append("\n}\n");
 

@@ -266,6 +266,10 @@ public:
 	static void RefreshProductionIndices(HouseClass* pHouse);
 	static void OnTechnoProduced(HouseClass* pHouse, TechnoClass* pTechno);
 
+	// The practice ground's structures-only rival (NeuralAI.Practice.inl). Both are false outside a practice match.
+	static bool PracticeRefusesFactoryType(const HouseClass* pHouse, const TechnoTypeClass* pType);
+	static bool PracticeBlocksSuperWeapons(const HouseClass* pHouse);
+
 	static CellStruct FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingTypeClass* pBuildingType);
 	static int PlaceCompletedBuilding(BuildingClass* pFactory, BuildingClass* pBuilding, CellStruct& outCell);
 

@@ -517,7 +517,9 @@ DEFINE_HOOK(0x4FD77C, HouseClass_ExpertAI_NeuralAI, 0x5)
 			}
 		}
 
-		FireAutoFireSuperWeapons(pHouse);
+		// The practice ground's structures-only rival launches no super weapon (NeuralAI.Practice.inl).
+		if (!NeuralAI::PracticeBlocksSuperWeapons(pHouse))
+			FireAutoFireSuperWeapons(pHouse);
 
 		const int delay = NeuralAI::UpdateExpertAI(pHouse);
 

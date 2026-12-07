@@ -1403,6 +1403,9 @@ void NeuralAI::OnScenarioStart()
 		}
 	}
 
+	// Practice ground (NeuralAI.Practice.inl): the switch and its rival, once the policy slots are set.
+	StartPractice();
+
 	// Shadow record (NeuralAI.ShadowRecord.inl): the base and the policy that each side of this match reads.
 	{
 		const std::string shadowToken = ReadShadowToken();
@@ -2025,11 +2028,14 @@ void NeuralAI::OnHeadlessFrameTick()
 
 	const int frame = Unsorted::CurrentFrame;
 
+	RunPracticeGuard(frame);
+
 	if (frame % 60 != 0)
 		return;
 
 	LogDeadAircraft();
 	FlushShadowRecordIfDue();
+	SamplePractice(frame);
 
 	int totalKillsAndCaptures = 0;
 	int aliveCombatHouses = 0;
@@ -2171,8 +2177,10 @@ void NeuralAI::OnHeadlessFrameTick()
 		}
 	}
 
+	// A practice match has no quiet stalemate: a rival that sends nothing would end it at frame 16260
+	// (spec 27 §3.5). The frame limit and the mercy rule stay.
 	const bool stalemate = !onlyOneSideLeft && !mercyDecisiveWin
-		&& ((frame > 16200 && (frame - NeuralAI::LastCombatFrame) >= noCombatLimit) || (frame >= maxMatchFrames));
+		&& ((frame > 16200 && (frame - NeuralAI::LastCombatFrame) >= noCombatLimit && !Practice.On) || (frame >= maxMatchFrames));
 
 	if (stalemate || onlyOneSideLeft || mercyDecisiveWin)
 	{
