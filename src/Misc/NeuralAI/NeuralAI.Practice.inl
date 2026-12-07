@@ -8,8 +8,9 @@
 // - A structures-only rival (PHOBOS_PRACTICE_RIVAL=structures, the house of policy slot PHOBOS_PRACTICE_RIVAL_SLOT)
 //   builds buildings and economy units only, launches no super weapon, and any other unit it gets (starting units,
 //   survivors, crates, free units, taken units) is removed when the guard finds it, with no kill credited to anyone.
-//   It builds no unit factory it can never use, weighs its defenses as a base under attack, and has no last resort
-//   (it never sells its base when it can produce nothing more).
+//   It builds no unit factory it can never use, weighs its defenses as a base under attack (under vehicle attack
+//   once its first refinery stands), and has no last resort (it never sells its base when it can produce nothing
+//   more).
 // - The Easy AI rival (PHOBOS_PRACTICE_RIVAL=easy) has no rule here: its difficulty comes from spawn.ini.
 // Off, every function returns at once and nothing in a match changes. Integer counts, array order, no random number.
 namespace
@@ -281,6 +282,14 @@ namespace
 	bool PracticeDefendsAsAttacked(const HouseClass* pHouse)
 	{
 		return Practice.RivalHouse >= 0 && PracticeStructuresRival(pHouse);
+	}
+
+	// Once its first refinery stands, the structures-only rival weighs its towers as a base under vehicle attack
+	// does: its anti-armor and high-tier towers come before more power plants and refineries, which still come in
+	// their turn (slowed, never banned). Before that refinery towers wait, as refinery first asks of every house.
+	bool PracticeDefendsAsVehicleAttack(const HouseClass* pHouse, int ownedRefineries)
+	{
+		return ownedRefineries >= 1 && PracticeDefendsAsAttacked(pHouse);
 	}
 
 	// The match begins: the switch, read once. Called after the policy slots are set.
