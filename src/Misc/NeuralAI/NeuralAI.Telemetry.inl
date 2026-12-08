@@ -1348,8 +1348,12 @@ void NeuralAI::UpdateTelemetrySnapshot(bool matchEnded, int winnerHouseIdx, bool
 			for (auto const& bEntry : bldComp)
 				rankedBlds.emplace_back(bEntry.second, bEntry.first);
 
-			std::sort(
-				rankedBlds.begin(), rankedBlds.end(), [](auto const& a, auto const& b) { return a.first > b.first; });
+			// By count, then by type index: ties used to fall in pointer order, which differed between builds and
+			// even between the two clients of one LAN match (telemetry text only).
+			std::sort(rankedBlds.begin(), rankedBlds.end(), [](auto const& a, auto const& b)
+			{
+				return a.first != b.first ? a.first > b.first : a.second->ArrayIndex < b.second->ArrayIndex;
+			});
 
 			std::string bldText;
 
@@ -1400,7 +1404,17 @@ void NeuralAI::UpdateTelemetrySnapshot(bool matchEnded, int winnerHouseIdx, bool
 			for (auto const& entry : composition)
 				ranked.emplace_back(entry.second, entry.first);
 
-			std::sort(ranked.begin(), ranked.end(), [](auto const& a, auto const& b) { return a.first > b.first; });
+			// By count, then by kind (its AbstractType value) and type index within the kind, as the buildings above.
+			std::sort(ranked.begin(), ranked.end(), [](auto const& a, auto const& b)
+			{
+				if (a.first != b.first)
+					return a.first > b.first;
+
+				const int kindA = static_cast<int>(a.second->WhatAmI());
+				const int kindB = static_cast<int>(b.second->WhatAmI());
+
+				return kindA != kindB ? kindA < kindB : a.second->GetArrayIndex() < b.second->GetArrayIndex();
+			});
 
 			std::string compositionText;
 
