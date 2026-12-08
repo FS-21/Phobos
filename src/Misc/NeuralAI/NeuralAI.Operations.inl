@@ -1479,9 +1479,9 @@ namespace
 
 			// OpRouteDetour (coordinator, 2026-12-08, for the user's «Instalar y arreglar luego»): a line whose straight way
 			// broke, a deck that fell on it, may still have another one about as short. The shortest way over the parts
-			// of the blocks, as the planner steps (joinedParts), from fromParts of index to one of goalParts of target, no
-			// longer than OpRouteDetourPercent of the line and OpRouteDetourSteps more, within OpRouteDetourParts parts and
-			// the house's budget of the tick. The part of target it reaches, 0 with none.
+			// of the blocks, as the planner steps (joinedParts), from fromParts of index to one of goalParts of target, at
+			// most OpRouteDetourSteps longer than the line, within OpRouteDetourParts parts and the house's budget of the
+			// tick. The part of target it reaches, 0 with none.
 			auto const goRound = [&](int index, int fromParts, int target, int goalParts) -> int
 			{
 				auto const pBudget = GetOpRouteDetourBudget(pHouse->ArrayIndex);
@@ -1489,7 +1489,7 @@ namespace
 				if (!pBudget || !fromParts || !goalParts)
 					return 0;
 
-				const int limit = blockSteps(index, target) * OpRouteDetourPercent / 100 + OpRouteDetourSteps;
+				const int limit = blockSteps(index, target) + OpRouteDetourSteps;
 				std::unordered_map<int, int> best;
 				using DetourNode = std::pair<int, int>; // the steps so far and those left, the id of the part
 				std::vector<DetourNode> open;
@@ -1567,8 +1567,10 @@ namespace
 				return 0;
 			};
 
-			// Do straight lines join those parts of a block to the joints from next on, one after another? A line that
-			// does not may be gone round (goRound), OpRouteDetourSearches times a check at most.
+			// Do straight lines join those parts of a block to the joints from next on, one after another? Once both tries
+			// have failed straight (goingRound), a line that does not join may be gone round (goRound),
+			// OpRouteDetourSearches times a check at most.
+			bool goingRound = false;
 			int detours = 0;
 
 			auto const joinsFrom = [&](int index, int parts, size_t next) -> bool
@@ -1585,7 +1587,7 @@ namespace
 							return parts != 0;
 						});
 
-					if (!parts && detours < OpRouteDetourSearches)
+					if (!parts && goingRound && detours < OpRouteDetourSearches)
 					{
 						++detours;
 						parts = goRound(index, lineParts, target, partsAt(joints[next], (1 << blockOf(target).Parts) - 1));
@@ -1609,9 +1611,21 @@ namespace
 			auto const ahead = std::find_if(behind + 1, joints.end() - 1, isWaypoint);
 			const int behindIndex = map.IndexOf(behind->Cell);
 
-			plan.OldJoins = joinsFrom(startIndex, startParts, static_cast<size_t>(ahead - joints.begin()))
-				|| joinsFrom(behindIndex, partsAt(*behind, (1 << blockOf(behindIndex).Parts) - 1),
-					static_cast<size_t>(behind - joints.begin()) + 1);
+			// Both tries straight first; only when both fail, both again with the ways round.
+			auto const tries = [&]() -> bool
+			{
+				return joinsFrom(startIndex, startParts, static_cast<size_t>(ahead - joints.begin()))
+					|| joinsFrom(behindIndex, partsAt(*behind, (1 << blockOf(behindIndex).Parts) - 1),
+						static_cast<size_t>(behind - joints.begin()) + 1);
+			};
+
+			plan.OldJoins = tries();
+
+			if (!plan.OldJoins)
+			{
+				goingRound = true;
+				plan.OldJoins = tries();
+			}
 		}
 
 		return true;
