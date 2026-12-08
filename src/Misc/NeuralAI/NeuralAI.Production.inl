@@ -585,6 +585,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 	// the end of this tick are looked at when it is over.
 	UpdateOrderChurn(pHouse);
 	const NeuralOrderChurnTickEnd orderChurnTickEnd { pHouse };
+	// TEMP diagnostic (transport log): looks at the units when the tick begins and when it is over.
+	const TransportLogTick transportLogTick { pHouse };
 
 	{
 		const NeuralSectionTimer sectionTimer { pHouse->ArrayIndex, NeuralSection::Features };
@@ -1262,6 +1264,12 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 	// Transport operations last: they have the final word over their units and transports.
 	UpdateTransportOperations(pHouse);
 	}
+
+	// TEMP diagnostic (transport log): the members of the operations with the seats of this tick.
+	LogTransportWaits(pHouse);
+
+	// TEMP diagnostic (NeuralAI.BeachheadLog.inl).
+	UpdateBeachheadLog(pHouse);
 
 	// Production: from here to the end of the tick.
 	const NeuralSectionTimer productionTimer { pHouse->ArrayIndex, NeuralSection::Production };
@@ -2976,6 +2984,9 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 			if (hasRealFieldNearCY && (!hasRefNearCY || wantsSecondIslandRefinery))
 			{
+				// TEMP diagnostic (NeuralAI.BeachheadLog.inl).
+				NoteBeachheadSlotYard(pHouse, cyc);
+
 				if (!conYardWithNoRefineryInZone)
 					noRefineryYardCell = cyc;
 
@@ -3818,6 +3829,9 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			if (!pCheapest || pDeployerType->GetActualCost(pHouse) < pCheapest->GetActualCost(pHouse))
 				pCheapest = pDeployerType;
 		}
+
+		// TEMP diagnostic (NeuralAI.BeachheadLog.inl).
+		NoteBeachheadPieces(pHouse, deployerOfBuilding);
 
 		auto const isOnTheWay = [&buildingsOnTheWay](int buildingIdx)
 		{
@@ -5043,6 +5057,9 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		const int scoredBldIdx = bestBldIdx;
 		NoteShadowStep(ShadowBuildings, ShadowRule::Scored, scoredBldIdx);
 		scoredBuildingScore = bestBldScore;
+		// TEMP diagnostic (NeuralAI.BeachheadLog.inl).
+		LogBeachheadPick(pHouse, scoredBldIdx, scoredBuildingScore, awaitedRefineryIdx, awaitedRefineryScore, beachheadNeedsFactories,
+			conYardWithNoRefineryInZone ? noRefineryYardCell : CellStruct::Empty);
 		// The rule that sets the yard's pick from here on (StartBld*), counted when the yard starts it.
 		NeuralDecision yardRule = NeuralDecision::StartBldScored;
 
@@ -5640,6 +5657,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				if (deployerBrings)
 				{
 					orderMacro.DeployerBuilds.push_back({ pDeployerType->ArrayIndex, bestBldIdx, goal, goalKind, Unsorted::CurrentFrame });
+					// TEMP diagnostic (NeuralAI.BeachheadLog.inl).
+					NoteBeachheadRequest(pHouse, pPick, goalKind);
 
 					// TEMP diagnostic: each deployer the building pick asks for.
 					if (DeployerLogAllowed(pHouse))
@@ -5712,6 +5731,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				NeuralDeployerBuild build { pDeployerType->ArrayIndex, candidateIdx, goal, goalKind, Unsorted::CurrentFrame };
 				build.Parallel = true;
 				orderMacro.DeployerBuilds.push_back(build);
+				// TEMP diagnostic (NeuralAI.BeachheadLog.inl).
+				NoteBeachheadRequest(pHouse, pCandidate, goalKind);
 
 				// TEMP diagnostic: each deployer of the second queue.
 				if (DeployerLogAllowed(pHouse))
@@ -7109,7 +7130,13 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		}
 
 		if (needsHeavyMcvTransport)
+		{
+			// TEMP diagnostic (transport log): this rule builds it before the DIAG line.
+			if (IsAITickWindow(900, 0))
+				NoteTransportLogHeavy(pHouse, pCandidate, candPassCap, candSizeLimit);
+
 			return scores[28] + 2200 - crossingPenalty;
+		}
 
 		// Cannot carry what is actually waiting (e.g. light APC vs. heavy tanks).
 		if (fittingDemandSize == 0 && unfitDemandSize > 0)
@@ -7177,6 +7204,9 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				"far short %d, crossing penalty %d, score %d, money %d, frame %d.\n", pHouse->ArrayIndex, pCandidate->ID, fittingDemandSize,
 				unfitDemandSize, ownedForLimit, targetFleet, ownedCapForLimit, idleEmptyForLimit, fleetFarShort ? 1 : 0, crossingPenalty,
 				ferryScore, money, Unsorted::CurrentFrame);
+			// TEMP diagnostic (transport log): what the new rules would say.
+			LogTransportFleet(pHouse, pCandidate, { candPassCap, candSizeLimit, fittingDemandSize, ownedForLimit, ownedCapForLimit,
+				idleEmptyForLimit, targetFleet, fleetFarShort, crossingPenalty, money });
 		}
 
 		return ferryScore;
@@ -7378,7 +7408,11 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			continue;
 
 		if (!isUnitInProgress && !IsUnitTierAllowed(pHouse, pUnit))
+		{
+			// TEMP diagnostic (transport log): a transport that the tier holds back.
+			NoteTransportLogTier(pHouse, pUnit);
 			continue;
+		}
 
 		// Repairers are support (Repairer*): 1 per 10 armed ground vehicles of ours, plus up to 1 base
 		// repairer when >= 10 structures stand and a building is damaged if the type also repairs buildings.
@@ -7400,6 +7434,28 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				|| pUnit->MovementZone == MovementZone::AmphibiousDestroyer
 				|| pUnit->MovementZone == MovementZone::AmphibiousCrusher || pUnit->MovementZone == MovementZone::Fly
 				|| pUnit->JumpJet);
+
+			// TEMP diagnostic (NeuralAI.BeachheadLog.inl): the gates below.
+			if (!isUnitInProgress)
+			{
+				BeachheadLogMcvGates gates {};
+				gates.Packed = ownsUndeployedMCV;
+				gates.BankWantsYard = bankWantsYard;
+				gates.LowScores = scores[30] < 400 && scores[81] < 85 && !fieldsRunningDry && !islandOreRunningOut;
+				gates.MaxYards = maxAllowedConYards;
+				gates.Army = ownedGroundCombatUnits + ownedNavalOrAmphibCombatUnits;
+				gates.FreeFields = freeOreFieldsForYards;
+				gates.Money = money;
+				gates.NoGround = features[20] <= 6 && !hasUncolonizedIslandTarget && !fieldsRunningDry;
+				gates.Waits = expansionMcvWaits;
+				gates.ArmyBehind = strongestEnemyArmy > 0
+					&& mcvWaveState.OwnArmyValue * 100 < strongestEnemyArmy * ExpansionMcvAdvantageMin;
+				gates.NoIncome = ownedEconomyUnits == 0 && ownedCashProduces == 0;
+				gates.YardWaits = islandMcvWaitsAsYard;
+				gates.Crosses = needsCrossIslandMCV;
+				LogBeachheadMcvGates(pHouse, gates);
+			}
+
 			if (ownsUndeployedMCV
 				|| (!bankWantsYard
 					&& ((pHouse->NumConYards >= 1 && scores[30] < 400 && scores[81] < 85 && !fieldsRunningDry && !islandOreRunningOut)
@@ -9758,6 +9814,9 @@ void NeuralAI::OnTechnoProduced(HouseClass* pHouse, TechnoClass* pTechno)
 
 	if (!pType || pTechno->WhatAmI() == AbstractType::Building)
 		return;
+
+	// TEMP diagnostic (NeuralAI.BeachheadLog.inl).
+	LogBeachheadProduced(pHouse, pTechno);
 
 	// What came out of a factory (WatchUndeliveredPick).
 	if (const int queue = ProductionQueueOf(pType); queue != 0)
