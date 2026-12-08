@@ -892,6 +892,52 @@ namespace
 		bool Goal { false }; // one of those of a landing, and not settled yet
 	};
 
+	// The parts the searches of OpRouteDetour may still expand in the AI tick of a house, and the searches that ran out of
+	// them this match (only logged). Set again in each frame and each match: nothing of it is saved, so a loaded game
+	// decides as the game it came from.
+	struct OpRouteDetourBudget
+	{
+		int Serial { -1 };
+		int Frame { -1 };
+		int Left { 0 };
+		int RanOut { 0 };
+	};
+
+	std::array<OpRouteDetourBudget, 32> OpRouteDetourBudgets {};
+
+	OpRouteDetourBudget* GetOpRouteDetourBudget(int house)
+	{
+		if (house < 0 || house >= static_cast<int>(OpRouteDetourBudgets.size()))
+			return nullptr;
+
+		auto& budget = OpRouteDetourBudgets[static_cast<size_t>(house)];
+
+		if (budget.Serial != NeuralMatchSerial)
+		{
+			budget = OpRouteDetourBudget {};
+			budget.Serial = NeuralMatchSerial;
+		}
+
+		if (budget.Frame != Unsorted::CurrentFrame)
+		{
+			budget.Frame = Unsorted::CurrentFrame;
+			budget.Left = OpRouteDetourTickParts;
+		}
+
+		return &budget;
+	}
+
+	// The searches of OpRouteDetour of a house that ran out of its budget this match.
+	int GetOpRouteDetourRanOut(int house)
+	{
+		if (house < 0 || house >= static_cast<int>(OpRouteDetourBudgets.size()))
+			return 0;
+
+		auto const& budget = OpRouteDetourBudgets[static_cast<size_t>(house)];
+
+		return budget.Serial == NeuralMatchSerial ? budget.RanOut : 0;
+	}
+
 	// The safest way for a transport of an operation from where it stands to one of the landings (user:
 	// a new route of safe waypoints so that more of them survive, keeping away from the defenses and
 	// from the enemy units wherever possible): the cheapest over the danger map of its kind, each
@@ -1424,12 +1470,115 @@ namespace
 				return parts ? parts : otherwise;
 			};
 
-			// Do straight lines join those parts of a block to the joints from next on, one after another?
+			// The steps of the blocks (10 straight, 14 across) between two blocks with nothing in the way.
+			auto const blockSteps = [&map](int a, int b) -> int
+			{
+				const int dx = std::abs(a % map.Width - b % map.Width);
+				const int dy = std::abs(a / map.Width - b / map.Width);
+
+				return 10 * std::max(dx, dy) + 4 * std::min(dx, dy);
+			};
+
+			// OpRouteDetour (coordinator, 2026-12-08, for the user's «Instalar y arreglar luego»): a line whose straight way
+			// broke, a deck that fell on it, may still have another one about as short. The shortest way over the parts
+			// of the blocks, as the planner steps (joinedParts), from fromParts of index to one of goalParts of target, no
+			// longer than OpRouteDetourPercent of the line and OpRouteDetourSteps more, within OpRouteDetourParts parts and
+			// the house's budget of the tick. The part of target it reaches, 0 with none.
+			auto const goRound = [&](int index, int fromParts, int target, int goalParts) -> int
+			{
+				auto const pBudget = GetOpRouteDetourBudget(pHouse->ArrayIndex);
+
+				if (!pBudget || !fromParts || !goalParts)
+					return 0;
+
+				const int limit = blockSteps(index, target) * OpRouteDetourPercent / 100 + OpRouteDetourSteps;
+				std::unordered_map<int, int> best;
+				using DetourNode = std::pair<int, int>; // the steps so far and those left, the id of the part
+				std::vector<DetourNode> open;
+				auto const later = [](const DetourNode& a, const DetourNode& b) { return a > b; };
+
+				for (int part = 0; fromParts >> part; ++part)
+				{
+					if (fromParts & (1 << part))
+					{
+						const int id = index * OpRouteBlock::Surfaces + part;
+						best[id] = 0;
+						open.push_back({ blockSteps(index, target), id });
+						std::push_heap(open.begin(), open.end(), later);
+					}
+				}
+
+				int expanded = 0;
+
+				while (!open.empty())
+				{
+					std::pop_heap(open.begin(), open.end(), later);
+					const DetourNode top = open.back();
+					open.pop_back();
+					const int block = top.second / OpRouteBlock::Surfaces;
+					const int part = top.second % OpRouteBlock::Surfaces;
+					const int steps = best[top.second];
+
+					if (top.first > steps + blockSteps(block, target))
+						continue;
+
+					if (block == target && (goalParts & (1 << part)))
+						return 1 << part;
+
+					if (pBudget->Left <= 0)
+					{
+						pBudget->RanOut++;
+						return 0;
+					}
+
+					if (expanded++ >= OpRouteDetourParts)
+						return 0;
+
+					pBudget->Left--;
+					const int bx = block % map.Width;
+					const int by = block / map.Width;
+
+					for (int stepY = -1; stepY <= 1; ++stepY)
+					{
+						for (int stepX = -1; stepX <= 1; ++stepX)
+						{
+							if ((!stepX && !stepY) || bx + stepX < 0 || by + stepY < 0 || bx + stepX >= map.Width || by + stepY >= map.Height)
+								continue;
+
+							const int next = (by + stepY) * map.Width + bx + stepX;
+							const int joined = joinedParts(block, 1 << part, next, stepX, stepY);
+							const int reached = steps + (stepX && stepY ? 14 : 10);
+
+							for (int nextPart = 0; joined >> nextPart; ++nextPart)
+							{
+								const int id = next * OpRouteBlock::Surfaces + nextPart;
+								const int total = reached + blockSteps(next, target);
+								auto const known = best.find(id);
+
+								if (!(joined & (1 << nextPart)) || total > limit || (known != best.end() && known->second <= reached))
+									continue;
+
+								best[id] = reached;
+								open.push_back({ total, id });
+								std::push_heap(open.begin(), open.end(), later);
+							}
+						}
+					}
+				}
+
+				return 0;
+			};
+
+			// Do straight lines join those parts of a block to the joints from next on, one after another? A line that
+			// does not may be gone round (goRound), OpRouteDetourSearches times a check at most.
+			int detours = 0;
+
 			auto const joinsFrom = [&](int index, int parts, size_t next) -> bool
 			{
 				for (; parts && next < joints.size(); ++next)
 				{
 					const int target = map.IndexOf(joints[next].Cell);
+					const int lineParts = parts;
 
 					WalkOpLine(map, index, target, [&](int previous, int block, int stepX, int stepY)
 						{
@@ -1437,6 +1586,12 @@ namespace
 
 							return parts != 0;
 						});
+
+					if (!parts && detours < OpRouteDetourSearches)
+					{
+						++detours;
+						parts = goRound(index, lineParts, target, partsAt(joints[next], (1 << blockOf(target).Parts) - 1));
+					}
 
 					parts &= partsAt(joints[next], parts);
 					index = target;
@@ -2386,9 +2541,11 @@ namespace
 
 			Debug::Log("[NeuralAI] House %d transport op %d (%s) ends: %s after %d frames; %d landed, %d lost, %d released, %d given back "
 				"(%d still aboard), %d joined, %d trips (%d failed), %d transports taken (%d lost), %d interferences, %d route changes of %d "
-				"replans, %d loads landed elsewhere, %d loads held for danger, %d landings changed under way, frame %d.\n", houseIndex, op.Id,
+				"replans (%d route checks of the house cut short so far), %d loads landed elsewhere, %d loads held for danger, %d landings "
+				"changed under way, frame %d.\n", houseIndex, op.Id,
 				OpClientName(op.Client), reason, now - op.CreatedFrame, op.Landed, op.Lost, op.Released, static_cast<int>(op.Members.size()) - aboard,
 				aboard, op.Joined, op.Trips, op.FailedTrips, op.TransportsTaken, op.TransportsLost, op.Interferences, op.RouteChanges, op.Replans,
+				GetOpRouteDetourRanOut(houseIndex),
 				op.LandingMoves, op.DangerHolds, op.LandingSwitches, now);
 			NoteTransportLogOpEnd(pHouse, op, failed);
 
