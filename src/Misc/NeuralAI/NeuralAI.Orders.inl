@@ -1030,7 +1030,15 @@ namespace
 					// way the order stays whole: hops everywhere made more path failures on maps it
 					// handled (fs_duel).
 					static std::unordered_map<DWORD, int> hoppingSince;
+					static int hoppingLoad = 0;
 					const int nowFrame = Unsorted::CurrentFrame;
+
+					// A load brings its own unique IDs and frames: every client starts it empty.
+					if (hoppingLoad != NeuralLoadSerial)
+					{
+						hoppingSince.clear();
+						hoppingLoad = NeuralLoadSerial;
+					}
 
 					if (hoppingSince.size() > 2048)
 						std::erase_if(hoppingSince, [nowFrame](const auto& e) { return nowFrame < e.second || nowFrame - e.second > 1200; });
@@ -1154,7 +1162,15 @@ namespace
 			// time and the unit shuffle in place (match #8533: 448000 orders for one house, 1.4 million
 			// failed path searches), so it is given again only every AttackMoveRetryFrames. Key access only.
 			static std::unordered_map<DWORD, int> lastIssued;
+			static int lastIssuedLoad = 0;
 			const int nowFrame = Unsorted::CurrentFrame;
+
+			// A load brings its own unique IDs and frames: every client starts it empty.
+			if (lastIssuedLoad != NeuralLoadSerial)
+			{
+				lastIssued.clear();
+				lastIssuedLoad = NeuralLoadSerial;
+			}
 
 			if (lastIssued.size() > 4096)
 			{

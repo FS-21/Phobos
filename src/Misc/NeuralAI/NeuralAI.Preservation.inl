@@ -323,12 +323,14 @@ namespace
 	{
 		static int cacheFrame = -1;
 		static int cacheHouse = -1;
+		static int cacheLoad = 0;
 		static std::vector<CellStruct> buildingCells;
 
-		if (cacheFrame != Unsorted::CurrentFrame || cacheHouse != pHouse->ArrayIndex)
+		if (cacheFrame != Unsorted::CurrentFrame || cacheHouse != pHouse->ArrayIndex || cacheLoad != NeuralLoadSerial)
 		{
 			cacheFrame = Unsorted::CurrentFrame;
 			cacheHouse = pHouse->ArrayIndex;
+			cacheLoad = NeuralLoadSerial;
 			buildingCells.clear();
 
 			for (auto const pBld : pHouse->Buildings)

@@ -681,12 +681,15 @@ namespace
 	{
 		static std::unordered_map<unsigned long long, NavalShore> cache;
 		static int cacheFrame = -1;
+		static int cacheLoad = 0;
 		const int now = Unsorted::CurrentFrame;
 
-		if (now < cacheFrame || cache.size() > 65536)
+		// A load may bring another map at a later frame.
+		if (now < cacheFrame || cache.size() > 65536 || cacheLoad != NeuralLoadSerial)
 			cache.clear();
 
 		cacheFrame = now;
+		cacheLoad = NeuralLoadSerial;
 		const unsigned long long key = (static_cast<unsigned long long>(static_cast<unsigned char>(movementZone)) << 52)
 			| (static_cast<unsigned long long>(static_cast<unsigned int>(zone)) << 20)
 			| (static_cast<unsigned long long>(static_cast<unsigned short>(cell.X) & 0x3FFu) << 10)

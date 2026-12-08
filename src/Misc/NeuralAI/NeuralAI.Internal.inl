@@ -783,6 +783,15 @@ namespace
 	// Two clients that played different matches before must decide identically (multiplayer sync).
 	int NeuralMatchSerial { 0 };
 
+	// Bumped when a saved game is loaded (NeuralAI::OnSavedGameLoaded), never at a match start: the function-level caches
+	// that only frames or pointers keep apart compare it, so a load in the same process (the same frame again, types and
+	// objects at reused addresses) reuses nothing. New matches never see it change.
+	int NeuralLoadSerial { 0 };
+
+	// Empties, on a saved game load only, the caches that only frames keep apart (in NeuralAI.Placement.inl, after the last
+	// of them).
+	void ResetLoadOnlyMemory();
+
 	// Fair credit per expert (trainer only, never read by AI decisions): every 60 frames the change
 	// of each house's advantage (value of its units, buildings and half its money, minus the
 	// average of its living enemies', in tens of credits) goes to the expert running at that
@@ -3572,11 +3581,15 @@ namespace
 
 		static int LastCachedCount = -1;
 
-		if (BuildingTypeClass::Array.Count != LastCachedCount)
+		static int LastCachedLoad = 0;
+
+		if (BuildingTypeClass::Array.Count != LastCachedCount || LastCachedLoad != NeuralLoadSerial)
 		{
 			TunnelTypeCache.assign(static_cast<size_t>(std::max(0, BuildingTypeClass::Array.Count)) + 16, -1);
 
 			LastCachedCount = BuildingTypeClass::Array.Count;
+
+			LastCachedLoad = NeuralLoadSerial;
 		}
 
 		const int idx = pBldType->ArrayIndex;
@@ -3630,7 +3643,16 @@ namespace
 				return true;
 		}
 
+		// Keyed by type pointer: a load frees the types and makes new ones, maybe at the same addresses.
 		static std::map<const TechnoTypeClass*, int8_t> NoManualUnloadCache;
+		static int noManualUnloadLoad = 0;
+
+		if (noManualUnloadLoad != NeuralLoadSerial)
+		{
+			NoManualUnloadCache.clear();
+			noManualUnloadLoad = NeuralLoadSerial;
+		}
+
 		auto const it = NoManualUnloadCache.find(pType);
 		if (it != NoManualUnloadCache.end())
 			return it->second != 0;
@@ -3648,7 +3670,16 @@ namespace
 		if (!pType)
 			return false;
 
+		// Keyed by type pointer, as NoManualUnloadCache.
 		static std::map<const TechnoTypeClass*, int8_t> NoManualEnterCache;
+		static int noManualEnterLoad = 0;
+
+		if (noManualEnterLoad != NeuralLoadSerial)
+		{
+			NoManualEnterCache.clear();
+			noManualEnterLoad = NeuralLoadSerial;
+		}
+
 		auto const it = NoManualEnterCache.find(pType);
 		if (it != NoManualEnterCache.end())
 			return it->second != 0;
@@ -4080,11 +4111,15 @@ namespace
 
 		static int s_CachedTreesFrame = -1;
 
+		static int s_CachedTreesLoad = 0;
+
 		static std::vector<CachedTiberiumTree> s_CachedTrees;
 
-		if (s_CachedTreesFrame != Unsorted::CurrentFrame)
+		if (s_CachedTreesFrame != Unsorted::CurrentFrame || s_CachedTreesLoad != NeuralLoadSerial)
 		{
 			s_CachedTreesFrame = Unsorted::CurrentFrame;
+
+			s_CachedTreesLoad = NeuralLoadSerial;
 
 			s_CachedTrees.clear();
 
