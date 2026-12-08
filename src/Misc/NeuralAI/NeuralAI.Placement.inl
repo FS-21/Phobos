@@ -5063,6 +5063,8 @@ int NeuralAI::PlaceCompletedBuilding(BuildingClass* pFactory, BuildingClass* pBu
 						pHouse->ArrayIndex, pBuildingType->ID, outCell.X, outCell.Y);
 
 					GetMacroState(pHouse).ClearClearanceReservation();
+					// TEMP diagnostic (NeuralAI.BeachheadLog.inl).
+					LogBeachheadPlacement(pHouse, pBuildingType, outCell);
 
 					return 2;
 				}
@@ -5630,6 +5632,9 @@ int NeuralAI::PlaceCompletedBuilding(BuildingClass* pFactory, BuildingClass* pBu
 		}
 
 		outCell = bestCell;
+		// TEMP diagnostic (NeuralAI.BeachheadLog.inl).
+		LogBeachheadPlacement(pHouse, pBuildingType, outCell);
+
 		return 2;
 	}
 
