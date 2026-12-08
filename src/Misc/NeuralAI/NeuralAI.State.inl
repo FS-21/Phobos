@@ -3434,12 +3434,11 @@ namespace
 	constexpr double OpRouteHitHealth = 0.1;
 	constexpr int OpRouteHitReplanFrames = 60;
 	constexpr int OpRouteKeepPercent = 85;
-	// A line of a kept route that no longer joins straight may be gone round (OpRouteDetour): no longer than
-	// OpRouteDetourPercent of the line and OpRouteDetourSteps more (in the steps of the blocks, 10 straight and 14
-	// across), within OpRouteDetourParts parts expanded and OpRouteDetourTickParts in the AI tick of a house, and
-	// OpRouteDetourSearches times a check.
-	constexpr int OpRouteDetourPercent = 125;
-	constexpr int OpRouteDetourSteps = 20;
+	// A line of a kept route that no longer joins straight may be gone round (OpRouteDetour): at most
+	// OpRouteDetourSteps longer than the line (in the steps of the blocks, 10 straight and 14 across: one block; a
+	// longer way round is planned again), within OpRouteDetourParts parts expanded and OpRouteDetourTickParts in the AI
+	// tick of a house, and OpRouteDetourSearches times a check.
+	constexpr int OpRouteDetourSteps = 10;
 	constexpr int OpRouteDetourParts = 300;
 	constexpr int OpRouteDetourTickParts = 1500;
 	constexpr int OpRouteDetourSearches = 2;
