@@ -167,6 +167,22 @@ DEFINE_HOOK(0x6879ED, ScenarioClass_Start_NeuralAI, 0x5)
 	return 0;
 }
 
+// Load_Game drops the result of its main read (Decode_All_Pointers, 0x67E730, in AL) and reports the load as done anyway.
+DEFINE_HOOK(0x67E65E, LoadGame_ReadResult_NeuralAI, 0x6)
+{
+	NeuralAI::OnSavedGameRead(R->AL() != 0);
+
+	return 0;
+}
+
+// The end of a saved game load: the houses, types and extensions are back. OnScenarioStart does not run on a load.
+DEFINE_HOOK(0x67E6DA, LoadGame_AfterInit_NeuralAI, 0x6)
+{
+	NeuralAI::OnSavedGameLoaded();
+
+	return 0;
+}
+
 // The three map-wide reshrouds of the engine, at their start (mov eax, [esp + 4]; push reg), before
 // the local player checks: losing the Spy Satellite, a darkness crate or a spy in the radar
 // (MapClass::Reset_Shroud), the reshroud team mission and the reshroud trigger action. The Neural AI

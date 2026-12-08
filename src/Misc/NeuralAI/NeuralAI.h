@@ -242,6 +242,9 @@ public:
 
 	static void OnScenarioStart();
 	static void OnScenarioEnd(bool playerWon);
+	// A saved game: whether its main read (0x67E730) succeeded, then the end of the load (0x67E6DA).
+	static void OnSavedGameRead(bool succeeded);
+	static void OnSavedGameLoaded();
 	static void OnHeadlessFrameTick();
 	static void OnAutoBaseBuildingTriggered(HouseClass* pHouse, bool enabled);
 	static void OnBuildingDamaged(BuildingClass* pBuilding, TechnoClass* pAttacker, HouseClass* pAttackerHouse);
@@ -296,9 +299,15 @@ private:
 	static int FramesSinceLastFPSCheck;
 	static int CurrentMeasuredFPS;
 
+	// Process state, never saved in a game: the result of the last saved game read, and whether this match comes from a
+	// saved game (its result is not learned).
+	static bool SavedGameReadSucceeded;
+	static bool LoadedFromSave;
+
 	static uint64_t ComputeRulesSignature();
-	static void EnsureBaseModelLoaded();
-	static void LoadOrResetBackpack();
+	static void EnsureBaseModelLoaded(bool mayWrite);
+	static void LoadOrResetBackpack(bool onLoad);
+	static void ResetMatchMemory(bool newMatch);
 	static void SaveBackpack();
 	static bool LoadBackpackFile(const char* pPath, AIBackpackFile& outBackpack, bool requireSignature);
 	static const AIBackpackFile& PolicyFor(const HouseClass* pHouse);

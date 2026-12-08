@@ -180,6 +180,8 @@ int NeuralAI::LastTotalKillsAndCaptures = 0;
 DWORD NeuralAI::LastFPSCheckTick = 0;
 int NeuralAI::FramesSinceLastFPSCheck = 0;
 int NeuralAI::CurrentMeasuredFPS = 0;
+bool NeuralAI::SavedGameReadSucceeded = false;
+bool NeuralAI::LoadedFromSave = false;
 
 // The Neural AI is split by area into .inl parts, included in this exact order (one
 // translation unit, so internal linkage and declaration order are unchanged).

@@ -26,7 +26,7 @@ void NeuralAI::Initialize()
 {
 	CreateDirectoryA("AI", NULL);
 
-	NeuralAI::EnsureBaseModelLoaded();
+	NeuralAI::EnsureBaseModelLoaded(true);
 
 	if (NeuralAI::HeadlessMode)
 		NeuralAI::InitTelemetrySharedMemory();
@@ -232,14 +232,18 @@ uint64_t NeuralAI::ComputeRulesSignature()
 	return hash;
 }
 
-void NeuralAI::EnsureBaseModelLoaded()
+// mayWrite is false on a saved game load, which writes nothing: no folders, and no bootstrap base when there is no file.
+void NeuralAI::EnsureBaseModelLoaded(bool mayWrite)
 {
 	if (NeuralAI::BaseMappedView)
 		return;
 
-	CreateDirectoryA("AI", NULL);
+	if (mayWrite)
+	{
+		CreateDirectoryA("AI", NULL);
 
-	CreateDirectoryA("Resources\\AI", NULL);
+		CreateDirectoryA("Resources\\AI", NULL);
+	}
 
 	const char* basePath = (GetFileAttributesA("Resources\\AI\\ai_base.bin") != INVALID_FILE_ATTRIBUTES)
 		? "Resources\\AI\\ai_base.bin"
@@ -249,6 +253,9 @@ void NeuralAI::EnsureBaseModelLoaded()
 
 	if (attrs == INVALID_FILE_ATTRIBUTES)
 	{
+		if (!mayWrite)
+			return;
+
 		// Bootstrap a deterministic compact INT8 MoE base brain if none exists yet.
 		// Phobos_AI_Trainer can expand or replace this with the full 250 MB league
 		// brain.
@@ -739,7 +746,12 @@ const AIBackpackFile& NeuralAI::PolicyFor(const HouseClass* pHouse)
 	return NeuralAI::Backpack;
 }
 
-void NeuralAI::LoadOrResetBackpack()
+// Where the learned data of this match came from, for the saved game load log line.
+static const char* LastBackpackSource = "none";
+
+// onLoad is true on a saved game load: humans are counted without HouseClass::Observer (not saved, and set by the spawner
+// only on the local client after the load), and an invalid backpack is never written back.
+void NeuralAI::LoadOrResetBackpack(bool onLoad)
 {
 	ChallengerSlotBase.Close();
 	OpponentSlotBase.Close();
@@ -774,6 +786,7 @@ void NeuralAI::LoadOrResetBackpack()
 	if (SessionClass::IsCampaign())
 	{
 		NeuralAI::AllowBackpackInference = false;
+		LastBackpackSource = "none (campaign)";
 
 		return;
 	}
@@ -783,13 +796,14 @@ void NeuralAI::LoadOrResetBackpack()
 		int humanCount = 0;
 		for (auto const pH : HouseClass::Array)
 		{
-			if (pH && (pH->IsControlledByHuman() || pH->IsObserver()))
+			if (pH && (pH->IsControlledByHuman() || (!onLoad && pH->IsObserver())))
 				humanCount++;
 		}
 
 		if (humanCount > 1)
 		{
 			NeuralAI::AllowBackpackInference = false;
+			LastBackpackSource = "none (several humans)";
 			return;
 		}
 	}
@@ -868,6 +882,8 @@ void NeuralAI::LoadOrResetBackpack()
 			ChallengerSlotBase.View ? "slot-override" : "shared",
 			OpponentSlotBase.View ? "slot-override" : "shared");
 
+		LastBackpackSource = challengerFromShm ? "slots (shared memory)" : "slots (files)";
+
 		return;
 	}
 
@@ -928,10 +944,16 @@ void NeuralAI::LoadOrResetBackpack()
 		NeuralAI::Backpack.BackpackHash
 			= HashBytesFNV1a(&NeuralAI::Backpack.LoRA_A[0], sizeof(NeuralAI::Backpack.LoRA_A));
 
-		NeuralAI::SaveBackpack();
+		// A saved game load keeps the empty backpack in memory only: loading writes no file.
+		if (!onLoad)
+		{
+			NeuralAI::SaveBackpack();
 
-		Debug::Log("[NeuralAI] Backpack initialized/reset for BaseSignature %llX.\n", NeuralAI::CurrentBaseSignature);
+			Debug::Log("[NeuralAI] Backpack initialized/reset for BaseSignature %llX.\n", NeuralAI::CurrentBaseSignature);
+		}
 	}
+
+	LastBackpackSource = valid ? bpPath : (onLoad ? "empty (in memory)" : "reset");
 
 	NeuralAI::BackpackLoaded = true;
 }
@@ -1076,12 +1098,11 @@ void NeuralAI::InitTelemetrySharedMemory()
 	}
 }
 
-void NeuralAI::OnScenarioStart()
+// The memory of one match, emptied when a match starts and when a saved game is loaded (newMatch false: the training
+// record goes on). One list for both, in this order: ResetTeamBoards keeps the previous match number, so it comes
+// before NeuralMatchSerial changes.
+void NeuralAI::ResetMatchMemory(bool newMatch)
 {
-	NeuralAI::Initialize();
-
-	NeuralAI::LoadOrResetBackpack();
-
 	for (auto& ms : MacroStates)
 		ms.Reset();
 
@@ -1168,12 +1189,16 @@ void NeuralAI::OnScenarioStart()
 	TerritoryStats.fill(NeuralTerritoryStat {});
 	TerritoryLastFrame = -1;
 	BankStats.fill(NeuralBankStat {});
-	MapClassApplied = false;
+	// Cleared with a fresh read of the backpack only: on a load, OnSavedGameLoaded clears it after reading it again, or the
+	// map class correction would be added twice to the backpack in memory.
+	if (newMatch)
+		MapClassApplied = false;
 	OreFieldCache.clear();
 	OreFieldCacheFrame = -100000;
 	NeuralMatchSerial++;
 
-	if (NeuralAI::HeadlessMode && TrajectoryView)
+	// The training record starts again with a new match only, never on a load.
+	if (newMatch && NeuralAI::HeadlessMode && TrajectoryView)
 	{
 		std::memcpy(TrajectoryView->Magic, "PHOBOSTJ", 8);
 		TrajectoryView->SchemaVersion = 2;
@@ -1199,6 +1224,17 @@ void NeuralAI::OnScenarioStart()
 	NeuralAI::LastFPSCheckTick = GetTickCount();
 
 	NeuralAI::FramesSinceLastFPSCheck = 0;
+}
+
+void NeuralAI::OnScenarioStart()
+{
+	NeuralAI::Initialize();
+
+	NeuralAI::LoadOrResetBackpack(false);
+
+	NeuralAI::LoadedFromSave = false;
+
+	NeuralAI::ResetMatchMemory(true);
 
 	static const wchar_t* const ArchetypeNamesW[8] = { L"Tank Mass & Joint Assault", L"SpecOps & Infiltration",
 		L"Tech & Fortress Turtle", L"Blitzkrieg Rush", L"TechBoom & Heavy Armor", L"Harasser & Guerrilla Raider",
@@ -1562,7 +1598,9 @@ void NeuralAI::OnScenarioEnd(bool playerWon)
 		}
 	}
 
-	if (NeuralAI::AllowBackpackInference && NeuralAI::BackpackLoaded && !NeuralAI::HeadlessMode)
+	// A match from a saved game is not learned (user, 2026-12-02, decision 3): its start and the experts used before
+	// the save are unknown, and finishing the same save again would count it again.
+	if (NeuralAI::AllowBackpackInference && NeuralAI::BackpackLoaded && !NeuralAI::HeadlessMode && !NeuralAI::LoadedFromSave)
 	{
 		NeuralAI::Backpack.GamesPlayed++;
 
@@ -2017,6 +2055,131 @@ static int CountKillsAndCaptures()
 	}
 
 	return total;
+}
+
+// Saved games (user, 2026-12-02, decision 3): after a load the AI uses the network and what it learned, with the rules of
+// each mode, and starts its operations, plans and style again. The match memory is emptied as at a match start, but nothing
+// is drawn from the synchronized generator, the saved HouseExt data stay as saved, nothing is written to disk and nothing
+// depends on the local client: HouseClass::Observer is not saved, and the spawner sets it after this point and only on the
+// local client (0x67E720). Every client of a LAN game does the same.
+void NeuralAI::OnSavedGameRead(bool succeeded)
+{
+	NeuralAI::SavedGameReadSucceeded = succeeded;
+}
+
+// A house the Neural AI may play after a load: IsEnabledForHouse without HouseClass::Observer.
+static bool IsNeuralHouseOnLoad(const HouseClass* pHouse)
+{
+	if (!pHouse || pHouse->IsControlledByHuman() || pHouse->IsNeutral() || pHouse->Defeated)
+		return false;
+
+	if (pHouse->Type && pHouse->Type->MultiplayPassive)
+		return false;
+
+	auto const pRulesExt = RulesExt::Global();
+
+	return !pRulesExt || pRulesExt->NeuralAI_Enabled;
+}
+
+// The frame of strategy review number `done`, the milestones of ReviewIntent.
+static int IntentReviewFrame(int done)
+{
+	return done < IntentCheckpoints
+		? IntentCheckpointFrames[done]
+		: IntentCheckpointFrames[IntentCheckpoints - 1] + (done - (IntentCheckpoints - 1)) * IntentLateReviewFrames;
+}
+
+void NeuralAI::OnSavedGameLoaded()
+{
+	const bool readSucceeded = NeuralAI::SavedGameReadSucceeded;
+	const int now = Unsorted::CurrentFrame;
+
+	NeuralAI::SavedGameReadSucceeded = false;
+	NeuralAI::LoadedFromSave = true;
+
+	// A shadow record and a practice match belong to the match that began them.
+	if (ShadowRecording || Shadow)
+		StopShadowRecord("a saved game was loaded");
+
+	Practice = NeuralPracticeState {};
+	Practice.StartRead = true;
+
+	NeuralAI::ResetMatchMemory(false);
+	ResetLoadOnlyMemory();
+
+	if (!readSucceeded)
+	{
+		// After a failed read the game state is not reliable: the AI uses no learned data and changes nothing else.
+		NeuralAI::AllowBackpackInference = false;
+
+		Debug::Log("[NeuralAI] Saved game at frame %d: the read failed, the match memory is emptied and no learned data is used.\n",
+			now);
+
+		return;
+	}
+
+	// The base opens without writing anything; one already open in this process stays in use, as in a new match.
+	NeuralAI::EnsureBaseModelLoaded(false);
+	NeuralAI::LoadOrResetBackpack(true);
+
+	// The backpack was read again: its map class correction is added once more on the first turn, as in a new match.
+	if (NeuralAI::AllowBackpackInference)
+		MapClassApplied = false;
+
+	// The combat clock: the time of the last kill is not saved, so a match with kills waits as after a fight.
+	NeuralAI::LastTotalKillsAndCaptures = CountKillsAndCaptures();
+	NeuralAI::LastCombatFrame = NeuralAI::LastTotalKillsAndCaptures > 0 ? now : 0;
+
+	// Strategy reviews before the load count as done without being done: the archetype the house has in the save holds
+	// every passed segment, and the next review comes at its own frame. Done all at once, they would compare the house
+	// with goals of moments long past and could switch its archetype on consecutive turns.
+	char reviews[512] {};
+	size_t used = 0;
+
+	for (auto const pHouse : HouseClass::Array)
+	{
+		if (!IsNeuralHouseOnLoad(pHouse))
+			continue;
+
+		auto const pExt = HouseExt::TryFetch(pHouse);
+
+		if (!pExt)
+			continue;
+
+		auto& macro = GetMacroState(pHouse);
+		const auto held = static_cast<int8_t>(std::clamp(pExt->NeuralAI_Archetype, 0, NeuralAI::NumArchetypes - 1));
+		int done = 0;
+
+		while (IntentReviewFrame(done) <= now)
+			++done;
+
+		macro.IntentHeld[0] = held;
+
+		for (int s = 1; s <= std::min(done, IntentSegments - 1); ++s)
+			macro.IntentHeld[s] = held;
+
+		macro.IntentReviewsDone = done;
+
+		if (used < sizeof(reviews))
+		{
+			const int written = std::snprintf(reviews + used, sizeof(reviews) - used, " #%d=%d(arch %d)", pHouse->ArrayIndex, done,
+				static_cast<int>(held));
+
+			if (written > 0)
+				used += static_cast<size_t>(written);
+		}
+	}
+
+	uint64_t baseModelHash = 0;
+
+	if (NeuralAI::BaseMappedView && NeuralAI::BaseMappedSize >= sizeof(AIBaseHeader))
+		baseModelHash = reinterpret_cast<const AIBaseHeader*>(NeuralAI::BaseMappedView)->BaseModelHash;
+
+	Debug::Log("[NeuralAI] Saved game at frame %d: base %016llX, rules %016llX, joint %016llX, learned data %s (%s), "
+			"combat clock %d/%d, reviews done:%s.\n",
+		now, baseModelHash, NeuralAI::CurrentRulesSignature, NeuralAI::CurrentBaseSignature, LastBackpackSource,
+		NeuralAI::AllowBackpackInference ? "in use" : "not used", NeuralAI::LastTotalKillsAndCaptures, NeuralAI::LastCombatFrame,
+		used ? reviews : " none");
 }
 
 void NeuralAI::OnHeadlessFrameTick()
