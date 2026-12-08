@@ -6,8 +6,9 @@
 // - Every practice match: no quiet stalemate (the frame limit and the mercy rule stay), and a "practice" telemetry
 //   object.
 // - A structures-only rival (PHOBOS_PRACTICE_RIVAL=structures, the house of policy slot PHOBOS_PRACTICE_RIVAL_SLOT)
-//   builds buildings and economy units only, launches no super weapon, and any other unit it gets (starting units,
-//   survivors, crates, free units, taken units) is removed when the guard finds it, with no kill credited to anyone.
+//   builds buildings, economy units and unarmed base deployers (Nanocores) only, launches no super weapon, and any
+//   other unit it gets (starting units, survivors, crates, free units, taken units) is removed when the guard finds
+//   it, with no kill credited to anyone.
 //   It builds no unit factory it can never use, weighs its defenses as a base under attack (under vehicle attack
 //   once its first refinery stands), and has no last resort (it never sells its base when it can produce nothing
 //   more).
@@ -32,6 +33,7 @@ namespace
 		int StartCredits { 0 };
 		std::array<int, 5> Built {}; // the queues of the shadow record: buildings, infantry, vehicles, ships, aircraft
 		int EconomyBuilt { 0 };
+		int DeployersBuilt { 0 }; // unarmed base deployers that are not economy units (PracticeIsBaseDeployerType)
 		int LastKilledBuildings { 0 };
 		int FirstEnemyBldKilledFrame { -1 };
 	};
@@ -112,10 +114,24 @@ namespace
 			|| (pInto && (pInto->Refinery || pInto->ResourceGatherer || pInto->ResourceDestination));
 	}
 
-	// What the structures-only rival may produce: buildings and economy units.
+	bool IsBaseDeployerUnit(const UnitTypeClass* pType); // NeuralAI.MobileFactory.inl
+	int PracticeFactoryKind(const BuildingTypeClass* pBld);
+
+	// An unarmed base deployer (a Nanocore, an outpost: IsBaseDeployerUnit) that unfolds into a building other than a
+	// yard or a unit factory (user, 2026-12-08, «Sí, apruébalo»: the structures-only rival builds its Nanocores too, as a
+	// house of a Nanocore side grows its base with them). Never an MCV, so a lost yard stays lost, and never a mobile
+	// factory, as the rival has no army to make. By traits only.
+	bool PracticeIsBaseDeployerType(const TechnoTypeClass* pType)
+	{
+		auto const pUnit = abstract_cast<const UnitTypeClass*>(pType);
+
+		return pUnit && IsBaseDeployerUnit(pUnit) && PracticeFactoryKind(pUnit->DeploysInto) < 0 && !PracticeHasWeapon(pType);
+	}
+
+	// What the structures-only rival may produce: buildings, economy units and unarmed base deployers.
 	bool PracticeMayProduce(const TechnoTypeClass* pType)
 	{
-		return pType->WhatAmI() == AbstractType::BuildingType || PracticeIsEconomyType(pType);
+		return pType->WhatAmI() == AbstractType::BuildingType || PracticeIsEconomyType(pType) || PracticeIsBaseDeployerType(pType);
 	}
 
 	// What the structures-only rival may keep: what it may produce, the slaves of its miners, and an unarmed
@@ -391,6 +407,8 @@ namespace
 
 		if (queue != ShadowBuildings && PracticeIsEconomyType(pType))
 			stats.EconomyBuilt++;
+		else if (queue != ShadowBuildings && PracticeIsBaseDeployerType(pType))
+			stats.DeployersBuilt++;
 	}
 
 	int PracticeKindOf(const TechnoClass* pTechno)
@@ -581,11 +599,11 @@ namespace
 
 			len = std::snprintf(buf, sizeof(buf),
 				"%s{\"idx\": %d, \"policy\": %d, \"difficulty\": %d, \"rof\": %d, \"firepower\": %d, \"startCredits\": %d, "
-				"\"unitsBuilt\": [%d, %d, %d, %d, %d], \"economyBuilt\": %d, \"unitsLost\": %d, \"bldsLost\": %d, "
-				"\"firstEnemyBldKilledFrame\": %d}",
+				"\"unitsBuilt\": [%d, %d, %d, %d, %d], \"economyBuilt\": %d, \"deployersBuilt\": %d, \"unitsLost\": %d, "
+				"\"bldsLost\": %d, \"firstEnemyBldKilledFrame\": %d}",
 				first ? "" : ", ", pHouse->ArrayIndex, policy, stats.Difficulty, stats.Rof, stats.Firepower, stats.StartCredits,
-				stats.Built[0], stats.Built[1], stats.Built[2], stats.Built[3], stats.Built[4], stats.EconomyBuilt, unitsLost,
-				bldsLost, stats.FirstEnemyBldKilledFrame);
+				stats.Built[0], stats.Built[1], stats.Built[2], stats.Built[3], stats.Built[4], stats.EconomyBuilt,
+				stats.DeployersBuilt, unitsLost, bldsLost, stats.FirstEnemyBldKilledFrame);
 
 			if (len > 0)
 				json.append(buf, std::min<size_t>(static_cast<size_t>(len), sizeof(buf) - 1));
