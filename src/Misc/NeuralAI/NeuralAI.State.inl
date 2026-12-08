@@ -133,10 +133,31 @@ namespace
 	// A group of capital units of one domain (ground, air, sea): UpdateCapitalGroups.
 	struct NeuralCapitalGroup
 	{
-		std::vector<DWORD> Members {};
-		bool Attacking { false };
-		DWORD TargetID { 0 };
+		// The units that set out and the building each one goes for: 0 for one that waits on a cell of no
+		// zone, where nothing is known of what it can attack.
+		std::map<DWORD, DWORD> Members {};
 		int StartValue { 0 };
+		// The ground group's: since when it has waited for more units against the ships by a building in
+		// the water (CapitalShoreWaitFrames, -1 not).
+		int ShoreWaitSince { -1 };
+		// The ground and the sea group's: since when each unit has waited (CapitalNoTargetFrames): off the
+		// group, for a building it can attack or for enough units to set out with, and out with it, for a
+		// zone. And the units off the group let go for it: those of the ground go with the waves, the ships
+		// look for their own targets.
+		std::map<DWORD, int> WaitSince {};
+		std::unordered_set<DWORD> LetGo {};
+		// The units whose wait for more is over, until they set out with the least number or are held again
+		// for that: they do not wait again, and can set out with too few. And the members that set out so,
+		// for a building no known defense reached: when it falls, they ask that again of the next one,
+		// until they are in a party of the least number.
+		std::unordered_set<DWORD> Waited {};
+		std::unordered_set<DWORD> Few {};
+		// The units that went for a building with too few and are on their way home: sent there again at
+		// each check. Not any more once near home, when they set out again or are let go, or when they are
+		// not among the group's units at a check (dead, or in a plan, a transport operation or on a repair
+		// trip). Those back home keep their place in Waited, but one that then leaves to fight does not
+		// get that order.
+		std::unordered_set<DWORD> Returning {};
 	};
 
 	// The value the next group of a plan against an enemy house must set out with after a group of it was
@@ -264,6 +285,24 @@ namespace
 		int Frame { 0 };
 	};
 
+	// How a ship let go as too few (IsShipLetGoAsTooFew) goes to fire at one building: the cell it is to fire from,
+	// kept while it can be used; whether the last pick gave it an order to go there, and where it was at the last
+	// one it got; since when it has been close to its goal with no need of another order (-1 not); the cells that
+	// were no good; and the orders that did not get it to fire, legs too. After too many of either (ShipFiringCells,
+	// ShipFiringOrders) the building is left out. It is all forgotten ShipFiringForgetFrames after Frame, its last
+	// change.
+	struct NeuralFiringTries
+	{
+		CellStruct Cell { CellStruct::Empty };
+		bool IsOrdered { false };
+		CellStruct From { CellStruct::Empty };
+		int CloseSince { -1 };
+		std::vector<CellStruct> BadCells {};
+		int Orders { 0 };
+		bool LeftOut { false };
+		int Frame { 0 };
+	};
+
 	// The last target pick of an idle warship of ours (NavalPreyPickFrames): when, whether it found a target, and the
 	// UniqueID of the enemy unit it went for (0 none).
 	struct NeuralNavalPick
@@ -271,6 +310,10 @@ namespace
 		int Frame { 0 };
 		bool HadTarget { false };
 		DWORD PreyID { 0 };
+		// Only for a ship let go as too few: the building this pick sent it to a cell to fire at (0 none), and
+		// its tries at each building.
+		DWORD FiringTarget { 0 };
+		std::map<DWORD, NeuralFiringTries> FiringTries {};
 	};
 
 	// Where a wave sent a unit, the ground zone of that cell and when (KeptWaveGoal).
@@ -1790,6 +1833,10 @@ namespace
 		// waves and lone strikes (UpdateCapitalGroups).
 		std::array<NeuralCapitalGroup, 3> CapitalGroups {};
 		std::unordered_set<DWORD> CapitalHeld {};
+		// The units the remnant hunt sent (ExecuteTacticalAndSpecOpsMicro), each with the UniqueID of the enemy it sent
+		// it at. A ship of the sea group that hunts it is not sent home meanwhile (UpdateCapitalGroups; user, 2026-12-02:
+		// «Sí, todas», decision 6, 3A). Those that no longer have that target leave it at the next hunt.
+		std::unordered_map<DWORD, DWORD> RemnantHunters {};
 		// The tank guard (UpdateTankGuard): its tanks, and for each the site it guards and since when.
 		std::unordered_set<DWORD> TankGuard {};
 		std::unordered_map<DWORD, std::pair<int, int>> TankGuardPosts {};
@@ -2587,6 +2634,7 @@ namespace
 			this->RaidRecruitWanted = 0;
 			this->CapitalGroups = {};
 			this->CapitalHeld.clear();
+			this->RemnantHunters.clear();
 			this->TankGuard.clear();
 			this->TankGuardPosts.clear();
 			this->TankGuardLogFrame = -100000;
@@ -4364,6 +4412,43 @@ namespace
 	constexpr int NavalShoreSearchCells = 26;
 	constexpr int NavalReachMarginLeptons = 64;
 	constexpr int NavalSpawnerReachCells = 18;
+	// Fire from the shore at a building in the water (ShoreFiringCell; user approved, 2026-11-30: «A, B»).
+	// The two cells around a naval yard hold no ground where the shore is a cliff, trees or a raised road,
+	// while the guns reach 5 to 7 cells: the last yard of a house stood for 28000 frames, the heavy tanks
+	// gathered at home and the waves sent only ships of another sea (Metropolis, match #25093).
+	// ShoreCellsKeepFrames: how long the firing cells found are kept. A capital group sets out for such a
+	// building with as many units as enemy ships were seen within CapitalShoreShipCells of it, or with
+	// what it has after waiting CapitalShoreWaitFrames for them.
+	constexpr int ShoreCellsKeepFrames = 450;
+	constexpr double CapitalShoreShipCells = 15.0;
+	constexpr int CapitalShoreWaitFrames = 2700;
+	// Off their group, capital ground units with no building they can attack for this long go with the
+	// waves, and so do those with too few units to set out with; ships with too few look for their own
+	// targets (user approved, 2026-11-30: «Sí, añade C»). Those with too few first set out anyway, even
+	// a single one, when no known enemy defense reaches the building (user, 2026-11-30: «Salir si no hay
+	// defensas»), with the others ready near home that have too few too and can attack it. Let go, or
+	// back home from there, they still do once such a building turns up, with no new wait: with the
+	// tanks that can attack nothing let go meanwhile, fewer than the least number may be held, and that
+	// wait would not run. In scene c_pocas_pueden, 2 of the 4 heavy tanks could reach a building with no
+	// defenses, and they were let go with no wave to join. One let go is held again only within
+	// CapitalHomeCells of home, where a capital group sets out from, off a wave march and once a group
+	// can set out with it: a building that turns up, often the one its wave found, does not call it back
+	// across the map. The wait for more units does not start on the way home, except for one that has
+	// stood still for CapitalStillFrames. Once started it goes on wherever the unit is: held ships swing
+	// away from home and back, 10 to 20 cells from the yard, and each time their wait started again, so
+	// none was ever let go (scene c_barcos_pocos_pueden). It does not run while fewer than the least
+	// number of their domain are held: those wait for more to be built, as the user prefers big groups.
+	// Out with the group, the same time is the most that one on a cell of no zone waits before it goes
+	// home.
+	constexpr int CapitalNoTargetFrames = 1800;
+	constexpr double CapitalHomeCells = 12.0;
+	constexpr int CapitalStillFrames = 450;
+	// What each percent of the group's strength that cannot attack a building takes off its score: with
+	// half of it left out, as much as a superweapon is worth over the plainest building. A building that
+	// all of them can attack scores as before.
+	constexpr int CapitalShareWeight = 4;
+	// TEMP diagnostic: the lines a match of the shore fire and of the capital units sent out or let go.
+	constexpr int ShoreFireLogLines = 120;
 	// A route leg that would end on a bridge deck runs this many route cells past its far end.
 	constexpr size_t RouteLegPastBridgeCells = 4;
 	// A ground target off the unit's zone stands for the nearest cell of the zone this near to it.
@@ -4585,6 +4670,14 @@ namespace
 	constexpr int NavalShorePreyCells = 30;
 	constexpr int NavalPreyPickFrames = 90;
 	constexpr int NavalPickLogLines = 40;
+	constexpr int ShipLetGoLogLines = 80;
+	// A ship let go as too few goes to fire at a building only to a cell this much farther than a known
+	// defense reaches: it can stop off the cell's centre. The limits of its tries: NeuralFiringTries.
+	constexpr int ShipThreatMarginLeptons = 256;
+	constexpr size_t ShipFiringCells = 3;
+	constexpr int ShipFiringOrders = 20;
+	constexpr int ShipFiringCloseFrames = 300;
+	constexpr int ShipFiringForgetFrames = 1800;
 	// Naval sweep: with no target found by the pick and no shot of a warship of ours for NavalSweepIdleFrames, and at least
 	// NavalSweepMinShips idle warships with nothing in reach, up to NavalSweepShips of them at a time look at the places of
 	// a NavalSweepStepCells grid over their sea, NavalSweepTripFrames at most for each trip, NavalSweepLogLines lines a match.

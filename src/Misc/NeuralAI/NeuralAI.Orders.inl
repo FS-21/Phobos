@@ -835,10 +835,38 @@ namespace
 		return cellZone == footZone || IsSameGroundForFoot(pFoot, cell) || IsBuildingEnterableFromZone(pBuilding, footZone);
 	}
 
+	// Defined in NeuralAI.Plans.inl: a heavy ship let go as too few, which takes no attack-move.
+	bool IsLetGoHeavyShip(HouseClass* pHouse, const FootClass* pFoot);
+
 	void OrderFootToAttackMove(FootClass* pFoot, AbstractClass* pDest, const char* callerFile = __builtin_FILE(), int callerLine = __builtin_LINE())
 	{
 		if (!pFoot || !pDest || pFoot->InLimbo || !pFoot->IsAlive)
 			return;
+
+		// A heavy ship let go takes no attack-move from any rule: the engine's search on one picks buildings with no
+		// limit (user, 2026-12-02: «Sí, todas», decision 6, 4C). TEMP: a line for each, up to ShipLetGoLogLines a match.
+		if (pFoot->Owner && IsLetGoHeavyShip(pFoot->Owner, pFoot))
+		{
+			static int refusedLogSerial = -1;
+			static int refusedLogLines = 0;
+
+			if (refusedLogSerial != NeuralMatchSerial)
+			{
+				refusedLogSerial = NeuralMatchSerial;
+				refusedLogLines = 0;
+			}
+
+			if (refusedLogLines++ < ShipLetGoLogLines)
+			{
+				const CellStruct here = pFoot->GetMapCoords();
+				const CellStruct goal = CellClass::Coord2Cell(pDest->GetCoords());
+				Debug::Log("[NeuralAI] House %d ship let go refused an attack-move (TEMP): %s %u at (%d,%d) to (%d,%d), asked by %s:%d, "
+					"frame %d.\n", pFoot->Owner->ArrayIndex, pFoot->GetTechnoType()->ID, pFoot->UniqueID, here.X, here.Y, goal.X, goal.Y,
+					OrderCallerBaseName(callerFile), callerLine, Unsorted::CurrentFrame);
+			}
+
+			return;
+		}
 
 		// A transport parked to load stays where its passengers go; a unit of a transport operation
 		// takes its orders from the operation alone; a ship that waits outside a crowded narrow passage
