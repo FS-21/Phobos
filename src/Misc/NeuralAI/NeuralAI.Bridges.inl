@@ -219,6 +219,63 @@ namespace
 		return false;
 	}
 
+	bool IsBridgeOrTubeCell(const CellClass* pCell);
+
+	// Does a building on this footprint leave a lane of one cell on a passage mouth? A mouth cell
+	// beside the footprint (in one of the 4 directions) that units pass, whose next cell the same way
+	// is closed (a building, or ground no unit passes): what comes off the bridge or out of the tube
+	// has one cell to pass the building there, and traffic both ways holds it (match #36055, Skull
+	// Islands: a slave miner deployed next to the end of a bridge left its way out one cell wide, and
+	// 11 to 30 units stood there for 14000 frames). A gap of two cells is left alone. Map state only.
+	bool FootprintLeavesLaneOnPassageMouth(const CellStruct& topLeft, int width, int height)
+	{
+		if (PassageMouthGrid.empty())
+			return false;
+
+		auto const passes = [](const CellStruct& cell)
+		{
+			auto const pCell = MapClass::Instance.CoordinatesLegal(cell) ? MapClass::Instance.TryGetCellAt(cell) : nullptr;
+
+			return pCell && !pCell->GetBuilding() && (IsBridgeOrTubeCell(pCell) || IsOpenGroundCell(pCell));
+		};
+
+		constexpr int DirX[4] = { 1, -1, 0, 0 };
+		constexpr int DirY[4] = { 0, 0, 1, -1 };
+
+		for (int j = 0; j < height; ++j)
+		{
+			for (int i = 0; i < width; ++i)
+			{
+				for (int d = 0; d < 4; ++d)
+				{
+					const int gapI = i + DirX[d];
+					const int gapJ = j + DirY[d];
+
+					if (gapI >= 0 && gapI < width && gapJ >= 0 && gapJ < height)
+						continue;
+
+					const CellStruct gap { static_cast<short>(topLeft.X + gapI), static_cast<short>(topLeft.Y + gapJ) };
+
+					if (!IsPassageMouthCell(gap))
+						continue;
+
+					const CellStruct beyond { static_cast<short>(gap.X + DirX[d]), static_cast<short>(gap.Y + DirY[d]) };
+
+					if (passes(gap) && !passes(beyond))
+						return true;
+				}
+			}
+		}
+
+		return false;
+	}
+
+	// A footprint that stands on a passage mouth or leaves a lane of one cell on one.
+	bool FootprintBlocksPassageMouth(const CellStruct& topLeft, int width, int height)
+	{
+		return IsFootprintOnPassageMouth(topLeft, width, height) || FootprintLeavesLaneOnPassageMouth(topLeft, width, height);
+	}
+
 	// Does a building on this footprint cut the ground around it? The box LandWayCheckCells around
 	// the footprint is walked twice: with the footprint open (its open ground) and with it closed.
 	// Other buildings, closed ground and steps no unit climbs (more than one level, or one level

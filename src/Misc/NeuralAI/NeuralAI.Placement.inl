@@ -952,7 +952,8 @@ namespace
 	constexpr int LandPassageLaneCells = 2;
 
 	// A land building that closes a passage: one whose footprint stands on a passage mouth (bridge
-	// end, tunnel tube), or one bigger than a cell with closed ground (water, cliff, map edge; other
+	// end, tunnel tube) or leaves a lane of one cell on one (FootprintLeavesLaneOnPassageMouth), or
+	// one bigger than a cell with closed ground (water, cliff, map edge; other
 	// buildings do not count, a base keeps its one-cell streets) within LandPassageLaneCells on both
 	// opposite sides of its footprint, so what passes there is left a lane of one cell or none.
 	// Placement skips such cells while it has any other and takes them last when it has not.
@@ -964,7 +965,7 @@ namespace
 		const int w = pType->GetFoundationWidth();
 		const int h = pType->GetFoundationHeight(false);
 
-		if (IsFootprintOnPassageMouth(topLeft, w, h))
+		if (FootprintBlocksPassageMouth(topLeft, w, h))
 			return true;
 
 		if (w * h <= 1)
@@ -1107,6 +1108,123 @@ namespace
 bool NeuralAI::IsCellClearedOfExitCorridors(HouseClass* pHouse, BuildingTypeClass* pType, CellStruct candidateCell)
 {
 	return CellClearedOfExitCorridors(pHouse, pType, candidateCell);
+}
+
+// A slave miner deploys where the engine finds room nearest to the cell it heads for, its ore
+// (SlaveManagerClass::Where_To_Deploy, with MapClass::NearByLocation), and no placement rule of
+// ours sees that spot (match #36055, Skull Islands: a miner deployed two cells from the end of a
+// bridge left the way out one cell wide). When the engine's spot stands on a passage mouth or
+// leaves a lane of one cell on one (FootprintBlocksPassageMouth), the nearest spot to `around`
+// that does neither is taken, asked of NearByLocation the way the engine asks it and within two
+// thirds of the slaves' reach of `around`, so they still mine that ore. Only candidates off the
+// mouths are asked, so the asks are not spent where no spot can be taken. With none, a spot that
+// stands on a mouth but leaves no lane of one cell is taken when the engine's spot leaves one, and
+// otherwise the engine's spot stays: a field is never left without its miner. Map state only.
+bool NeuralAI::MoveSlaveMinerDeploySpot(TechnoClass* pMiner, CellStruct around, CellStruct& topLeft)
+{
+	if (!pMiner || !pMiner->Owner || !MapClass::Instance.CoordinatesLegal(topLeft) || !MapClass::Instance.CoordinatesLegal(around))
+		return false;
+
+	BuildingTypeClass* pType = nullptr;
+
+	if (auto const pBld = abstract_cast<BuildingClass*>(pMiner))
+		pType = pBld->Type;
+	else if (auto const pUnit = abstract_cast<UnitClass*>(pMiner))
+		pType = pUnit->Type ? pUnit->Type->DeploysInto : nullptr;
+
+	if (!pType || pType->Naval)
+		return false;
+
+	const int w = pType->GetFoundationWidth();
+	const int h = pType->GetFoundationHeight(false);
+
+	if (!FootprintBlocksPassageMouth(topLeft, w, h))
+		return false;
+
+	const int scan = RulesClass::Instance ? RulesClass::Instance->SlaveMinerSlaveScan / Unsorted::LeptonsPerCell : 14;
+	const int maxDist = std::clamp(scan * 2 / 3, 3, 12);
+	const int zone = MapClass::Instance.GetMovementZoneType(CellClass::Coord2Cell(pMiner->GetCoords()), MovementZone::Normal, false);
+	auto const cheb = [](const CellStruct& a, const CellStruct& b) { return std::max(std::abs(a.X - b.X), std::abs(a.Y - b.Y)); };
+
+	// A spot on a mouth that leaves room is worth taking only in place of one that leaves a lane.
+	const bool engineLeavesLane = FootprintLeavesLaneOnPassageMouth(topLeft, w, h);
+	std::vector<CellStruct> tried { topLeft };
+	CellStruct best = CellStruct::Empty;
+	CellStruct roomy = CellStruct::Empty;
+	int bestDist = INT_MAX;
+	int roomyDist = INT_MAX;
+	int asked = 0;
+	constexpr int MostAsked = 200;
+
+	auto const keepNearest = [](CellStruct& keep, int& keepDist, const CellStruct& spot, int dist)
+	{
+		if (dist < keepDist || (dist == keepDist && (spot.Y < keep.Y || (spot.Y == keep.Y && spot.X < keep.X))))
+		{
+			keepDist = dist;
+			keep = spot;
+		}
+	};
+
+	for (int r = 1; r <= maxDist && best == CellStruct::Empty && asked < MostAsked; ++r)
+	{
+		for (int dy = -r; dy <= r && asked < MostAsked; ++dy)
+		{
+			for (int dx = -r; dx <= r && asked < MostAsked; ++dx)
+			{
+				if (std::abs(dx) != r && std::abs(dy) != r)
+					continue;
+
+				const CellStruct from { static_cast<short>(around.X + dx), static_cast<short>(around.Y + dy) };
+
+				if (!MapClass::Instance.CoordinatesLegal(from) || FootprintLeavesLaneOnPassageMouth(from, w, h)
+					|| (IsFootprintOnPassageMouth(from, w, h) && (!engineLeavesLane || roomy != CellStruct::Empty)))
+				{
+					continue;
+				}
+
+				++asked;
+				const CellStruct spot = MapClass::Instance.NearByLocation(from, SpeedType::Track, zone, MovementZone::Normal, false, w, h,
+					true, false, false, false, around, false, true);
+
+				if (!MapClass::Instance.CoordinatesLegal(spot) || cheb(spot, around) > maxDist
+					|| std::find(tried.begin(), tried.end(), spot) != tried.end())
+				{
+					continue;
+				}
+
+				tried.push_back(spot);
+
+				if (FootprintLeavesLaneOnPassageMouth(spot, w, h))
+					continue;
+
+				const int dist = cheb(spot, around) * 1024 + static_cast<int>(CellDistanceSq(spot, around));
+
+				if (!IsFootprintOnPassageMouth(spot, w, h))
+					keepNearest(best, bestDist, spot, dist);
+				else if (engineLeavesLane)
+					keepNearest(roomy, roomyDist, spot, dist);
+			}
+		}
+	}
+
+	const bool usesRoomy = best == CellStruct::Empty && roomy != CellStruct::Empty;
+
+	if (usesRoomy)
+		best = roomy;
+
+	// TEMP diagnostic: each slave miner spot moved off a passage mouth, or kept for want of another.
+	Debug::Log("[NeuralAI] House %d slave miner %s %u: deploy spot (%d,%d) %s a passage mouth, %s (%d,%d) around (%d,%d), "
+		"%d asked within %d cells, frame %d.\n", pMiner->Owner->ArrayIndex, pType->ID, pMiner->UniqueID, topLeft.X, topLeft.Y,
+		engineLeavesLane ? "leaves a lane of one cell on" : "stands on",
+		best == CellStruct::Empty ? "kept, no other spot" : usesRoomy ? "moved, still on a mouth but with room, to" : "moved to",
+		best.X, best.Y, around.X, around.Y, asked, maxDist, Unsorted::CurrentFrame);
+
+	if (best == CellStruct::Empty)
+		return false;
+
+	topLeft = best;
+
+	return true;
 }
 
 // The deploy site searches of the base deployers (NeuralAI.MobileFactory.inl) ask it outside the class.

@@ -236,6 +236,10 @@ public:
 	static bool IsEnabledForHouse(const HouseClass* pHouse);
 	static bool IsCampaignRestricted(const HouseClass* pHouse);
 
+	// The deploy spot of a slave miner of a Neural AI house (SlaveManagerClass::Where_To_Deploy):
+	// moves the engine's spot off a passage mouth. True when it changed topLeft.
+	static bool MoveSlaveMinerDeploySpot(TechnoClass* pMiner, CellStruct around, CellStruct& topLeft);
+
 	static void OnScenarioStart();
 	static void OnScenarioEnd(bool playerWon);
 	static void OnHeadlessFrameTick();
