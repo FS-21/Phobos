@@ -8451,10 +8451,14 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		// tank floor reached; a house without a yard keeps its base up with deployers first (user,
 		// 2026-11-22: «son ambas cosas segunda cola o de emergencias ya que si pierde el conyard a
 		// diferencia de otras casas podría mantenerse con nanocores»).
+		// The practice ground's structures-only rival has no army to put first, and never reaches a tank floor:
+		// only an attack on it holds its second queue (user, 2026-12-08, «Sí, apruébalo»: its unarmed Nanocores
+		// grow its base as a real house's do).
 		const bool underAttack = GetMacroState(pHouse).CounterUnderAttack;
 		const bool multiYardNeedsTanks = pHouse->NumConYards >= 2
 			&& ownedFrontLineVehicles < std::max(18, pHouse->NumWarFactories * 3);
-		const bool armyFirst = (underAttack || belowTankFloor || multiYardNeedsTanks) && pHouse->NumConYards > 0;
+		const bool armyWanted = (belowTankFloor || multiYardNeedsTanks) && !PracticeStructuresRival(pHouse);
+		const bool armyFirst = (underAttack || armyWanted) && pHouse->NumConYards > 0;
 
 		for (auto const& build : builds)
 		{
