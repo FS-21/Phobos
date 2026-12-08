@@ -2666,12 +2666,13 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			if (deployerLog())
 			{
 				Debug::Log("[NeuralAI] House %d deployer site: %s %u -> %s at (%d,%d), %d cells away, %s goal (%d,%d), pick %d, route %s%d waypoints "
-					"(danger %d against %d straight), risk %d, %s, reach %d cells%s, weights %d/%d, frame %d.\n",
+					"(danger %d against %d straight), risk %d, %s, reach %d cells%s, weights %d/%d, %d route checks of the house cut short so far, "
+					"frame %d.\n",
 					pHouse->ArrayIndex, pType->ID, pUnit->UniqueID, buildingName, order.Site.X, order.Site.Y,
 					static_cast<int>(here.DistanceFrom(order.Site)), PlacementGoalKindName(order.Kind), order.Goal.X, order.Goal.Y,
 					order.SitePicks, routed ? "" : "none, ", static_cast<int>(order.Route.size()), order.RouteDanger, order.StraightDanger, risk,
 					order.BehindWave ? "behind the next wave" : "alone", reach.Count, reach.Open ? "" : " (closed)",
-					macro.DeployerTripWeight[0], macro.DeployerTripWeight[1], now);
+					macro.DeployerTripWeight[0], macro.DeployerTripWeight[1], GetOpRouteDetourRanOut(pHouse->ArrayIndex), now);
 			}
 		}
 
