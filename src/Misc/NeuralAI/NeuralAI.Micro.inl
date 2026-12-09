@@ -8157,12 +8157,14 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			// TSBGGY buggies, 13 of them after one buggy on Attack.
 			static int groupSizesFrame = -1;
 			static int groupSizesHouse = -1;
+			static int groupSizesSerial = 0;
 			static std::unordered_map<DWORD, int> groupSizes;
 
-			if (groupSizesFrame != Unsorted::CurrentFrame || groupSizesHouse != pHouse->ArrayIndex)
+			if (groupSizesFrame != Unsorted::CurrentFrame || groupSizesHouse != pHouse->ArrayIndex || groupSizesSerial != NeuralMatchSerial)
 			{
 				groupSizesFrame = Unsorted::CurrentFrame;
 				groupSizesHouse = pHouse->ArrayIndex;
+				groupSizesSerial = NeuralMatchSerial;
 				groupSizes.clear();
 			}
 
@@ -8207,12 +8209,15 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			// Repairers already following each vehicle, counted once per tick and house.
 			static int repairersFollowingFrame = -1;
 			static int repairersFollowingHouse = -1;
+			static int repairersFollowingSerial = 0;
 			static std::unordered_map<DWORD, int> repairersFollowing;
 
-			if (repairersFollowingFrame != Unsorted::CurrentFrame || repairersFollowingHouse != pHouse->ArrayIndex)
+			if (repairersFollowingFrame != Unsorted::CurrentFrame || repairersFollowingHouse != pHouse->ArrayIndex
+				|| repairersFollowingSerial != NeuralMatchSerial)
 			{
 				repairersFollowingFrame = Unsorted::CurrentFrame;
 				repairersFollowingHouse = pHouse->ArrayIndex;
+				repairersFollowingSerial = NeuralMatchSerial;
 				repairersFollowing.clear();
 
 				for (auto const pRepairer : UnitClass::Array)
@@ -10179,12 +10184,15 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				// 4 ms on average, aiTickCost alarms in every match).
 				static int medicsFollowingFrame = -1;
 				static int medicsFollowingHouse = -1;
+				static int medicsFollowingSerial = 0;
 				static std::unordered_map<DWORD, int> medicsFollowing;
 
-				if (medicsFollowingFrame != Unsorted::CurrentFrame || medicsFollowingHouse != pHouse->ArrayIndex)
+				if (medicsFollowingFrame != Unsorted::CurrentFrame || medicsFollowingHouse != pHouse->ArrayIndex
+					|| medicsFollowingSerial != NeuralMatchSerial)
 				{
 					medicsFollowingFrame = Unsorted::CurrentFrame;
 					medicsFollowingHouse = pHouse->ArrayIndex;
+					medicsFollowingSerial = NeuralMatchSerial;
 					medicsFollowing.clear();
 
 					for (auto const pHealer : InfantryClass::Array)

@@ -435,14 +435,14 @@ namespace
 
 		static int standsFrame = -1;
 		static int standsHouse = -1;
-		static int standsLoad = 0;
+		static int standsSerial = 0;
 		static std::vector<std::pair<CellStruct, bool>> stands;
 
-		if (standsFrame != now || standsHouse != pHouse->ArrayIndex || standsLoad != NeuralLoadSerial)
+		if (standsFrame != now || standsHouse != pHouse->ArrayIndex || standsSerial != NeuralMatchSerial)
 		{
 			standsFrame = now;
 			standsHouse = pHouse->ArrayIndex;
-			standsLoad = NeuralLoadSerial;
+			standsSerial = NeuralMatchSerial;
 			stands.clear();
 		}
 

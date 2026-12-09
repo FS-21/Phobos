@@ -6041,15 +6041,13 @@ int NeuralAI::PlaceCompletedBuilding(BuildingClass* pFactory, BuildingClass* pBu
 	return recordPlacementFailure();
 }
 
-// Saved game loads (NeuralAI::OnSavedGameLoaded): the caches that only a frame, a house or a pointer keep apart, emptied here
-// because a load may come back to the same frame with other objects and types. A match start leaves them as they are, so new
-// matches do not change.
 namespace
 {
-	void ResetLoadOnlyMemory()
+	// Match starts and saved game loads (NeuralAI::ResetMatchMemory): the caches that only a frame, a house or a pointer keep
+	// apart, emptied here because the first query of the next match in the same process, or of a load, may fall on the
+	// frame of the last query before it, with other objects and types. In a new process they are still empty here.
+	void ResetFrameCaches()
 	{
-		NeuralLoadSerial++;
-
 		FootprintCache.clear();
 		FootprintCacheFrame = -1;
 		FootprintCacheCount = -1;
@@ -6060,7 +6058,11 @@ namespace
 		// The vision maps are rebuilt on their next use.
 		VisionMapFrame = -1;
 		VisionMapOwner = -1;
+	}
 
+	// Saved game loads only (NeuralAI::OnSavedGameLoaded): what a match start sets up elsewhere and a load has to start again.
+	void ResetLoadOnlyMemory()
+	{
 		// What each house explored starts again, as in a new match (GetHouseExploredMap sizes the maps again on use). The
 		// reveals and reshrouds of the map are counted from here on.
 		for (auto& explored : HouseExploredMaps)
