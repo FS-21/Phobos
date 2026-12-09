@@ -665,6 +665,11 @@ DEFINE_HOOK(0x444F39, BuildingClass_ExitObject_PlaceBuilding_NeuralAI, 0x6)
 
 	pHouse->ProducingBuildingTypeIndex = -1;
 
+	// TEMP diagnostic (placement index test, 2026-12-09): every cell the AI places a building at, to compare
+	// the placements of two builds playing the same match.
+	Debug::Log("[NeuralAI] House %d placement TEMP: %s at (%d,%d), frame %d.\n", pHouse->ArrayIndex, pBuilding->Type->ID,
+		bestCell.X, bestCell.Y, Unsorted::CurrentFrame);
+
 	const int coordX = (static_cast<int>(bestCell.X) << 8) + 128;
 	const int coordY = (static_cast<int>(bestCell.Y) << 8) + 128;
 
