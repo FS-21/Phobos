@@ -815,7 +815,7 @@ namespace
 
 		for (auto const pAlly : HouseClass::Array)
 		{
-			if (pAlly && pAlly != pHouse && !pAlly->Defeated && !pAlly->IsNeutral() && !pAlly->IsObserver()
+			if (pAlly && pAlly != pHouse && !pAlly->Defeated && !pAlly->IsNeutral() && !NeuralAI::IsSpectatorHouse(pAlly)
 				&& pHouse->IsAlliedWith(pAlly))
 			{
 				state.Allies++;

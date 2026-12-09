@@ -279,7 +279,7 @@ namespace
 
 		for (auto const pOther : HouseClass::Array)
 		{
-			if (pOther && pOther != pHouse && !pOther->Defeated && !pOther->IsObserver() && !pOther->IsNeutral() && !pHouse->IsAlliedWith(pOther)
+			if (pOther && pOther != pHouse && !pOther->Defeated && !NeuralAI::IsSpectatorHouse(pOther) && !pOther->IsNeutral() && !pHouse->IsAlliedWith(pOther)
 				&& (pOther->OwnedBuildings > 0 || pOther->OwnedUnits > 0 || pOther->OwnedInfantry > 0))
 			{
 				enemiesAlive = true;
@@ -2377,7 +2377,7 @@ namespace
 		for (auto const pTechno : TechnoClass::Array)
 		{
 			if (!pTechno || pTechno->InLimbo || !pTechno->IsAlive || !pTechno->Owner || pTechno->Owner == pHouse
-				|| pHouse->IsAlliedWith(pTechno->Owner) || pTechno->Owner->IsNeutral() || pTechno->Owner->IsObserver()
+				|| pHouse->IsAlliedWith(pTechno->Owner) || pTechno->Owner->IsNeutral() || NeuralAI::IsSpectatorHouse(pTechno->Owner)
 				|| pTechno->CloakState == CloakState::Cloaked)
 			{
 				continue;
@@ -2449,7 +2449,7 @@ namespace
 
 		for (auto const pOther : HouseClass::Array)
 		{
-			if (pOther && pOther != pHouse && !pOther->Defeated && !pOther->IsNeutral() && !pOther->IsObserver()
+			if (pOther && pOther != pHouse && !pOther->Defeated && !pOther->IsNeutral() && !NeuralAI::IsSpectatorHouse(pOther)
 				&& !(pOther->Type && pOther->Type->MultiplayPassive) && !pHouse->IsAlliedWith(pOther))
 			{
 				enemies++;

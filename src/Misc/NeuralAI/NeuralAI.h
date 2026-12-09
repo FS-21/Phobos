@@ -234,6 +234,9 @@ public:
 	static void Shutdown();
 
 	static bool IsEnabledForHouse(const HouseClass* pHouse);
+	// A spectator of a multiplayer or skirmish match, the same on every client of a LAN game. HouseClass::IsObserver is
+	// true for the local client's spectator only, so each client took the others' spectators for real houses.
+	static bool IsSpectatorHouse(const HouseClass* pHouse);
 	static bool IsCampaignRestricted(const HouseClass* pHouse);
 
 	// The deploy spot of a slave miner of a Neural AI house (SlaveManagerClass::Where_To_Deploy):

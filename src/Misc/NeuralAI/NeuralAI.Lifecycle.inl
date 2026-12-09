@@ -115,9 +115,54 @@ void NeuralAI::Shutdown()
 	}
 }
 
+// A human house with no start position, or of the Observer country. Both come from the scenario, so every client of a LAN
+// game agrees. Never in a campaign, where the human player has no start position either.
+bool NeuralAI::IsSpectatorHouse(const HouseClass* pHouse)
+{
+	if (!pHouse || !pHouse->IsHumanPlayer || SessionClass::IsCampaign())
+		return false;
+
+	if (pHouse->GetSpawnPosition() == -1)
+		return true;
+
+	return pHouse->Type && !_stricmp(pHouse->Type->ID, "Observer");
+}
+
+namespace
+{
+	// TEMP diagnostic (spectator fix, 2026-12-09): the houses this client takes for spectators, once a match and once after
+	// a load, to compare the clients of a LAN game. The local spectator is shown apart: it is the only one that differs.
+	void LogSpectatorHousesOnce(bool loadedFromSave)
+	{
+		static int loggedSerial = -1;
+
+		if (loggedSerial == NeuralMatchSerial)
+			return;
+
+		loggedSerial = NeuralMatchSerial;
+
+		std::string houses;
+
+		for (auto const pHouse : HouseClass::Array)
+		{
+			if (NeuralAI::IsSpectatorHouse(pHouse))
+			{
+				if (!houses.empty())
+					houses += ", ";
+
+				houses += std::to_string(pHouse->ArrayIndex);
+			}
+		}
+
+		Debug::Log("[NeuralAI] Spectator houses (TEMP): frame %d, loaded %d: %s; local spectator %d\n", Unsorted::CurrentFrame,
+			loadedFromSave ? 1 : 0, houses.empty() ? "none" : houses.c_str(),
+			HouseClass::Observer ? HouseClass::Observer->ArrayIndex : -1);
+	}
+}
+
 bool NeuralAI::IsEnabledForHouse(const HouseClass* pHouse)
 {
-	if (!pHouse || pHouse->IsControlledByHuman() || pHouse->IsNeutral() || pHouse->IsObserver() || pHouse->Defeated)
+	if (!pHouse || pHouse->IsControlledByHuman() || pHouse->IsNeutral() || NeuralAI::IsSpectatorHouse(pHouse) || pHouse->Defeated)
 		return false;
 
 	if (pHouse->Type && pHouse->Type->MultiplayPassive)
@@ -796,7 +841,7 @@ void NeuralAI::LoadOrResetBackpack(bool onLoad)
 		int humanCount = 0;
 		for (auto const pH : HouseClass::Array)
 		{
-			if (pH && (pH->IsControlledByHuman() || (!onLoad && pH->IsObserver())))
+			if (pH && (pH->IsControlledByHuman() || (!onLoad && NeuralAI::IsSpectatorHouse(pH))))
 				humanCount++;
 		}
 
@@ -1585,7 +1630,7 @@ void NeuralAI::OnScenarioEnd(bool playerWon)
 
 	for (auto const pHouse : HouseClass::Array)
 	{
-		if (!pHouse || pHouse->IsNeutral() || pHouse->IsObserver())
+		if (!pHouse || pHouse->IsNeutral() || NeuralAI::IsSpectatorHouse(pHouse))
 			continue;
 
 		const int score = HouseMatchScore(pHouse);
@@ -2048,7 +2093,7 @@ static int CountKillsAndCaptures()
 
 	for (auto const pHouse : HouseClass::Array)
 	{
-		if (!pHouse || pHouse->IsNeutral() || pHouse->IsObserver())
+		if (!pHouse || pHouse->IsNeutral() || NeuralAI::IsSpectatorHouse(pHouse))
 			continue;
 
 		total += pHouse->TotalKilledUnits + pHouse->TotalKilledBuildings + pHouse->StolenBuildingsCredits;
@@ -2220,7 +2265,7 @@ void NeuralAI::OnHeadlessFrameTick()
 
 	for (auto const pHouse : HouseClass::Array)
 	{
-		if (!pHouse || pHouse->IsNeutral() || pHouse->IsObserver())
+		if (!pHouse || pHouse->IsNeutral() || NeuralAI::IsSpectatorHouse(pHouse))
 			continue;
 
 		totalKillsAndCaptures
@@ -2366,7 +2411,7 @@ void NeuralAI::OnHeadlessFrameTick()
 
 		for (auto const pHouse : HouseClass::Array)
 		{
-			if (!pHouse || pHouse->IsNeutral() || pHouse->IsObserver() || pHouse->Defeated)
+			if (!pHouse || pHouse->IsNeutral() || NeuralAI::IsSpectatorHouse(pHouse) || pHouse->Defeated)
 				continue;
 
 			const int score = HouseMatchScore(pHouse);

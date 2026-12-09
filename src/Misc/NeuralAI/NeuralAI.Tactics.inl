@@ -4909,7 +4909,7 @@ namespace
 
 		for (auto const pOther : HouseClass::Array)
 		{
-			if (pOther && pOther != pHouse && !pHouse->IsAlliedWith(pOther) && !pOther->IsNeutral() && !pOther->IsObserver()
+			if (pOther && pOther != pHouse && !pHouse->IsAlliedWith(pOther) && !pOther->IsNeutral() && !NeuralAI::IsSpectatorHouse(pOther)
 				&& !pOther->Defeated && pOther->ArrayIndex >= 0 && pOther->ArrayIndex < 8)
 			{
 				enemies.push_back(pOther);
@@ -5145,7 +5145,7 @@ namespace
 		{
 			if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type || !pBld->Owner || pBld->Owner == pHouse
 				|| pHouse->IsAlliedWith(pBld->Owner) || pBld->Owner->IsNeutral() || pBld->Owner->Defeated
-				|| pBld->Owner->IsObserver() || pBld->Type->Insignificant || !IsEnemyBuildingKnown(pHouse, pBld))
+				|| NeuralAI::IsSpectatorHouse(pBld->Owner) || pBld->Type->Insignificant || !IsEnemyBuildingKnown(pHouse, pBld))
 			{
 				continue;
 			}
