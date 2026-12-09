@@ -352,8 +352,9 @@ namespace
 						firstZone = zone;
 				}
 
-				Debug::Log("[NeuralAI] TEMP water sizes: %d bodies before, %d now, %d judged wrong by the old count, first zone %d, "
-					"counted in %.3f ms, frame %d.\n", static_cast<int>(oldZoneCells.size()), static_cast<int>(WaterZoneCells.size()),
+				Debug::Log("[NeuralAI] TEMP water sizes: %s (drop %d of that kind), %d bodies before, %d now, %d judged wrong by the "
+					"old count, first zone %d, counted in %.3f ms, frame %d.\n", ZoneDropKindName(oldMark, WaterZoneMark),
+					CountZoneDrop(1, oldMark, WaterZoneMark), static_cast<int>(oldZoneCells.size()), static_cast<int>(WaterZoneCells.size()),
 					wrongZones, firstZone, ElapsedMs(countStart), Unsorted::CurrentFrame);
 			}
 		}

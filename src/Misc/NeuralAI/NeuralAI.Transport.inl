@@ -782,10 +782,11 @@ namespace
 				}
 			}
 
-			Debug::Log("[NeuralAI] TEMP naval shores: movement zone %d, %d kept, %d checked, %d wrong now, %d of them change a reach, "
-				"first (%d,%d) zone %d from %.1f to %.1f cells, frame %d.\n", static_cast<int>(movementZone),
-				static_cast<int>(cache.size()), checkedAnswers, wrongAnswers, changedReaches, firstWrong.X, firstWrong.Y, firstZone,
-				firstKept, firstNow, Unsorted::CurrentFrame);
+			Debug::Log("[NeuralAI] TEMP naval shores: movement zone %d, %s (drop %d of that kind), %d kept, %d checked, %d wrong now, "
+				"%d of them change a reach, first (%d,%d) zone %d from %.1f to %.1f cells, frame %d.\n", static_cast<int>(movementZone),
+				ZoneDropKindName(oldMark, kept.Mark), CountZoneDrop(0, oldMark, kept.Mark), static_cast<int>(cache.size()),
+				checkedAnswers, wrongAnswers, changedReaches, firstWrong.X, firstWrong.Y, firstZone, firstKept, firstNow,
+				Unsorted::CurrentFrame);
 		}
 
 		if (dropped || cache.size() > 65536)
