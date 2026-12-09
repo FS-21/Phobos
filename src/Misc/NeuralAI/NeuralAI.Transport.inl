@@ -677,28 +677,10 @@ namespace
 		int Level { 0 };
 	};
 
-	NavalShore NearestNavalShore(const CellStruct& cell, MovementZone movementZone, int zone)
+	// TEMP diagnostic (zone numbers, 2026-11-30): the search and the reach test apart from the cache, to
+	// check the kept answers when the numbers change.
+	NavalShore FindNavalShore(const CellStruct& cell, MovementZone movementZone, int zone)
 	{
-		struct KeptShores
-		{
-			ZoneNumberingMark Mark {};
-			std::unordered_map<unsigned long long, NavalShore> Shores {};
-		};
-
-		static std::map<MovementZone, KeptShores> keptShores;
-		auto& kept = keptShores[movementZone];
-		auto& cache = kept.Shores;
-
-		if (kept.Mark.Renew(movementZone) || cache.size() > 65536)
-			cache.clear();
-
-		const unsigned long long key = (static_cast<unsigned long long>(static_cast<unsigned int>(zone)) << 20)
-			| (static_cast<unsigned long long>(static_cast<unsigned short>(cell.X) & 0x3FFu) << 10)
-			| static_cast<unsigned long long>(static_cast<unsigned short>(cell.Y) & 0x3FFu);
-
-		if (auto const it = cache.find(key); it != cache.end())
-			return it->second;
-
 		NavalShore shore { static_cast<float>(NavalShoreSearchCells + 1), 0 };
 
 		for (int r = 0; r <= NavalShoreSearchCells && r < shore.Cells; ++r)
@@ -727,6 +709,102 @@ namespace
 			}
 		}
 
+		return shore;
+	}
+
+	bool IsShoreWithinReach(const NavalShore& shore, const CellStruct& target, int reachLeptons)
+	{
+		if (shore.Cells > NavalShoreSearchCells)
+			return false;
+
+		auto const pTargetCell = MapClass::Instance.TryGetCellAt(target);
+		const double flat = shore.Cells * Unsorted::LeptonsPerCell;
+		const double rise = pTargetCell ? std::max(0, pTargetCell->Level - shore.Level) * Unsorted::LevelHeight : 0.0;
+
+		return std::sqrt(flat * flat + rise * rise) + NavalReachMarginLeptons <= reachLeptons;
+	}
+
+	NavalShore NearestNavalShore(const CellStruct& cell, MovementZone movementZone, int zone, int askedReach = 0)
+	{
+		struct KeptShores
+		{
+			ZoneNumberingMark Mark {};
+			std::unordered_map<unsigned long long, NavalShore> Shores {};
+			std::unordered_map<unsigned long long, int> Reaches {}; // TEMP diagnostic: the last reach asked for
+		};
+
+		static std::map<MovementZone, KeptShores> keptShores;
+		auto& kept = keptShores[movementZone];
+		auto& cache = kept.Shores;
+		const ZoneNumberingMark oldMark = kept.Mark; // TEMP diagnostic
+		const bool dropped = kept.Mark.Renew(movementZone);
+
+		// TEMP diagnostic (zone numbers, 2026-11-30): how many of the kept answers are wrong under the new
+		// numbers, and how many of those change a reach test that was asked for.
+		if (AreZonesRenumbered(oldMark, kept.Mark) && !cache.empty())
+		{
+			constexpr int CheckedAnswers = 32;
+			int checkedAnswers = 0;
+			int wrongAnswers = 0;
+			int changedReaches = 0;
+			CellStruct firstWrong = CellStruct::Empty;
+			int firstZone = -1;
+			float firstKept = 0.0f;
+			float firstNow = 0.0f;
+
+			for (auto const& [oldKey, oldShore] : cache)
+			{
+				if (checkedAnswers >= CheckedAnswers)
+					break;
+
+				checkedAnswers++;
+				const CellStruct oldCell { static_cast<short>((oldKey >> 10) & 0x3FFu), static_cast<short>(oldKey & 0x3FFu) };
+				const int oldZone = static_cast<int>(static_cast<unsigned int>(oldKey >> 20));
+				const NavalShore newShore = FindNavalShore(oldCell, movementZone, oldZone);
+
+				if (newShore.Cells == oldShore.Cells && newShore.Level == oldShore.Level)
+					continue;
+
+				if (++wrongAnswers == 1)
+				{
+					firstWrong = oldCell;
+					firstZone = oldZone;
+					firstKept = oldShore.Cells;
+					firstNow = newShore.Cells;
+				}
+
+				auto const itReach = kept.Reaches.find(oldKey);
+
+				if (itReach != kept.Reaches.end()
+					&& IsShoreWithinReach(oldShore, oldCell, itReach->second) != IsShoreWithinReach(newShore, oldCell, itReach->second))
+				{
+					changedReaches++;
+				}
+			}
+
+			Debug::Log("[NeuralAI] TEMP naval shores: movement zone %d, %d kept, %d checked, %d wrong now, %d of them change a reach, "
+				"first (%d,%d) zone %d from %.1f to %.1f cells, frame %d.\n", static_cast<int>(movementZone),
+				static_cast<int>(cache.size()), checkedAnswers, wrongAnswers, changedReaches, firstWrong.X, firstWrong.Y, firstZone,
+				firstKept, firstNow, Unsorted::CurrentFrame);
+		}
+
+		if (dropped || cache.size() > 65536)
+		{
+			cache.clear();
+			kept.Reaches.clear();
+		}
+
+		const unsigned long long key = (static_cast<unsigned long long>(static_cast<unsigned int>(zone)) << 20)
+			| (static_cast<unsigned long long>(static_cast<unsigned short>(cell.X) & 0x3FFu) << 10)
+			| static_cast<unsigned long long>(static_cast<unsigned short>(cell.Y) & 0x3FFu);
+
+		if (askedReach > 0)
+			kept.Reaches[key] = askedReach;
+
+		if (auto const it = cache.find(key); it != cache.end())
+			return it->second;
+
+		const NavalShore shore = FindNavalShore(cell, movementZone, zone);
 		cache.emplace(key, shore);
 
 		return shore;
@@ -844,16 +922,7 @@ namespace
 	// the engine measures a straight shot in three dimensions, so a building on a cliff is farther.
 	bool IsNavalShoreWithin(const CellStruct& target, MovementZone movementZone, int zone, int reachLeptons)
 	{
-		const NavalShore shore = NearestNavalShore(target, movementZone, zone);
-
-		if (shore.Cells > NavalShoreSearchCells)
-			return false;
-
-		auto const pTargetCell = MapClass::Instance.TryGetCellAt(target);
-		const double flat = shore.Cells * Unsorted::LeptonsPerCell;
-		const double rise = pTargetCell ? std::max(0, pTargetCell->Level - shore.Level) * Unsorted::LevelHeight : 0.0;
-
-		return std::sqrt(flat * flat + rise * rise) + NavalReachMarginLeptons <= reachLeptons;
+		return IsShoreWithinReach(NearestNavalShore(target, movementZone, zone, reachLeptons), target, reachLeptons);
 	}
 
 	// Does a water-bound unit hit a land cell from its own sea (NavalLandReach, against the building that

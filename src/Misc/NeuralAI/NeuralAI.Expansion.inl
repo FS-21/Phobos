@@ -299,8 +299,15 @@ namespace
 
 	bool IsUsefulWaterZone(int waterZone)
 	{
+		const ZoneNumberingMark oldMark = WaterZoneMark; // TEMP diagnostic
+
 		if (WaterZoneMark.Renew(MovementZone::Water) || LargestWaterZoneCells < 0)
 		{
+			// TEMP diagnostic (zone numbers, 2026-11-30): the count before the change, and the time of the new one.
+			const std::map<int, int> oldZoneCells = WaterZoneCells;
+			const int oldLargest = LargestWaterZoneCells;
+			LARGE_INTEGER countStart {};
+			QueryPerformanceCounter(&countStart);
 			WaterZoneCells.clear();
 			LargestWaterZoneCells = 0;
 			LTRBStruct bounds = MapClass::Instance.MapCoordBounds;
@@ -327,6 +334,28 @@ namespace
 
 			for (auto const& [zone, cells] : WaterZoneCells)
 				LargestWaterZoneCells = std::max(LargestWaterZoneCells, cells);
+
+			// TEMP diagnostic (zone numbers, 2026-11-30): the bodies of water the old count judges wrong now.
+			if (oldLargest >= 0 && AreZonesRenumbered(oldMark, WaterZoneMark))
+			{
+				int wrongZones = 0;
+				int firstZone = -1;
+
+				for (auto const& [zone, cells] : WaterZoneCells)
+				{
+					auto const itOld = oldZoneCells.find(zone);
+					const int oldCells = itOld != oldZoneCells.end() ? itOld->second : 0;
+					const bool usefulBefore = oldCells >= 150 && oldCells * 5 >= oldLargest;
+					const bool usefulNow = cells >= 150 && cells * 5 >= LargestWaterZoneCells;
+
+					if (usefulBefore != usefulNow && ++wrongZones == 1)
+						firstZone = zone;
+				}
+
+				Debug::Log("[NeuralAI] TEMP water sizes: %d bodies before, %d now, %d judged wrong by the old count, first zone %d, "
+					"counted in %.3f ms, frame %d.\n", static_cast<int>(oldZoneCells.size()), static_cast<int>(WaterZoneCells.size()),
+					wrongZones, firstZone, ElapsedMs(countStart), Unsorted::CurrentFrame);
+			}
 		}
 
 		auto const it = WaterZoneCells.find(waterZone);
