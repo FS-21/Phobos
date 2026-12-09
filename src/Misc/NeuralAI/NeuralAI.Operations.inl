@@ -2885,10 +2885,10 @@ namespace
 			}
 		}
 
-		// A shuttle whose field got a refinery of ours is done: its harvesters unload there. A carryall
-		// of it that holds a harvester sets it down first (the normal logic below goes on), for
-		// ShuttleCarryallDropWaitFrames at most: endOp does not unload, and a carryall let go with its
-		// load looped on its landing to the end of the match (Z1 scene z1_17).
+		// A shuttle whose field got a refinery of ours is done: its harvesters unload there. A transport
+		// of it (carryall, hover or boat) that holds a harvester sets it down first (the normal logic below
+		// goes on), for ShuttleLoadDropWaitFrames at most: endOp does not unload, and a carryall let go with
+		// its load looped on its landing to the end of the match (Z1 scene z1_17).
 		if (shuttle)
 		{
 			bool fieldRefinery = false;
@@ -2903,38 +2903,34 @@ namespace
 				}
 			}
 
-			if (fieldRefinery)
+			// A refinery gone while the shuttle waited: a later one starts a wait of its own.
+			if (!fieldRefinery)
+				op.LoadDropWaitSince = -1;
+			else
 			{
-				int carried = 0;
+				const int carried = static_cast<int>(aboardOf.size());
+				const int waited = op.LoadDropWaitSince < 0 ? 0 : now - op.LoadDropWaitSince;
 
-				for (auto const& [passenger, carrier] : aboardOf)
+				if (carried > 0 && waited < ShuttleLoadDropWaitFrames)
 				{
-					if (GetOpCarrier(find(carrier)) == OpCarrier::Carryall)
-						carried++;
-				}
-
-				const int waited = op.CarryallDropWaitSince < 0 ? 0 : now - op.CarryallDropWaitSince;
-
-				if (carried > 0 && waited < ShuttleCarryallDropWaitFrames)
-				{
-					if (op.CarryallDropWaitSince < 0)
+					if (op.LoadDropWaitSince < 0)
 					{
-						op.CarryallDropWaitSince = now;
+						op.LoadDropWaitSince = now;
 						Debug::Log("[NeuralAI] House %d shuttle op %d: a refinery of ours on the field, it waits for %d harvesters "
-							"aboard carryalls to be set down (%d frames at most), frame %d.\n", houseIndex, op.Id, carried,
-							ShuttleCarryallDropWaitFrames, now);
+							"aboard its transports to be set down (%d frames at most), frame %d.\n", houseIndex, op.Id, carried,
+							ShuttleLoadDropWaitFrames, now);
 					}
 				}
 				else
 				{
 					if (carried > 0)
 					{
-						Debug::Log("[NeuralAI] House %d shuttle op %d: %d harvesters still aboard carryalls after %d frames, it ends "
-							"anyway, frame %d.\n", houseIndex, op.Id, carried, waited, now);
+						Debug::Log("[NeuralAI] House %d shuttle op %d: %d harvesters still aboard its transports after %d frames, it "
+							"ends anyway, frame %d.\n", houseIndex, op.Id, carried, waited, now);
 					}
-					else if (op.CarryallDropWaitSince >= 0)
+					else if (op.LoadDropWaitSince >= 0)
 					{
-						Debug::Log("[NeuralAI] House %d shuttle op %d: the carryalls set their loads down after %d frames, frame %d.\n",
+						Debug::Log("[NeuralAI] House %d shuttle op %d: its transports set their loads down after %d frames, frame %d.\n",
 							houseIndex, op.Id, waited, now);
 					}
 
