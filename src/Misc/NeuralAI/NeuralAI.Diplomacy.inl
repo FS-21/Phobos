@@ -31,7 +31,7 @@ namespace
 		for (auto const pOther : HouseClass::Array)
 		{
 			if (pOther && pOther != pHouse && pOther->ArrayIndex >= 0 && pOther->Type && !pOther->IsNeutral()
-				&& !pOther->IsObserver() && !pOther->IsInitiallyObserver() && pHouse->Allies.Contains(pOther->ArrayIndex))
+				&& !NeuralAI::IsSpectatorHouse(pOther) && pHouse->Allies.Contains(pOther->ArrayIndex))
 			{
 				return true;
 			}
@@ -403,7 +403,7 @@ namespace
 		for (auto const pOther : HouseClass::Array)
 		{
 			if (!pOther || pOther->ArrayIndex < 0 || pOther->ArrayIndex >= 8 || !pOther->Type || pOther->IsNeutral()
-				|| pOther->IsObserver() || pOther->IsInitiallyObserver())
+				|| NeuralAI::IsSpectatorHouse(pOther))
 			{
 				continue;
 			}

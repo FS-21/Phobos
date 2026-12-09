@@ -1048,7 +1048,7 @@ void NeuralAI::UpdateTelemetrySnapshot(bool matchEnded, int winnerHouseIdx, bool
 
 	for (auto const pHouse : HouseClass::Array)
 	{
-		if (!pHouse || pHouse->IsNeutral() || pHouse->IsObserver() || hCount >= 8)
+		if (!pHouse || pHouse->IsNeutral() || NeuralAI::IsSpectatorHouse(pHouse) || hCount >= 8)
 			continue;
 
 		auto const pExt = HouseExt::Fetch(pHouse);
@@ -1259,7 +1259,7 @@ void NeuralAI::UpdateTelemetrySnapshot(bool matchEnded, int winnerHouseIdx, bool
 
 		for (auto const pLiveH : HouseClass::Array)
 		{
-			if (!pLiveH || pLiveH->IsNeutral() || pLiveH->IsObserver() || pLiveH->Defeated)
+			if (!pLiveH || pLiveH->IsNeutral() || NeuralAI::IsSpectatorHouse(pLiveH) || pLiveH->Defeated)
 				continue;
 
 			if (pLiveH->OwnedBuildings > 0 || pLiveH->OwnedUnits > 0 || pLiveH->OwnedInfantry > 0)
@@ -2015,7 +2015,7 @@ void NeuralAI::UpdateTelemetrySnapshot(bool matchEnded, int winnerHouseIdx, bool
 			{
 				auto const pH = HouseClass::Array.GetItem(hi);
 
-				if (!pH || pH->Defeated || pH->IsNeutral() || pH->IsObserver())
+				if (!pH || pH->Defeated || pH->IsNeutral() || NeuralAI::IsSpectatorHouse(pH))
 					continue;
 
 				auto const& hMacro = GetMacroState(pH);
@@ -2416,7 +2416,7 @@ void NeuralAI::UpdateTelemetrySnapshot(bool matchEnded, int winnerHouseIdx, bool
 		for (auto const pBld : BuildingClass::Array)
 		{
 			if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Owner || !pBld->Type || pBld->Type->InvisibleInGame
-				|| pBld->Owner->IsNeutral() || pBld->Owner->IsObserver())
+				|| pBld->Owner->IsNeutral() || NeuralAI::IsSpectatorHouse(pBld->Owner))
 			{
 				continue;
 			}
@@ -2473,7 +2473,7 @@ void NeuralAI::UpdateTelemetrySnapshot(bool matchEnded, int winnerHouseIdx, bool
 		for (auto const pUnit : UnitClass::Array)
 		{
 			if (!pUnit || pUnit->InLimbo || !pUnit->IsAlive || !pUnit->Owner || pUnit->Owner->IsNeutral()
-				|| pUnit->Owner->IsObserver())
+				|| NeuralAI::IsSpectatorHouse(pUnit->Owner))
 			{
 				continue;
 			}
@@ -2526,7 +2526,7 @@ void NeuralAI::UpdateTelemetrySnapshot(bool matchEnded, int winnerHouseIdx, bool
 		for (auto const pAircraft : AircraftClass::Array)
 		{
 			if (!pAircraft || pAircraft->InLimbo || !pAircraft->IsAlive || !pAircraft->Owner || pAircraft->Owner->IsNeutral()
-				|| pAircraft->Owner->IsObserver())
+				|| NeuralAI::IsSpectatorHouse(pAircraft->Owner))
 			{
 				continue;
 			}
@@ -2562,7 +2562,7 @@ void NeuralAI::UpdateTelemetrySnapshot(bool matchEnded, int winnerHouseIdx, bool
 		for (auto const pInf : InfantryClass::Array)
 		{
 			if (!pInf || pInf->InLimbo || !pInf->IsAlive || !pInf->Owner || pInf->Owner->IsNeutral()
-				|| pInf->Owner->IsObserver())
+				|| NeuralAI::IsSpectatorHouse(pInf->Owner))
 			{
 				continue;
 			}

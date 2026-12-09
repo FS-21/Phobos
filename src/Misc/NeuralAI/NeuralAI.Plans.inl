@@ -3327,7 +3327,7 @@ namespace
 		{
 			if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Owner || pBld->Owner == pHouse
 				|| !pBld->Type->ConstructionYard || !pBld->Type->EligibileForAllyBuilding || !pHouse->IsAlliedWith(pBld->Owner)
-				|| pBld->Owner->IsNeutral() || pBld->Owner->IsObserver() || pBld->Owner->Defeated)
+				|| pBld->Owner->IsNeutral() || NeuralAI::IsSpectatorHouse(pBld->Owner) || pBld->Owner->Defeated)
 			{
 				continue;
 			}
@@ -4087,8 +4087,8 @@ namespace
 
 		for (auto const pOther : HouseClass::Array)
 		{
-			if (pOther && pOther != pHouse && pOther->IsControlledByHuman() && !pOther->IsNeutral() && !pOther->IsObserver()
-				&& !pOther->IsInitiallyObserver() && !pOther->Defeated && !pHouse->IsAlliedWith(pOther))
+			if (pOther && pOther != pHouse && pOther->IsControlledByHuman() && !pOther->IsNeutral()
+				&& !NeuralAI::IsSpectatorHouse(pOther) && !pOther->Defeated && !pHouse->IsAlliedWith(pOther))
 			{
 				humanEnemy = true;
 				break;
@@ -6252,7 +6252,7 @@ namespace
 				for (auto const pBld : BuildingClass::Array)
 				{
 					if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type || !pBld->Owner || pBld->Type->Insignificant
-						|| pBld->Type->InvisibleInGame || pBld->Owner->IsNeutral() || pBld->Owner->IsObserver() || pBld->Owner->Defeated
+						|| pBld->Type->InvisibleInGame || pBld->Owner->IsNeutral() || NeuralAI::IsSpectatorHouse(pBld->Owner) || pBld->Owner->Defeated
 						|| (pBld->Owner != pHouse && !pHouse->IsAlliedWith(pBld->Owner)))
 					{
 						continue;
@@ -8907,7 +8907,7 @@ namespace
 				for (auto const pEnemy : HouseClass::Array)
 				{
 					if (!pEnemy || pEnemy == pHouse || pHouse->IsAlliedWith(pEnemy) || pEnemy->IsNeutral() || pEnemy->Defeated
-						|| pEnemy->IsObserver())
+						|| NeuralAI::IsSpectatorHouse(pEnemy))
 					{
 						continue;
 					}
@@ -10601,7 +10601,7 @@ namespace
 					auto const pFoot = abstract_cast<FootClass*>(pTech);
 
 					if (!pFoot || !pFoot->IsAlive || pFoot->InLimbo || !pFoot->Owner || pFoot->Owner == pHouse
-						|| !pHouse->IsAlliedWith(pFoot->Owner) || pFoot->Owner->IsNeutral() || pFoot->Owner->IsObserver()
+						|| !pHouse->IsAlliedWith(pFoot->Owner) || pFoot->Owner->IsNeutral() || NeuralAI::IsSpectatorHouse(pFoot->Owner)
 						|| pFoot->WhatAmI() == AbstractType::Aircraft)
 					{
 						continue;

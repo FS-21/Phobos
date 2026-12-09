@@ -207,7 +207,7 @@ void NeuralAI::ExtractFogFilteredFeatures(HouseClass* pHouse, std::array<int8_t,
 				camouflageAmbushAndGroveScore += 3;
 			}
 		}
-		else if (pBld->Owner && !pBld->Owner->IsNeutral() && !pBld->Owner->IsObserver() && !pHouse->IsAlliedWith(pBld->Owner))
+		else if (pBld->Owner && !pBld->Owner->IsNeutral() && !NeuralAI::IsSpectatorHouse(pBld->Owner) && !pHouse->IsAlliedWith(pBld->Owner))
 		{
 			if (knownEnemyBuildingIds.count(pBld->UniqueID) > 0 || IsCellVisibleToAI(pHouse, pBld->GetCell()))
 			{
@@ -224,7 +224,7 @@ void NeuralAI::ExtractFogFilteredFeatures(HouseClass* pHouse, std::array<int8_t,
 
 	for (auto const pOtherHouse : HouseClass::Array)
 	{
-		if (!pOtherHouse || pOtherHouse->IsNeutral() || pOtherHouse->IsObserver() || pOtherHouse->Defeated)
+		if (!pOtherHouse || pOtherHouse->IsNeutral() || NeuralAI::IsSpectatorHouse(pOtherHouse) || pOtherHouse->Defeated)
 			continue;
 
 		const bool isEnemyH = (pOtherHouse != pHouse && !pHouse->IsAlliedWith(pOtherHouse));
@@ -380,7 +380,7 @@ void NeuralAI::ExtractFogFilteredFeatures(HouseClass* pHouse, std::array<int8_t,
 			continue;
 		}
 
-		if (pHouse->IsAlliedWith(pOwner) || pOwner->IsNeutral() || pOwner->IsObserver())
+		if (pHouse->IsAlliedWith(pOwner) || pOwner->IsNeutral() || NeuralAI::IsSpectatorHouse(pOwner))
 			continue;
 
 		const CellStruct cellCoords = pTechno->GetMapCoords();
@@ -946,7 +946,7 @@ void NeuralAI::ExtractFogFilteredFeatures(HouseClass* pHouse, std::array<int8_t,
 	int aliveEnemyHouses = 0;
 	for (auto const pOther : HouseClass::Array)
 	{
-		if (!pOther || pOther == pHouse || pOther->IsNeutral() || pOther->IsObserver() || pOther->Defeated
+		if (!pOther || pOther == pHouse || pOther->IsNeutral() || NeuralAI::IsSpectatorHouse(pOther) || pOther->Defeated
 			|| pHouse->IsAlliedWith(pOther))
 		{
 			continue;
