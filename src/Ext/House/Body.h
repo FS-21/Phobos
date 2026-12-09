@@ -54,15 +54,6 @@ struct AttackedBuildingRecord
 	}
 };
 
-struct PlacingBuildingStruct
-{
-	BuildingTypeClass* Type;
-	BuildingTypeClass* DrawType;
-	int Times;
-	CDTimerClass Timer;
-	CellStruct TopLeft;
-};
-
 class HouseExt final : public AbstractExt, public Detach::Listener<BuildingClass>
 {
   public:
@@ -358,9 +349,27 @@ class HouseExt final : public AbstractExt, public Detach::Listener<BuildingClass
 
 	std::vector<BuildingClass*> Academies;
 
+	struct PlacingBuildingStruct
+	{
+		BuildingTypeClass* Type { nullptr };
+		BuildingTypeClass* DrawType { nullptr };
+		int Times { 0 };
+		CDTimerClass Timer {};
+		CellStruct TopLeft { CellStruct::Empty };
+
+		PlacingBuildingStruct() = default;
+
+		bool Load(PhobosStreamReader& stm, bool registerForChange);
+		bool Save(PhobosStreamWriter& stm) const;
+
+	private:
+		template <typename T>
+		bool Serialize(T& stm);
+	};
+
 	std::vector<UnitClass*> OwnedDeployingUnits;
-	PlacingBuildingStruct Common;
-	PlacingBuildingStruct Combat;
+	HouseExt::PlacingBuildingStruct Common;
+	HouseExt::PlacingBuildingStruct Combat;
 
 	HouseExt(HouseClass* OwnerObject)
 	    : AbstractExt(OwnerObject), TargetAlliedFallbackHouse{nullptr}, PowerPlantEnhancers{},
@@ -404,8 +413,8 @@ class HouseExt final : public AbstractExt, public Detach::Listener<BuildingClass
 	      CachedResourcePathTarget{0, 0}, CachedResourcePathStart{0, 0}, CachedCombatPath{},
 	      CachedCombatPathTarget{0, 0}, CachedCombatPathStart{0, 0}, CachedExpansionPath{},
 	      CachedExpansionPathTarget{0, 0}, CachedExpansionPathStart{0, 0}, ActiveEvaVoiceBuildingType{nullptr},
-	      FactoryResourceStates{}, Academies{}, OwnedDeployingUnits{}, Common{nullptr, nullptr, 0},
-	      Combat{nullptr, nullptr, 0}
+	      FactoryResourceStates{}, Academies{}, OwnedDeployingUnits{}, Common{},
+	      Combat{}
 	{
 	}
 
