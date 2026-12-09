@@ -290,16 +290,18 @@ namespace
 		return std::binary_search(heldBlocks.begin(), heldBlocks.end(), OreBlockKey(cell));
 	}
 
-	// Water bodies (map state, computed once per match): cells per water movement zone. Useful
-	// water = >= 150 cells and >= 1/5 of the largest body: the open sea or a big lake, never an
-	// enclosed pond where a shipyard only traps its ships.
+	// Water bodies (map state, counted again when the water is numbered anew, GetZoneNumbering): cells
+	// per water movement zone. Useful water = >= 150 cells and >= 1/5 of the largest body: the open
+	// sea or a big lake, never an enclosed pond where a shipyard only traps its ships.
 	std::map<int, int> WaterZoneCells;
 	int LargestWaterZoneCells { -1 };
+	ZoneNumberingMark WaterZoneMark {};
 
 	bool IsUsefulWaterZone(int waterZone)
 	{
-		if (LargestWaterZoneCells < 0)
+		if (WaterZoneMark.Renew(MovementZone::Water) || LargestWaterZoneCells < 0)
 		{
+			WaterZoneCells.clear();
 			LargestWaterZoneCells = 0;
 			LTRBStruct bounds = MapClass::Instance.MapCoordBounds;
 

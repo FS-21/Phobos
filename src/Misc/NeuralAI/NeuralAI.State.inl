@@ -3044,6 +3044,186 @@ namespace
 		return true;
 	}
 
+	// How often, in frames, the zones are read again for the answers kept by zone number
+	// (GetZoneNumbering): how old such an answer can be after a change of the numbers.
+	constexpr int ZoneNumberingFrames = 15;
+
+	// The start of a hash of zones, and how it takes one more value.
+	constexpr unsigned int ZoneHashStart = 2166136261u;
+
+	unsigned int AddToZoneHash(unsigned int hash, unsigned int value)
+	{
+		return (hash ^ value) * 16777619u;
+	}
+
+	// Does a reading of the zones made in this match at this frame still stand?
+	bool IsZoneReadingCurrent(int matchSerial, int frame)
+	{
+		const int now = Unsorted::CurrentFrame;
+
+		return matchSerial == NeuralMatchSerial && now >= frame && now / ZoneNumberingFrames == frame / ZoneNumberingFrames;
+	}
+
+	// Can the zones be read from the engine's tables? One gives each cell of the map its region (cells
+	// of one kind next to each other), and one per movement zone gives each region its zone.
+	// somecount_4C is how many regions there are. A region past the last is refused where it is read.
+	bool AreZoneTablesReadable()
+	{
+		auto const& map = MapClass::Instance;
+		const int side = map.MapRect.Width + map.MapRect.Height + 1;
+
+		return map.LevelAndPassability && map.somecount_4C > 0 && map.somecount_4C <= NoZoneId && side > 1
+			&& map.ValidMapCellCount == side * side;
+	}
+
+	// The region of every cell as one value, the same for all the movement zones, read once per
+	// ZoneNumberingFrames. False when the tables cannot be read.
+	bool HashCellRegions(unsigned int& hash)
+	{
+		struct RegionReading
+		{
+			int MatchSerial { -1 };
+			int Frame { -1 };
+			bool Known { false };
+			unsigned int Hash { 0 };
+		};
+
+		static RegionReading reading {};
+
+		if (!IsZoneReadingCurrent(reading.MatchSerial, reading.Frame))
+		{
+			auto const& map = MapClass::Instance;
+			bool known = AreZoneTablesReadable();
+			unsigned int regionHash = ZoneHashStart;
+
+			for (int cell = 0; known && cell < map.ValidMapCellCount; ++cell)
+			{
+				const unsigned int region = map.LevelAndPassability[cell].ZoneArrayIndex;
+				known = region < map.somecount_4C;
+				regionHash = AddToZoneHash(regionHash, region);
+			}
+
+			reading = { NeuralMatchSerial, Unsorted::CurrentFrame, known, regionHash };
+		}
+
+		hash = reading.Hash;
+
+		return reading.Known;
+	}
+
+	// The zones of a movement zone (its table) as one value: each number with its first cell. False when
+	// a cell has a region past the last. Asked only when the tables can be read.
+	bool HashZoneNumbers(const unsigned short* pZones, unsigned int& hash)
+	{
+		auto const& map = MapClass::Instance;
+		std::vector<bool> seen(static_cast<size_t>(NoZoneId) + 1);
+		hash = ZoneHashStart;
+
+		for (int cell = 0; cell < map.ValidMapCellCount; ++cell)
+		{
+			const unsigned int region = map.LevelAndPassability[cell].ZoneArrayIndex;
+
+			if (region >= map.somecount_4C)
+				return false;
+
+			const int zone = pZones[region];
+
+			if (zone <= 1 || zone == NoZoneId || seen[static_cast<size_t>(zone)])
+				continue;
+
+			seen[static_cast<size_t>(zone)] = true;
+			hash = AddToZoneHash(hash, static_cast<unsigned int>(zone));
+			hash = AddToZoneHash(hash, static_cast<unsigned int>(cell));
+		}
+
+		return true;
+	}
+
+	// How the engine numbers the zones of a movement zone (see RefreshLandZone), as one value: each
+	// number with its first cell. Answers kept by zone number past their frame are dropped when it
+	// changes (ZoneNumberingMark). The first question in each ZoneNumberingFrames frames reads the zones
+	// again: the region of every cell and the table of the movement zone. The table alone can stay the
+	// same when two lands join and another is divided. Only if one of the two changed are the numbers
+	// worked out again; until the next reading the value is the last one. A change that leaves every
+	// number and its first cell alone (a sea that grows, a cell that changes land) leaves the value as
+	// it was. Any value can be a numbering: false, with none, when the tables cannot be read.
+	// Read from the map and never from the addresses of its tables, it is the same on every machine;
+	// only code that runs in step on all of them may ask.
+	bool GetZoneNumbering(MovementZone movementZone, unsigned int& numbering)
+	{
+		struct ZoneReading
+		{
+			int MatchSerial { -1 };
+			int Frame { -1 };
+			bool Known { false };
+			unsigned int Regions { 0 };
+			unsigned int Table { 0 };
+			unsigned int Numbers { 0 };
+		};
+
+		static std::array<ZoneReading, static_cast<size_t>(MovementZone::CrusherAll) + 1> readings {};
+		const int index = static_cast<int>(movementZone);
+
+		if (index < 0 || index >= static_cast<int>(readings.size()))
+			return false;
+
+		auto& reading = readings[static_cast<size_t>(index)];
+
+		if (!IsZoneReadingCurrent(reading.MatchSerial, reading.Frame))
+		{
+			auto const& map = MapClass::Instance;
+			auto const pZones = static_cast<const unsigned short*>(map.MovementZones[index]);
+			const bool wasKnown = reading.Known && reading.MatchSerial == NeuralMatchSerial;
+			unsigned int regions = 0;
+			reading.MatchSerial = NeuralMatchSerial;
+			reading.Frame = Unsorted::CurrentFrame;
+			reading.Known = pZones && AreZoneTablesReadable() && HashCellRegions(regions);
+
+			if (reading.Known)
+			{
+				unsigned int table = ZoneHashStart;
+
+				for (size_t region = 0; region < map.somecount_4C; ++region)
+					table = AddToZoneHash(table, pZones[region]);
+
+				if (!wasKnown || reading.Regions != regions || reading.Table != table)
+				{
+					reading.Regions = regions;
+					reading.Table = table;
+					reading.Known = HashZoneNumbers(pZones, reading.Numbers);
+				}
+			}
+		}
+
+		numbering = reading.Numbers;
+
+		return reading.Known;
+	}
+
+	// The numbering the answers kept by zone number of a movement zone were found under.
+	struct ZoneNumberingMark
+	{
+		int MatchSerial { -1 };
+		int Frame { -1 };
+		bool Known { false };
+		unsigned int Numbering { 0 };
+
+		// Takes the present numbering. True when the answers kept so far no longer stand: they are from
+		// another match or a later frame, or the zones are numbered anew. While the numbering cannot be
+		// read, they stand for one frame only.
+		bool Renew(MovementZone movementZone)
+		{
+			const int now = Unsorted::CurrentFrame;
+			unsigned int numbering = 0;
+			const bool known = GetZoneNumbering(movementZone, numbering);
+			const bool stand = this->MatchSerial == NeuralMatchSerial && now >= this->Frame && this->Known == known
+				&& (known ? this->Numbering == numbering : this->Frame == now);
+			*this = { NeuralMatchSerial, now, known, numbering };
+
+			return !stand;
+		}
+	};
+
 	// Reasons a transport is let go from its pickup shore (NeuralFerryTripRecord::SailReason).
 	constexpr int FerrySailBaseDeployer = 1;
 	constexpr int FerrySailStolenDeployer = 2;
