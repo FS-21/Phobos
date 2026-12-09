@@ -669,8 +669,8 @@ namespace
 	}
 
 	// The nearest cell of one water zone (a ship's sea) to a cell: its distance in cells and its height
-	// level. Cells is NavalShoreSearchCells + 1 when none lies within NavalShoreSearchCells. Zones do not
-	// change during a match, so each answer is kept (all of them dropped when the frame goes back).
+	// level. Cells is NavalShoreSearchCells + 1 when none lies within NavalShoreSearchCells. The answers of
+	// a movement zone are kept until its zones are numbered anew (ZoneNumberingMark).
 	struct NavalShore
 	{
 		float Cells { 0.0f };
@@ -679,19 +679,20 @@ namespace
 
 	NavalShore NearestNavalShore(const CellStruct& cell, MovementZone movementZone, int zone)
 	{
-		static std::unordered_map<unsigned long long, NavalShore> cache;
-		static int cacheFrame = -1;
-		static int cacheSerial = 0;
-		const int now = Unsorted::CurrentFrame;
+		struct KeptShores
+		{
+			ZoneNumberingMark Mark {};
+			std::unordered_map<unsigned long long, NavalShore> Shores {};
+		};
 
-		// A new match or a load may bring another map at a later frame.
-		if (now < cacheFrame || cache.size() > 65536 || cacheSerial != NeuralMatchSerial)
+		static std::map<MovementZone, KeptShores> keptShores;
+		auto& kept = keptShores[movementZone];
+		auto& cache = kept.Shores;
+
+		if (kept.Mark.Renew(movementZone) || cache.size() > 65536)
 			cache.clear();
 
-		cacheFrame = now;
-		cacheSerial = NeuralMatchSerial;
-		const unsigned long long key = (static_cast<unsigned long long>(static_cast<unsigned char>(movementZone)) << 52)
-			| (static_cast<unsigned long long>(static_cast<unsigned int>(zone)) << 20)
+		const unsigned long long key = (static_cast<unsigned long long>(static_cast<unsigned int>(zone)) << 20)
 			| (static_cast<unsigned long long>(static_cast<unsigned short>(cell.X) & 0x3FFu) << 10)
 			| static_cast<unsigned long long>(static_cast<unsigned short>(cell.Y) & 0x3FFu);
 

@@ -23,20 +23,17 @@ namespace
 
 	// Whether a cell stands on high ground over the ground of a zone: a cell of that zone
 	// CellClass::BridgeLevels or more below it within CliffScanCells (sampled every 2 cells). The
-	// ground does not change, so the answer is kept for the match, by zone and cell.
+	// answer is kept, by zone and cell, until the zones are numbered anew (GetZoneNumbering).
 	bool IsHighGroundOverZone(const CellStruct& cell, int level, int zone)
 	{
-		static int cacheSerial = -1;
+		static ZoneNumberingMark mark {};
 		static std::unordered_map<long long, bool> cache;
-
-		if (cacheSerial != NeuralMatchSerial)
-		{
-			cacheSerial = NeuralMatchSerial;
-			cache.clear();
-		}
 
 		if (level < CellClass::BridgeLevels || zone < 0)
 			return false;
+
+		if (mark.Renew(MovementZone::Normal))
+			cache.clear();
 
 		const long long key = (static_cast<long long>(zone) << 32) | (static_cast<long long>(static_cast<unsigned short>(cell.X)) << 16)
 			| static_cast<unsigned short>(cell.Y);
