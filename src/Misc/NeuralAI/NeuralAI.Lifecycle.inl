@@ -1241,6 +1241,7 @@ void NeuralAI::ResetMatchMemory(bool newMatch)
 	OreFieldCache.clear();
 	OreFieldCacheFrame = -100000;
 	NeuralMatchSerial++;
+	ResetFrameCaches();
 
 	// The training record starts again with a new match only, never on a load.
 	if (newMatch && NeuralAI::HeadlessMode && TrajectoryView)

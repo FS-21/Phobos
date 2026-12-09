@@ -778,18 +778,17 @@ namespace
 	// trainer can measure how long each expert runs and how the house does while it runs.
 	std::array<std::array<int, NeuralAI::NumSpecialists>, 32> ExpertTicks {};
 
-	// Bumped when a match starts (OnScenarioStart): function-level caches compare it so nothing of a
-	// previous match (same frames, same unique IDs, even the same seed in training) is ever reused.
-	// Two clients that played different matches before must decide identically (multiplayer sync).
+	// Bumped when a match starts and when a saved game is loaded (ResetMatchMemory): function-level caches compare it so
+	// nothing of a previous match in the same process (same frames, same unique IDs, types and objects at reused addresses,
+	// even the same seed in training) is ever reused. Two clients that played different matches before must decide
+	// identically (multiplayer sync).
 	int NeuralMatchSerial { 0 };
 
-	// Bumped when a saved game is loaded (NeuralAI::OnSavedGameLoaded), never at a match start: the function-level caches
-	// that only frames or pointers keep apart compare it, so a load in the same process (the same frame again, types and
-	// objects at reused addresses) reuses nothing. New matches never see it change.
-	int NeuralLoadSerial { 0 };
+	// Empties, when a match starts and when a saved game is loaded, the caches that only a frame, a house or a pointer keep
+	// apart (in NeuralAI.Placement.inl, after the last of them).
+	void ResetFrameCaches();
 
-	// Empties, on a saved game load only, the caches that only frames keep apart (in NeuralAI.Placement.inl, after the last
-	// of them).
+	// Empties, on a saved game load only, the rest of what a load has to start again (in NeuralAI.Placement.inl).
 	void ResetLoadOnlyMemory();
 
 	// Fair credit per expert (trainer only, never read by AI decisions): every 60 frames the change
@@ -3581,15 +3580,16 @@ namespace
 
 		static int LastCachedCount = -1;
 
-		static int LastCachedLoad = 0;
+		// Keyed by type number: a new match or a load may bring other types (a map's own ones) under the same numbers.
+		static int LastCachedSerial = 0;
 
-		if (BuildingTypeClass::Array.Count != LastCachedCount || LastCachedLoad != NeuralLoadSerial)
+		if (BuildingTypeClass::Array.Count != LastCachedCount || LastCachedSerial != NeuralMatchSerial)
 		{
 			TunnelTypeCache.assign(static_cast<size_t>(std::max(0, BuildingTypeClass::Array.Count)) + 16, -1);
 
 			LastCachedCount = BuildingTypeClass::Array.Count;
 
-			LastCachedLoad = NeuralLoadSerial;
+			LastCachedSerial = NeuralMatchSerial;
 		}
 
 		const int idx = pBldType->ArrayIndex;
@@ -3643,14 +3643,14 @@ namespace
 				return true;
 		}
 
-		// Keyed by type pointer: a load frees the types and makes new ones, maybe at the same addresses.
+		// Keyed by type pointer: a new match or a load frees the types and makes new ones, maybe at the same addresses.
 		static std::map<const TechnoTypeClass*, int8_t> NoManualUnloadCache;
-		static int noManualUnloadLoad = 0;
+		static int noManualUnloadSerial = 0;
 
-		if (noManualUnloadLoad != NeuralLoadSerial)
+		if (noManualUnloadSerial != NeuralMatchSerial)
 		{
 			NoManualUnloadCache.clear();
-			noManualUnloadLoad = NeuralLoadSerial;
+			noManualUnloadSerial = NeuralMatchSerial;
 		}
 
 		auto const it = NoManualUnloadCache.find(pType);
@@ -3672,12 +3672,12 @@ namespace
 
 		// Keyed by type pointer, as NoManualUnloadCache.
 		static std::map<const TechnoTypeClass*, int8_t> NoManualEnterCache;
-		static int noManualEnterLoad = 0;
+		static int noManualEnterSerial = 0;
 
-		if (noManualEnterLoad != NeuralLoadSerial)
+		if (noManualEnterSerial != NeuralMatchSerial)
 		{
 			NoManualEnterCache.clear();
-			noManualEnterLoad = NeuralLoadSerial;
+			noManualEnterSerial = NeuralMatchSerial;
 		}
 
 		auto const it = NoManualEnterCache.find(pType);
@@ -4111,15 +4111,15 @@ namespace
 
 		static int s_CachedTreesFrame = -1;
 
-		static int s_CachedTreesLoad = 0;
+		static int s_CachedTreesSerial = 0;
 
 		static std::vector<CachedTiberiumTree> s_CachedTrees;
 
-		if (s_CachedTreesFrame != Unsorted::CurrentFrame || s_CachedTreesLoad != NeuralLoadSerial)
+		if (s_CachedTreesFrame != Unsorted::CurrentFrame || s_CachedTreesSerial != NeuralMatchSerial)
 		{
 			s_CachedTreesFrame = Unsorted::CurrentFrame;
 
-			s_CachedTreesLoad = NeuralLoadSerial;
+			s_CachedTreesSerial = NeuralMatchSerial;
 
 			s_CachedTrees.clear();
 
