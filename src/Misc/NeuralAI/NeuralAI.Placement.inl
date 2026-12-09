@@ -19,7 +19,154 @@ namespace
 		bool IsDefense;
 	};
 
+	// Every live building footprint now, in BuildingClass::Array order.
+	void FillBuildingFootprints(std::vector<BuildingFootprint>& footprints)
+	{
+		footprints.clear();
+
+		for (auto const pBld : BuildingClass::Array)
+		{
+			if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type || pBld->Type->InvisibleInGame)
+				continue;
+
+			const CellStruct bc = pBld->GetMapCoords();
+			footprints.push_back({ pBld->Owner, pBld->Type, bc.X, bc.Y,
+				static_cast<short>(pBld->Type->GetFoundationWidth()),
+				static_cast<short>(pBld->Type->GetFoundationHeight(false)), pBld->Type->IsBaseDefense });
+		}
+	}
+
+	// A grid of 8x8-cell squares over a footprint list: each square lists the footprints whose cells, or
+	// the row and column just past them, touch it. ForEachNear hands out each footprint that touches a
+	// rectangle once, so a placement check reads the buildings around a candidate instead of every
+	// building of the map. The loops that use it ask the same questions of every footprint they are
+	// given and their answers do not depend on the order (any match, or a count), so the answers are
+	// those of the whole list.
+	struct FootprintIndex
+	{
+		static constexpr int BucketShift = 3;
+
+		int MinX { 0 };
+		int MinY { 0 };
+		int Columns { 0 };
+		int Rows { 0 };
+		std::vector<int> Start {};
+		std::vector<int> Items {};
+		std::vector<uint32_t> Seen {};
+		uint32_t Stamp { 0 };
+
+		void Build(const std::vector<BuildingFootprint>& footprints)
+		{
+			Columns = 0;
+			Rows = 0;
+			Start.clear();
+			Items.clear();
+			Seen.assign(footprints.size(), 0);
+			Stamp = 0;
+
+			if (footprints.empty())
+				return;
+
+			int maxX = footprints.front().X;
+			int maxY = footprints.front().Y;
+			MinX = maxX;
+			MinY = maxY;
+
+			for (auto const& fp : footprints)
+			{
+				MinX = std::min(MinX, static_cast<int>(fp.X));
+				MinY = std::min(MinY, static_cast<int>(fp.Y));
+				maxX = std::max(maxX, fp.X + std::max(0, static_cast<int>(fp.W)));
+				maxY = std::max(maxY, fp.Y + std::max(0, static_cast<int>(fp.H)));
+			}
+
+			Columns = ((maxX - MinX) >> BucketShift) + 1;
+			Rows = ((maxY - MinY) >> BucketShift) + 1;
+			Start.assign(static_cast<size_t>(Columns * Rows + 1), 0);
+
+			auto const forBuckets = [this](const BuildingFootprint& fp, auto&& use)
+			{
+				const int bx0 = (fp.X - MinX) >> BucketShift;
+				const int by0 = (fp.Y - MinY) >> BucketShift;
+				const int bx1 = (fp.X + std::max(0, static_cast<int>(fp.W)) - MinX) >> BucketShift;
+				const int by1 = (fp.Y + std::max(0, static_cast<int>(fp.H)) - MinY) >> BucketShift;
+
+				for (int by = by0; by <= by1; ++by)
+				{
+					for (int bx = bx0; bx <= bx1; ++bx)
+						use(by * Columns + bx);
+				}
+			};
+
+			for (auto const& fp : footprints)
+				forBuckets(fp, [this](int bucket) { ++Start[static_cast<size_t>(bucket + 1)]; });
+
+			for (size_t i = 1; i < Start.size(); ++i)
+				Start[i] += Start[i - 1];
+
+			Items.assign(static_cast<size_t>(Start.back()), 0);
+			std::vector<int> next(Start.begin(), Start.end() - 1);
+
+			for (int i = 0; i < static_cast<int>(footprints.size()); ++i)
+			{
+				forBuckets(footprints[static_cast<size_t>(i)],
+					[&next, this, i](int bucket) { Items[static_cast<size_t>(next[static_cast<size_t>(bucket)]++)] = i; });
+			}
+		}
+
+		// Calls visit(index) once for every footprint whose cells, or the row and column just past them,
+		// touch the inclusive rectangle (x0,y0)-(x1,y1), and maybe for some others near it; stops when
+		// visit returns false.
+		template <typename Visit>
+		void ForEachNear(int x0, int y0, int x1, int y1, Visit&& visit)
+		{
+			if (Columns <= 0 || Rows <= 0)
+				return;
+
+			x0 = std::max(x0, MinX);
+			y0 = std::max(y0, MinY);
+			x1 = std::min(x1, MinX + (Columns << BucketShift) - 1);
+			y1 = std::min(y1, MinY + (Rows << BucketShift) - 1);
+
+			if (x0 > x1 || y0 > y1)
+				return;
+
+			if (++Stamp == 0)
+			{
+				std::fill(Seen.begin(), Seen.end(), 0);
+				Stamp = 1;
+			}
+
+			const int bx0 = (x0 - MinX) >> BucketShift;
+			const int by0 = (y0 - MinY) >> BucketShift;
+			const int bx1 = (x1 - MinX) >> BucketShift;
+			const int by1 = (y1 - MinY) >> BucketShift;
+
+			for (int by = by0; by <= by1; ++by)
+			{
+				for (int bx = bx0; bx <= bx1; ++bx)
+				{
+					const int bucket = by * Columns + bx;
+
+					for (int k = Start[static_cast<size_t>(bucket)]; k < Start[static_cast<size_t>(bucket + 1)]; ++k)
+					{
+						const int i = Items[static_cast<size_t>(k)];
+
+						if (Seen[static_cast<size_t>(i)] == Stamp)
+							continue;
+
+						Seen[static_cast<size_t>(i)] = Stamp;
+
+						if (!visit(i))
+							return;
+					}
+				}
+			}
+		}
+	};
+
 	std::vector<BuildingFootprint> FootprintCache;
+	FootprintIndex FootprintCacheIndex;
 	int FootprintCacheFrame = -1;
 	int FootprintCacheCount = -1;
 
@@ -27,25 +174,73 @@ namespace
 	{
 		if (FootprintCacheFrame != Unsorted::CurrentFrame || FootprintCacheCount != BuildingClass::Array.Count)
 		{
-			FootprintCache.clear();
-
-			for (auto const pBld : BuildingClass::Array)
-			{
-				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type || pBld->Type->InvisibleInGame)
-					continue;
-
-				const CellStruct bc = pBld->GetMapCoords();
-				FootprintCache.push_back({ pBld->Owner, pBld->Type, bc.X, bc.Y,
-					static_cast<short>(pBld->Type->GetFoundationWidth()),
-					static_cast<short>(pBld->Type->GetFoundationHeight(false)), pBld->Type->IsBaseDefense });
-			}
-
+			FillBuildingFootprints(FootprintCache);
+			FootprintCacheIndex.Build(FootprintCache);
 			FootprintCacheFrame = Unsorted::CurrentFrame;
 			FootprintCacheCount = BuildingClass::Array.Count;
 		}
 
 		return FootprintCache;
 	}
+
+	// How far around a candidate's footprint the footprint checks of placement read: the 4-cell spacing
+	// of base defenses is the widest of their rules.
+	constexpr int FootprintCheckMarginCells = 4;
+
+	// The live buildings' footprints and their index, for the relaxed pass of one placement search
+	// (FindSpatialTetrisBuildCell), which reads the buildings as they are rather than the frame's
+	// snapshot. Built on the pass's first need; LiveFootprintsSearch names the search it was built for.
+	std::vector<BuildingFootprint> LiveFootprints;
+	FootprintIndex LiveFootprintIndex;
+	int LiveFootprintsSearch = -1;
+	int PlacementSearchSerial = 0;
+
+	// The answers of the one-cell street margin check (IsCellClearedOfExitCorridors) of a placement, per
+	// house, building type and cell. The strict pass of a search asks it of every candidate that gets
+	// that far, the relaxed pass asks the same cells again when the strict pass found nothing, and the
+	// fallback searches of PlaceCompletedBuilding (ally site, Island Hold, capture barracks) ask again
+	// the cells the search before them asked. Nothing the check reads changes between those asks (the
+	// buildings, the map, the frame's footprint snapshot, alliances): an answer is kept while the
+	// outermost MarginMemoScope lives, for the frame and building count it was opened at only, and is
+	// the answer the check would give again.
+	std::unordered_map<uint64_t, bool> MarginMemo;
+	int MarginMemoDepth = 0;
+	int MarginMemoFrame = -1;
+	int MarginMemoCount = -1;
+
+	struct MarginMemoScope
+	{
+		bool Open { true };
+
+		MarginMemoScope()
+		{
+			if (MarginMemoDepth++ == 0)
+			{
+				MarginMemo.clear();
+				MarginMemoFrame = Unsorted::CurrentFrame;
+				MarginMemoCount = BuildingClass::Array.Count;
+			}
+		}
+
+		void End()
+		{
+			if (!Open)
+				return;
+
+			Open = false;
+
+			if (--MarginMemoDepth == 0)
+				MarginMemo.clear();
+		}
+
+		~MarginMemoScope()
+		{
+			End();
+		}
+
+		MarginMemoScope(const MarginMemoScope&) = delete;
+		MarginMemoScope& operator=(const MarginMemoScope&) = delete;
+	};
 
 	// ---- Expert 1 (Spatial Base Architect) helpers ----
 
@@ -1237,13 +1432,22 @@ static bool CellClearedOfExitCorridors(HouseClass* pHouse, BuildingTypeClass* pT
 	if (ClosesLandPassage(pType, candidateCell))
 		return false;
 
-	for (auto const& fp : GetBuildingFootprints())
+	// Only the footprints near the candidate (FootprintCacheIndex): every rule below returns false on a
+	// footprint within the quick reject's reach, whatever the order they are read in.
+	auto const& footprints = GetBuildingFootprints();
+	bool cleared = true;
+	constexpr int Reach = FootprintCheckMarginCells;
+
+	FootprintCacheIndex.ForEachNear(candidateCell.X - Reach, candidateCell.Y - Reach, candidateCell.X + candW + Reach,
+		candidateCell.Y + candH + Reach, [&](int index)
 	{
+		auto const& fp = footprints[static_cast<size_t>(index)];
+
 		// Quick reject: nothing farther than the footprints plus the 4-cell turret spacing matters.
 		if (fp.X > candidateCell.X + candW + 4 || fp.X + fp.W + 4 < candidateCell.X || fp.Y > candidateCell.Y + candH + 4
 			|| fp.Y + fp.H + 4 < candidateCell.Y)
 		{
-			continue;
+			return true;
 		}
 
 		auto const pExType = fp.Type;
@@ -1256,11 +1460,12 @@ static bool CellClearedOfExitCorridors(HouseClass* pHouse, BuildingTypeClass* pT
 		if ((candidateCell.X < exCell.X + exW) && (candidateCell.X + candW > exCell.X)
 			&& (candidateCell.Y < exCell.Y + exH) && (candidateCell.Y + candH > exCell.Y))
 		{
+			cleared = false;
 			return false;
 		}
 
 		if (pExOwner != pHouse && (!pExOwner || !pHouse->IsAlliedWith(pExOwner)))
-			continue;
+			return true;
 
 		// Enforce minimum 4-cell spacing between Base Defense turrets so the AI
 		// spreads defenses along the perimeter instead of clumping
@@ -1269,7 +1474,10 @@ static bool CellClearedOfExitCorridors(HouseClass* pHouse, BuildingTypeClass* pT
 			const int turretDist = std::abs(candidateCell.X - exCell.X) + std::abs(candidateCell.Y - exCell.Y);
 
 			if (turretDist < 4)
+			{
+				cleared = false;
 				return false;
+			}
 		}
 
 		// Enforce a 1-cell street margin between non-defense structures when
@@ -1287,9 +1495,17 @@ static bool CellClearedOfExitCorridors(HouseClass* pHouse, BuildingTypeClass* pT
 			const bool overlapX = (candidateCell.X < exMaxX) && (candidateCell.X + candW > exMinX);
 			const bool overlapY = (candidateCell.Y < exMaxY) && (candidateCell.Y + candH > exMinY);
 			if (overlapX && overlapY)
+			{
+				cleared = false;
 				return false;
+			}
 		}
-	}
+
+		return true;
+	});
+
+	if (!cleared)
+		return false;
 
 	// Last, as it walks the ground around the footprint: never where the building cuts it or leaves
 	// it a one-cell lane (a gate lets our units through).
@@ -1299,12 +1515,38 @@ static bool CellClearedOfExitCorridors(HouseClass* pHouse, BuildingTypeClass* pT
 	return true;
 }
 
+// CellClearedOfExitCorridors with the answers of this placement kept (MarginMemo): the same answer the
+// check gives, read back when a later pass or fallback search of the placement asks the same cell.
+static bool CellClearedOfExitCorridorsRemembered(HouseClass* pHouse, BuildingTypeClass* pType, CellStruct candidateCell)
+{
+	if (MarginMemoDepth <= 0 || MarginMemoFrame != Unsorted::CurrentFrame || MarginMemoCount != BuildingClass::Array.Count)
+		return CellClearedOfExitCorridors(pHouse, pType, candidateCell);
+
+	const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(pHouse->ArrayIndex) & 0xFFFFu) << 48)
+		| (static_cast<uint64_t>(static_cast<uint32_t>(pType->ArrayIndex) & 0xFFFFu) << 32)
+		| (static_cast<uint64_t>(static_cast<uint16_t>(candidateCell.X)) << 16) | static_cast<uint64_t>(static_cast<uint16_t>(candidateCell.Y));
+
+	if (auto const it = MarginMemo.find(key); it != MarginMemo.end())
+		return it->second;
+
+	const bool cleared = CellClearedOfExitCorridors(pHouse, pType, candidateCell);
+	MarginMemo.emplace(key, cleared);
+
+	return cleared;
+}
+
 CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingTypeClass* pBuildingType)
 {
 	if (!pHouse || !pBuildingType || pBuildingType->PowersUpBuilding[0])
 		return CellStruct::Empty;
 
 	const NeuralSectionTimer placementTimer { pHouse->ArrayIndex, NeuralSection::Placement };
+
+	// Placement cost (NeuralAI.Placement.inl, FootprintIndex and MarginMemo): the margin checks of the
+	// strict pass are read back by the relaxed pass, and the live footprints of the relaxed pass are
+	// this search's own.
+	const MarginMemoScope marginMemo;
+	const int searchSerial = ++PlacementSearchSerial;
 
 	// Lost key buildings are tracked for every house (bookkeeping only); Expert 1 uses them.
 	auto const& architectMemory = UpdateArchitectMemory(pHouse);
@@ -4068,37 +4310,47 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 						continue;
 				}
 
-				const bool hasOneCellMargin = NeuralAI::IsCellClearedOfExitCorridors(pHouse, pBuildingType, candidate);
+				const bool hasOneCellMargin = CellClearedOfExitCorridorsRemembered(pHouse, pBuildingType, candidate);
 				if (!hasOneCellMargin)
 				{
 					if (relaxMarginPass == 0)
 						continue;
 
 					// Even in relaxed pass, never overlap an existing building footprint
-					// or clump turrets < 4 cells
-					bool overlapsFootprint = false;
-					for (auto const pEx : BuildingClass::Array)
+					// or clump turrets < 4 cells. The live buildings near the candidate
+					// (LiveFootprintIndex, built from BuildingClass::Array for this search):
+					// both rules need a footprint that touches the candidate's reach.
+					if (LiveFootprintsSearch != searchSerial)
 					{
-						if (!pEx || pEx->InLimbo || !pEx->IsAlive || !pEx->Type || pEx->Type->InvisibleInGame)
-							continue;
-
-						const CellStruct exC = pEx->GetMapCoords();
-						const int exW = pEx->Type->GetFoundationWidth();
-						const int exH = pEx->Type->GetFoundationHeight(false);
-						if ((candidate.X < exC.X + exW) && (candidate.X + w > exC.X) && (candidate.Y < exC.Y + exH)
-							&& (candidate.Y + h > exC.Y))
-						{
-							overlapsFootprint = true;
-							break;
-						}
-
-						if (isCombatDefense && pEx->Type->IsBaseDefense
-							&& (std::abs(candidate.X - exC.X) + std::abs(candidate.Y - exC.Y)) < 2)
-						{
-							overlapsFootprint = true;
-							break;
-						}
+						FillBuildingFootprints(LiveFootprints);
+						LiveFootprintIndex.Build(LiveFootprints);
+						LiveFootprintsSearch = searchSerial;
 					}
+
+					bool overlapsFootprint = false;
+					constexpr int Reach = FootprintCheckMarginCells;
+
+					LiveFootprintIndex.ForEachNear(candidate.X - Reach, candidate.Y - Reach, candidate.X + w + Reach,
+						candidate.Y + h + Reach, [&](int index)
+					{
+						auto const& ex = LiveFootprints[static_cast<size_t>(index)];
+
+						if ((candidate.X < ex.X + ex.W) && (candidate.X + w > ex.X) && (candidate.Y < ex.Y + ex.H)
+							&& (candidate.Y + h > ex.Y))
+						{
+							overlapsFootprint = true;
+							return false;
+						}
+
+						if (isCombatDefense && ex.IsDefense
+							&& (std::abs(candidate.X - ex.X) + std::abs(candidate.Y - ex.Y)) < 2)
+						{
+							overlapsFootprint = true;
+							return false;
+						}
+
+						return true;
+					});
 
 					if (overlapsFootprint)
 						continue;
@@ -4815,10 +5067,21 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 					{
 						int aligned = 0;
 
-						for (auto const& fp : GetBuildingFootprints())
+						// Only the footprints near the candidate (FootprintCacheIndex): a block across a
+						// 1-cell street touches its reach, and the count stops at 4 in any order.
+						auto const& footprints = GetBuildingFootprints();
+						constexpr int Reach = FootprintCheckMarginCells;
+
+						FootprintCacheIndex.ForEachNear(candidate.X - Reach, candidate.Y - Reach, candidate.X + w + Reach,
+							candidate.Y + h + Reach, [&](int index)
 						{
-							if (aligned >= 4 || fp.IsDefense || (fp.Owner != pHouse && (!fp.Owner || !pHouse->IsAlliedWith(fp.Owner))))
-								continue;
+							auto const& fp = footprints[static_cast<size_t>(index)];
+
+							if (aligned >= 4)
+								return false;
+
+							if (fp.IsDefense || (fp.Owner != pHouse && (!fp.Owner || !pHouse->IsAlliedWith(fp.Owner))))
+								return true;
 
 							const int gapX = std::max(fp.X - (candidate.X + w), candidate.X - (fp.X + fp.W));
 							const int gapY = std::max(fp.Y - (candidate.Y + h), candidate.Y - (fp.Y + fp.H));
@@ -4828,7 +5091,9 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 							{
 								aligned++;
 							}
-						}
+
+							return true;
+						});
 
 						spatialScore += aligned * 70;
 					}
@@ -5261,7 +5526,10 @@ int NeuralAI::PlaceCompletedBuilding(BuildingClass* pFactory, BuildingClass* pBu
 		}
 	}
 
-	// Step 2: Normal Spatial Tetris placement search
+	// Step 2: Normal Spatial Tetris placement search. The fallback searches below read back the margin
+	// checks of the searches before them (MarginMemo): nothing between them moves a building or
+	// changes the map.
+	MarginMemoScope marginMemo;
 	const bool wantedByIslandHold = IslandHoldWants(pHouse, pBuildingType);
 	const bool wantedByCaptureSite = CaptureBarracksWants(pHouse, pBuildingType)
 		&& (GetMacroState(pHouse).AllySiteUntilFrame <= Unsorted::CurrentFrame
@@ -5313,6 +5581,8 @@ int NeuralAI::PlaceCompletedBuilding(BuildingClass* pFactory, BuildingClass* pBu
 		if (bestCell == CellStruct::Empty)
 			bestCell = NeuralAI::FindSpatialTetrisBuildCell(pHouse, pBuildingType);
 	}
+
+	marginMemo.End();
 
 	// Placed next to an ally building: a defense for an ally under attack, or our crawl using ally
 	// space for our expansion.
@@ -6049,8 +6319,12 @@ namespace
 	void ResetFrameCaches()
 	{
 		FootprintCache.clear();
+		FootprintCacheIndex = FootprintIndex {};
 		FootprintCacheFrame = -1;
 		FootprintCacheCount = -1;
+		LiveFootprints.clear();
+		LiveFootprintIndex = FootprintIndex {};
+		LiveFootprintsSearch = -1;
 		KnownEnemyBuildingCaches.fill(KnownEnemyBuildingCache {});
 		DisguiseDetectorCaches.fill(NeuralDisguiseDetectorCache {});
 		TechnoSpatialIndex = NeuralSpatialIndex {};
