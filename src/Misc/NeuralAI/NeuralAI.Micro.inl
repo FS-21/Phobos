@@ -77,8 +77,9 @@ namespace
 					wrongAnswers++;
 			}
 
-			Debug::Log("[NeuralAI] TEMP high ground: %d kept, %d checked, %d wrong now, frame %d.\n", static_cast<int>(cache.size()),
-				checkedAnswers, wrongAnswers, Unsorted::CurrentFrame);
+			Debug::Log("[NeuralAI] TEMP high ground: %s (drop %d of that kind), %d kept, %d checked, %d wrong now, frame %d.\n",
+				ZoneDropKindName(oldMark, mark), CountZoneDrop(2, oldMark, mark), static_cast<int>(cache.size()), checkedAnswers,
+				wrongAnswers, Unsorted::CurrentFrame);
 		}
 
 		if (dropped)

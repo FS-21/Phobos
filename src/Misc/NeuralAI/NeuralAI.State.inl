@@ -3076,6 +3076,10 @@ namespace
 			&& map.ValidMapCellCount == side * side;
 	}
 
+	// TEMP diagnostic (zone numbers, 2026-12-09): kept answers that stood for one frame only because the
+	// tables could not be read, in this match.
+	int ZoneUnreadableDrops { 0 };
+
 	// TEMP diagnostic (zone numbers, 2026-11-30): what each step of a reading of the zones costs (0 the
 	// regions of the cells, 1 the table of a movement zone, 2 its numbers), one line every LogFrames.
 	// The times go to the log only.
@@ -3100,6 +3104,7 @@ namespace
 			logSerial = NeuralMatchSerial;
 			logFrame = now;
 			steps = {};
+			ZoneUnreadableDrops = 0;
 		}
 
 		auto& cost = steps[step];
@@ -3112,14 +3117,20 @@ namespace
 
 		logFrame = now;
 		Debug::Log("[NeuralAI] TEMP zone reading cost (runs, average and most ms): regions of %d cells %d, %.3f, %.3f; tables of %d "
-			"regions %d, %.3f, %.3f; numbers %d, %.3f, %.3f; frame %d.\n", MapClass::Instance.ValidMapCellCount, steps[0].Runs,
+			"regions %d, %.3f, %.3f; numbers %d, %.3f, %.3f; answers dropped with unreadable tables %d; frame %d.\n", MapClass::Instance.ValidMapCellCount, steps[0].Runs,
 			steps[0].TotalMs / std::max(1, steps[0].Runs), steps[0].MostMs, static_cast<int>(MapClass::Instance.somecount_4C),
 			steps[1].Runs, steps[1].TotalMs / std::max(1, steps[1].Runs), steps[1].MostMs, steps[2].Runs,
-			steps[2].TotalMs / std::max(1, steps[2].Runs), steps[2].MostMs, now);
+			steps[2].TotalMs / std::max(1, steps[2].Runs), steps[2].MostMs, ZoneUnreadableDrops, now);
 	}
 
 	// TEMP diagnostic (zone numbers, 2026-11-30): how many zones HashZoneNumbers found last.
 	int LastZoneNumbersCount { 0 };
+
+	// TEMP diagnostic (zone numbers, 2026-12-09): the numbers HashZoneNumbers found last without their first
+	// cells (in any order), and those of each movement zone at its last reading. Two numberings with the
+	// same numbers tell a zone whose first cell moved from a zone numbered anew.
+	unsigned int LastZoneNumberSet { 0 };
+	std::array<unsigned int, static_cast<size_t>(MovementZone::CrusherAll) + 1> ZoneNumberSets {};
 
 	// The region of every cell as one value, the same for all the movement zones, read once per
 	// ZoneNumberingFrames. False when the tables cannot be read.
@@ -3167,6 +3178,7 @@ namespace
 		std::vector<bool> seen(static_cast<size_t>(NoZoneId) + 1);
 		hash = ZoneHashStart;
 		LastZoneNumbersCount = 0;
+		LastZoneNumberSet = 0;
 
 		for (int cell = 0; cell < map.ValidMapCellCount; ++cell)
 		{
@@ -3182,6 +3194,7 @@ namespace
 
 			seen[static_cast<size_t>(zone)] = true;
 			LastZoneNumbersCount++;
+			LastZoneNumberSet += AddToZoneHash(ZoneHashStart, static_cast<unsigned int>(zone));
 			hash = AddToZoneHash(hash, static_cast<unsigned int>(zone));
 			hash = AddToZoneHash(hash, static_cast<unsigned int>(cell));
 		}
@@ -3256,14 +3269,17 @@ namespace
 					constexpr int LogLines = 40;
 					reading.Count = LastZoneNumbersCount;
 					reading.LogCount = wasKnown ? reading.LogCount : 0;
+					const unsigned int numberSetBefore = ZoneNumberSets[static_cast<size_t>(index)];
+					ZoneNumberSets[static_cast<size_t>(index)] = LastZoneNumberSet;
 
 					if (wasKnown && reading.Known && reading.Numbers != before.Numbers && reading.LogCount < LogLines)
 					{
 						reading.LogCount++;
-						Debug::Log("[NeuralAI] TEMP zone numbers changed: movement zone %d, %d zones before, %d now, numbering %08X "
-							"to %08X, table %s, %d regions, frame %d.\n", index, before.Count, reading.Count, before.Numbers,
-							reading.Numbers, before.Table == table ? "the same" : "changed", static_cast<int>(map.somecount_4C),
-							Unsorted::CurrentFrame);
+						Debug::Log("[NeuralAI] TEMP zone numbers changed: movement zone %d, %s, %d zones before, %d now, numbering "
+							"%08X to %08X, table %s, %d regions, frame %d.\n", index,
+							numberSetBefore == LastZoneNumberSet ? "same numbers, other first cell" : "numbers changed", before.Count,
+							reading.Count, before.Numbers, reading.Numbers, before.Table == table ? "the same" : "changed",
+							static_cast<int>(map.somecount_4C), Unsorted::CurrentFrame);
 					}
 				}
 			}
@@ -3281,6 +3297,7 @@ namespace
 		int Frame { -1 };
 		bool Known { false };
 		unsigned int Numbering { 0 };
+		unsigned int NumberSet { 0 }; // TEMP diagnostic: the numbers without their first cells
 
 		// Takes the present numbering. True when the answers kept so far no longer stand: they are from
 		// another match or a later frame, or the zones are numbered anew. While the numbering cannot be
@@ -3292,7 +3309,16 @@ namespace
 			const bool known = GetZoneNumbering(movementZone, numbering);
 			const bool stand = this->MatchSerial == NeuralMatchSerial && now >= this->Frame && this->Known == known
 				&& (known ? this->Numbering == numbering : this->Frame == now);
-			*this = { NeuralMatchSerial, now, known, numbering };
+			// TEMP diagnostic (zone numbers, 2026-12-09): the numbers alone, and the answers dropped while the tables
+			// cannot be read.
+			const int index = static_cast<int>(movementZone);
+			const unsigned int numberSet = index >= 0 && index < static_cast<int>(ZoneNumberSets.size())
+				? ZoneNumberSets[static_cast<size_t>(index)] : 0;
+
+			if (!stand && !known && this->MatchSerial == NeuralMatchSerial)
+				ZoneUnreadableDrops++;
+
+			*this = { NeuralMatchSerial, now, known, numbering, numberSet };
 
 			return !stand;
 		}
@@ -3303,6 +3329,28 @@ namespace
 	{
 		return before.MatchSerial == after.MatchSerial && before.Frame <= after.Frame && before.Known && after.Known
 			&& before.Numbering != after.Numbering;
+	}
+
+	// TEMP diagnostic (zone numbers, 2026-12-09): the kind of a renumbering between two marks, and the
+	// how-manyth drop of that kind it is for a cache (0 the naval shores, 1 the water sizes, 2 the high
+	// ground) in this match.
+	const char* ZoneDropKindName(const ZoneNumberingMark& before, const ZoneNumberingMark& after)
+	{
+		return before.NumberSet == after.NumberSet ? "same numbers, other first cell" : "numbers changed";
+	}
+
+	int CountZoneDrop(size_t cache, const ZoneNumberingMark& before, const ZoneNumberingMark& after)
+	{
+		static int countSerial = -1;
+		static std::array<std::array<int, 2>, 3> counts {};
+
+		if (countSerial != NeuralMatchSerial)
+		{
+			countSerial = NeuralMatchSerial;
+			counts = {};
+		}
+
+		return ++counts[cache][before.NumberSet == after.NumberSet ? 1 : 0];
 	}
 
 	// Reasons a transport is let go from its pickup shore (NeuralFerryTripRecord::SailReason).
