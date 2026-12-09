@@ -866,6 +866,8 @@ namespace
 		int PhaseFrame { -1 };
 		int Rounds { 0 };
 		int ShuttleCredits { 0 };
+		// Since when the shuttle waits to end for a carryall to set its load down (-1: not waiting).
+		int CarryallDropWaitSince { -1 };
 		bool Over { false };
 		const char* EndReason { "" };
 		std::vector<NeuralOpMember> Members;
@@ -3637,6 +3639,11 @@ namespace
 	constexpr int ShuttleRetryFrames = 9000;
 	constexpr int ShuttleStuckFrames = 1800;
 	constexpr int ShuttleStuckRetryFrames = 27000;
+	// A shuttle whose field got a refinery of ours (or whose field joined home) while a carryall of it
+	// holds a harvester waits for the normal logic to set the load down, ShuttleCarryallDropWaitFrames at
+	// most, then ends as before. Ending at once left the harvesters hanging from carryalls that looped
+	// on their landing until the end of the match (Z1 scene z1_17, 4 of 6 runs, 2026-12-09).
+	constexpr int ShuttleCarryallDropWaitFrames = 900;
 	// Back door (user, an idea of the old aimd.ini, whose transported attack on the farthest factory had
 	// the largest reward of the file). Checked every BackdoorCheckFrames:
 	// - The house's latest wave (BackdoorFrontFrames old at most) hits an enemy base on the house's own

@@ -2885,14 +2885,59 @@ namespace
 			}
 		}
 
-		// A shuttle whose field got a refinery of ours is done: its harvesters unload there.
+		// A shuttle whose field got a refinery of ours is done: its harvesters unload there. A carryall
+		// of it that holds a harvester sets it down first (the normal logic below goes on), for
+		// ShuttleCarryallDropWaitFrames at most: endOp does not unload, and a carryall let go with its
+		// load looped on its landing to the end of the match (Z1 scene z1_17).
 		if (shuttle)
 		{
+			bool fieldRefinery = false;
+
 			for (auto const pBld : pHouse->Buildings)
 			{
 				if (pBld && pBld->IsAlive && !pBld->InLimbo && pBld->Type && (pBld->Type->Refinery || pBld->Type->ResourceDestination)
 					&& ObjectZone(pBld, MovementZone::Normal) == op.FieldZone)
 				{
+					fieldRefinery = true;
+					break;
+				}
+			}
+
+			if (fieldRefinery)
+			{
+				int carried = 0;
+
+				for (auto const& [passenger, carrier] : aboardOf)
+				{
+					if (GetOpCarrier(find(carrier)) == OpCarrier::Carryall)
+						carried++;
+				}
+
+				const int waited = op.CarryallDropWaitSince < 0 ? 0 : now - op.CarryallDropWaitSince;
+
+				if (carried > 0 && waited < ShuttleCarryallDropWaitFrames)
+				{
+					if (op.CarryallDropWaitSince < 0)
+					{
+						op.CarryallDropWaitSince = now;
+						Debug::Log("[NeuralAI] House %d shuttle op %d: a refinery of ours on the field, it waits for %d harvesters "
+							"aboard carryalls to be set down (%d frames at most), frame %d.\n", houseIndex, op.Id, carried,
+							ShuttleCarryallDropWaitFrames, now);
+					}
+				}
+				else
+				{
+					if (carried > 0)
+					{
+						Debug::Log("[NeuralAI] House %d shuttle op %d: %d harvesters still aboard carryalls after %d frames, it ends "
+							"anyway, frame %d.\n", houseIndex, op.Id, carried, waited, now);
+					}
+					else if (op.CarryallDropWaitSince >= 0)
+					{
+						Debug::Log("[NeuralAI] House %d shuttle op %d: the carryalls set their loads down after %d frames, frame %d.\n",
+							houseIndex, op.Id, waited, now);
+					}
+
 					endOp("a refinery of ours on the field", false);
 					return;
 				}
