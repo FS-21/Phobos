@@ -3076,6 +3076,51 @@ namespace
 			&& map.ValidMapCellCount == side * side;
 	}
 
+	// TEMP diagnostic (zone numbers, 2026-11-30): what each step of a reading of the zones costs (0 the
+	// regions of the cells, 1 the table of a movement zone, 2 its numbers), one line every LogFrames.
+	// The times go to the log only.
+	void NoteZoneReadingCost(size_t step, const LARGE_INTEGER& start)
+	{
+		struct StepCost
+		{
+			int Runs { 0 };
+			double TotalMs { 0.0 };
+			double MostMs { 0.0 };
+		};
+
+		constexpr int LogFrames = 4500;
+		static int logSerial = -1;
+		static int logFrame = 0;
+		static std::array<StepCost, 3> steps {};
+		const double ms = ElapsedMs(start);
+		const int now = Unsorted::CurrentFrame;
+
+		if (logSerial != NeuralMatchSerial)
+		{
+			logSerial = NeuralMatchSerial;
+			logFrame = now;
+			steps = {};
+		}
+
+		auto& cost = steps[step];
+		cost.Runs++;
+		cost.TotalMs += ms;
+		cost.MostMs = std::max(cost.MostMs, ms);
+
+		if (now - logFrame < LogFrames)
+			return;
+
+		logFrame = now;
+		Debug::Log("[NeuralAI] TEMP zone reading cost (runs, average and most ms): regions of %d cells %d, %.3f, %.3f; tables of %d "
+			"regions %d, %.3f, %.3f; numbers %d, %.3f, %.3f; frame %d.\n", MapClass::Instance.ValidMapCellCount, steps[0].Runs,
+			steps[0].TotalMs / std::max(1, steps[0].Runs), steps[0].MostMs, static_cast<int>(MapClass::Instance.somecount_4C),
+			steps[1].Runs, steps[1].TotalMs / std::max(1, steps[1].Runs), steps[1].MostMs, steps[2].Runs,
+			steps[2].TotalMs / std::max(1, steps[2].Runs), steps[2].MostMs, now);
+	}
+
+	// TEMP diagnostic (zone numbers, 2026-11-30): how many zones HashZoneNumbers found last.
+	int LastZoneNumbersCount { 0 };
+
 	// The region of every cell as one value, the same for all the movement zones, read once per
 	// ZoneNumberingFrames. False when the tables cannot be read.
 	bool HashCellRegions(unsigned int& hash)
@@ -3092,6 +3137,8 @@ namespace
 
 		if (!IsZoneReadingCurrent(reading.MatchSerial, reading.Frame))
 		{
+			LARGE_INTEGER start {}; // TEMP diagnostic
+			QueryPerformanceCounter(&start);
 			auto const& map = MapClass::Instance;
 			bool known = AreZoneTablesReadable();
 			unsigned int regionHash = ZoneHashStart;
@@ -3104,6 +3151,7 @@ namespace
 			}
 
 			reading = { NeuralMatchSerial, Unsorted::CurrentFrame, known, regionHash };
+			NoteZoneReadingCost(0, start);
 		}
 
 		hash = reading.Hash;
@@ -3118,6 +3166,7 @@ namespace
 		auto const& map = MapClass::Instance;
 		std::vector<bool> seen(static_cast<size_t>(NoZoneId) + 1);
 		hash = ZoneHashStart;
+		LastZoneNumbersCount = 0;
 
 		for (int cell = 0; cell < map.ValidMapCellCount; ++cell)
 		{
@@ -3132,6 +3181,7 @@ namespace
 				continue;
 
 			seen[static_cast<size_t>(zone)] = true;
+			LastZoneNumbersCount++;
 			hash = AddToZoneHash(hash, static_cast<unsigned int>(zone));
 			hash = AddToZoneHash(hash, static_cast<unsigned int>(cell));
 		}
@@ -3159,6 +3209,8 @@ namespace
 			unsigned int Regions { 0 };
 			unsigned int Table { 0 };
 			unsigned int Numbers { 0 };
+			int Count { 0 }; // TEMP diagnostic
+			int LogCount { 0 }; // TEMP diagnostic
 		};
 
 		static std::array<ZoneReading, static_cast<size_t>(MovementZone::CrusherAll) + 1> readings {};
@@ -3181,16 +3233,38 @@ namespace
 
 			if (reading.Known)
 			{
+				LARGE_INTEGER start {}; // TEMP diagnostic
+				QueryPerformanceCounter(&start);
 				unsigned int table = ZoneHashStart;
 
 				for (size_t region = 0; region < map.somecount_4C; ++region)
 					table = AddToZoneHash(table, pZones[region]);
 
+				NoteZoneReadingCost(1, start);
+
 				if (!wasKnown || reading.Regions != regions || reading.Table != table)
 				{
+					const ZoneReading before = reading; // TEMP diagnostic
+					QueryPerformanceCounter(&start);
 					reading.Regions = regions;
 					reading.Table = table;
 					reading.Known = HashZoneNumbers(pZones, reading.Numbers);
+					NoteZoneReadingCost(2, start);
+
+					// TEMP diagnostic (zone numbers, 2026-11-30): each change of the numbers of a movement zone.
+					// The numberings must be the same on every machine.
+					constexpr int LogLines = 40;
+					reading.Count = LastZoneNumbersCount;
+					reading.LogCount = wasKnown ? reading.LogCount : 0;
+
+					if (wasKnown && reading.Known && reading.Numbers != before.Numbers && reading.LogCount < LogLines)
+					{
+						reading.LogCount++;
+						Debug::Log("[NeuralAI] TEMP zone numbers changed: movement zone %d, %d zones before, %d now, numbering %08X "
+							"to %08X, table %s, %d regions, frame %d.\n", index, before.Count, reading.Count, before.Numbers,
+							reading.Numbers, before.Table == table ? "the same" : "changed", static_cast<int>(map.somecount_4C),
+							Unsorted::CurrentFrame);
+					}
 				}
 			}
 		}
@@ -3223,6 +3297,13 @@ namespace
 			return !stand;
 		}
 	};
+
+	// TEMP diagnostic (zone numbers, 2026-11-30): are the zones numbered anew between two marks?
+	bool AreZonesRenumbered(const ZoneNumberingMark& before, const ZoneNumberingMark& after)
+	{
+		return before.MatchSerial == after.MatchSerial && before.Frame <= after.Frame && before.Known && after.Known
+			&& before.Numbering != after.Numbering;
+	}
 
 	// Reasons a transport is let go from its pickup shore (NeuralFerryTripRecord::SailReason).
 	constexpr int FerrySailBaseDeployer = 1;

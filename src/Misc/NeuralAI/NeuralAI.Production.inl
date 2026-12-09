@@ -581,6 +581,13 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 	// Shadow record: the starts until now, before this pass can change or cancel anything.
 	BeginShadowPass(pHouse, diffIdx);
 
+	// TEMP diagnostic (zone numbers, 2026-11-30): every movement zone is watched, not only those asked for.
+	for (int i = 0; i <= static_cast<int>(MovementZone::CrusherAll); ++i)
+	{
+		unsigned int numbering = 0;
+		GetZoneNumbering(static_cast<MovementZone>(i), numbering);
+	}
+
 	// TEMP diagnostic: parked transports moved since the last tick of this house.
 	TraceParkedFerries(pHouse->ArrayIndex, "the engine or another house between ticks");
 	// TEMP diagnostic: goals changed since the last tick of this house, and by which code; the goals at

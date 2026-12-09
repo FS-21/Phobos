@@ -21,26 +21,10 @@ namespace
 	void NoteRemnantSearcher(HouseClass* pHouse, const FootClass* pFoot, const CellStruct& place);
 	bool MayLogRemnantNoPlace(HouseClass* pHouse);
 
-	// Whether a cell stands on high ground over the ground of a zone: a cell of that zone
-	// CellClass::BridgeLevels or more below it within CliffScanCells (sampled every 2 cells). The
-	// answer is kept, by zone and cell, until the zones are numbered anew (GetZoneNumbering).
-	bool IsHighGroundOverZone(const CellStruct& cell, int level, int zone)
+	// TEMP diagnostic (zone numbers, 2026-11-30): the search apart from the cache, to check the kept
+	// answers when the numbers change.
+	bool FindHighGroundOverZone(const CellStruct& cell, int level, int zone)
 	{
-		static ZoneNumberingMark mark {};
-		static std::unordered_map<long long, bool> cache;
-
-		if (level < CellClass::BridgeLevels || zone < 0)
-			return false;
-
-		if (mark.Renew(MovementZone::Normal))
-			cache.clear();
-
-		const long long key = (static_cast<long long>(zone) << 32) | (static_cast<long long>(static_cast<unsigned short>(cell.X)) << 16)
-			| static_cast<unsigned short>(cell.Y);
-
-		if (auto const itKnown = cache.find(key); itKnown != cache.end())
-			return itKnown->second;
-
 		bool high = false;
 
 		for (int dy = -CliffScanCells; dy <= CliffScanCells && !high; dy += 2)
@@ -55,6 +39,58 @@ namespace
 			}
 		}
 
+		return high;
+	}
+
+	// Whether a cell stands on high ground over the ground of a zone: a cell of that zone
+	// CellClass::BridgeLevels or more below it within CliffScanCells (sampled every 2 cells). The
+	// answer is kept, by zone and cell, until the zones are numbered anew (GetZoneNumbering).
+	bool IsHighGroundOverZone(const CellStruct& cell, int level, int zone)
+	{
+		static ZoneNumberingMark mark {};
+		static std::unordered_map<long long, bool> cache;
+
+		if (level < CellClass::BridgeLevels || zone < 0)
+			return false;
+
+		const ZoneNumberingMark oldMark = mark; // TEMP diagnostic
+		const bool dropped = mark.Renew(MovementZone::Normal);
+
+		// TEMP diagnostic (zone numbers, 2026-11-30): how many of the kept answers are wrong under the new
+		// numbers.
+		if (AreZonesRenumbered(oldMark, mark) && !cache.empty())
+		{
+			constexpr int CheckedAnswers = 32;
+			int checkedAnswers = 0;
+			int wrongAnswers = 0;
+
+			for (auto const& [oldKey, oldHigh] : cache)
+			{
+				if (checkedAnswers >= CheckedAnswers)
+					break;
+
+				checkedAnswers++;
+				const CellStruct oldCell { static_cast<short>((oldKey >> 16) & 0xFFFF), static_cast<short>(oldKey & 0xFFFF) };
+				auto const pOldCell = MapClass::Instance.TryGetCellAt(oldCell);
+
+				if (pOldCell && FindHighGroundOverZone(oldCell, pOldCell->Level, static_cast<int>(oldKey >> 32)) != oldHigh)
+					wrongAnswers++;
+			}
+
+			Debug::Log("[NeuralAI] TEMP high ground: %d kept, %d checked, %d wrong now, frame %d.\n", static_cast<int>(cache.size()),
+				checkedAnswers, wrongAnswers, Unsorted::CurrentFrame);
+		}
+
+		if (dropped)
+			cache.clear();
+
+		const long long key = (static_cast<long long>(zone) << 32) | (static_cast<long long>(static_cast<unsigned short>(cell.X)) << 16)
+			| static_cast<unsigned short>(cell.Y);
+
+		if (auto const itKnown = cache.find(key); itKnown != cache.end())
+			return itKnown->second;
+
+		const bool high = FindHighGroundOverZone(cell, level, zone);
 		cache.emplace(key, high);
 		return high;
 	}
