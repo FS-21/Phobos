@@ -546,7 +546,7 @@ namespace
 
 		for (auto const pHouse : HouseClass::Array)
 		{
-			if (!pHouse || pHouse->IsNeutral() || pHouse->IsObserver() || pHouse->Defeated)
+			if (!pHouse || pHouse->IsNeutral() || NeuralAI::IsSpectatorHouse(pHouse) || pHouse->Defeated)
 				continue;
 
 			CellStruct base = pHouse->BaseSpawnCell;

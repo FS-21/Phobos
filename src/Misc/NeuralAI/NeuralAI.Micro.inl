@@ -3529,7 +3529,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 	for (auto const pOther : HouseClass::Array)
 	{
-		if (!pOther || pOther == pHouse || pHouse->IsAlliedWith(pOther) || pOther->IsNeutral() || pOther->IsObserver()
+		if (!pOther || pOther == pHouse || pHouse->IsAlliedWith(pOther) || pOther->IsNeutral() || NeuralAI::IsSpectatorHouse(pOther)
 			|| pOther->Defeated)
 		{
 			continue;
@@ -3785,7 +3785,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		{
 			if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Owner || !pBld->Type || pBld->Type->Insignificant
 				|| pBld->Type->InvisibleInGame || pBld->Owner == pHouse || pHouse->IsAlliedWith(pBld->Owner) || pBld->Owner->IsNeutral()
-				|| pBld->Owner->IsObserver() || pBld->Owner->Defeated || !IsEnemyBuildingKnown(pHouse, pBld))
+				|| NeuralAI::IsSpectatorHouse(pBld->Owner) || pBld->Owner->Defeated || !IsEnemyBuildingKnown(pHouse, pBld))
 			{
 				continue;
 			}
@@ -3888,7 +3888,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 	for (auto const pOtherH : HouseClass::Array)
 	{
 		if (!pOtherH || pOtherH == pHouse || pHouse->IsAlliedWith(pOtherH) || pOtherH->IsNeutral()
-			|| pOtherH->IsObserver() || pOtherH->Defeated)
+			|| NeuralAI::IsSpectatorHouse(pOtherH) || pOtherH->Defeated)
 		{
 			continue;
 		}
@@ -5370,7 +5370,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 					}
 
 					if (pEB->Owner == pHouse || pHouse->IsAlliedWith(pEB->Owner) || !IsEnemyBuildingKnown(pHouse, pEB) || pEB->Owner->IsNeutral()
-						|| pEB->Owner->IsObserver() || pEB->Owner->Defeated)
+						|| NeuralAI::IsSpectatorHouse(pEB->Owner) || pEB->Owner->Defeated)
 					{
 						continue;
 					}
@@ -5385,7 +5385,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 						continue;
 
 					if (pEU->Owner == pHouse || pHouse->IsAlliedWith(pEU->Owner) || !IsCellVisibleToAI(pHouse, pEU->GetCell()) || pEU->Owner->IsNeutral()
-						|| pEU->Owner->IsObserver() || pEU->Owner->Defeated)
+						|| NeuralAI::IsSpectatorHouse(pEU->Owner) || pEU->Owner->Defeated)
 					{
 						continue;
 					}
@@ -5418,7 +5418,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		{
 			auto const pOwner = pTechno->Owner;
 
-			if (!pOwner || pOwner == pHouse || pHouse->IsAlliedWith(pOwner) || pOwner->IsNeutral() || pOwner->IsObserver()
+			if (!pOwner || pOwner == pHouse || pHouse->IsAlliedWith(pOwner) || pOwner->IsNeutral() || NeuralAI::IsSpectatorHouse(pOwner)
 				|| pOwner->Defeated)
 			{
 				return true;
@@ -11650,7 +11650,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			continue;
 
 		auto const pOwner = pEnemyBld->Owner;
-		if (pOwner == pHouse || pHouse->IsAlliedWith(pOwner) || !IsEnemyBuildingKnown(pHouse, pEnemyBld) || pOwner->IsNeutral() || pOwner->IsObserver()
+		if (pOwner == pHouse || pHouse->IsAlliedWith(pOwner) || !IsEnemyBuildingKnown(pHouse, pEnemyBld) || pOwner->IsNeutral() || NeuralAI::IsSpectatorHouse(pOwner)
 			|| pOwner->Defeated)
 		{
 			continue;
@@ -11918,7 +11918,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			continue;
 
 		auto const pOwner = pEnemyBld->Owner;
-		if (pOwner == pHouse || pHouse->IsAlliedWith(pOwner) || pOwner->IsNeutral() || pOwner->IsObserver()
+		if (pOwner == pHouse || pHouse->IsAlliedWith(pOwner) || pOwner->IsNeutral() || NeuralAI::IsSpectatorHouse(pOwner)
 			|| pOwner->Defeated)
 		{
 			continue;
@@ -12231,7 +12231,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 				auto const pRO = pRemT->Owner;
 
-				if (pRO == pHouse || pHouse->IsAlliedWith(pRO) || pRO->IsNeutral() || pRO->IsObserver()
+				if (pRO == pHouse || pHouse->IsAlliedWith(pRO) || pRO->IsNeutral() || NeuralAI::IsSpectatorHouse(pRO)
 					|| pRO->Defeated)
 				{
 					continue;
@@ -12316,7 +12316,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 			auto const pRO = pRemnant->Owner;
 
-			if (pRO == pHouse || pHouse->IsAlliedWith(pRO) || pRO->IsNeutral() || pRO->IsObserver() || pRO->Defeated
+			if (pRO == pHouse || pHouse->IsAlliedWith(pRO) || pRO->IsNeutral() || NeuralAI::IsSpectatorHouse(pRO) || pRO->Defeated
 				|| (coalitionTarget >= 0 && IsTacitTrucePartner(pHouse, pRO->ArrayIndex)))
 			{
 				continue;
@@ -13149,7 +13149,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			}
 
 			auto const pEO = pEB->Owner;
-			if (pEO == pHouse || pHouse->IsAlliedWith(pEO) || pEO->IsNeutral() || pEO->IsObserver() || pEO->Defeated)
+			if (pEO == pHouse || pHouse->IsAlliedWith(pEO) || pEO->IsNeutral() || NeuralAI::IsSpectatorHouse(pEO) || pEO->Defeated)
 				continue;
 
 			// Only what this house has seen: the island to land on and the second wave target were
@@ -14750,7 +14750,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				}
 
 				if (pEB->Owner == pHouse || pHouse->IsAlliedWith(pEB->Owner) || !IsEnemyBuildingKnown(pHouse, pEB) || pEB->Owner->IsNeutral()
-					|| pEB->Owner->IsObserver() || pEB->Owner->Defeated)
+					|| NeuralAI::IsSpectatorHouse(pEB->Owner) || pEB->Owner->Defeated)
 				{
 					continue;
 				}
@@ -14781,7 +14781,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				}
 
 				if (pEB->Owner == pHouse || pHouse->IsAlliedWith(pEB->Owner) || !IsEnemyBuildingKnown(pHouse, pEB) || pEB->Owner->IsNeutral()
-					|| pEB->Owner->IsObserver() || pEB->Owner->Defeated)
+					|| NeuralAI::IsSpectatorHouse(pEB->Owner) || pEB->Owner->Defeated)
 				{
 					continue;
 				}
@@ -14868,7 +14868,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				}
 
 				if (pEB->Owner == pHouse || pHouse->IsAlliedWith(pEB->Owner) || pEB->Owner->IsNeutral()
-					|| pEB->Owner->IsObserver() || pEB->Owner->Defeated || !IsEnemyBuildingKnown(pHouse, pEB))
+					|| NeuralAI::IsSpectatorHouse(pEB->Owner) || pEB->Owner->Defeated || !IsEnemyBuildingKnown(pHouse, pEB))
 				{
 					continue;
 				}
@@ -15089,7 +15089,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 					continue;
 
 				if (pEU->Owner == pHouse || pHouse->IsAlliedWith(pEU->Owner) || pEU->Owner->IsNeutral()
-					|| pEU->Owner->IsObserver() || pEU->Owner->Defeated)
+					|| NeuralAI::IsSpectatorHouse(pEU->Owner) || pEU->Owner->Defeated)
 				{
 					continue;
 				}
@@ -15146,7 +15146,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			auto const consider = [&](TechnoClass* pTechno)
 			{
 				if (!pTechno || pTechno->InLimbo || !pTechno->IsAlive || !pTechno->Owner || pTechno->IsInAir() || pTechno->Owner == pHouse
-					|| pHouse->IsAlliedWith(pTechno->Owner) || pTechno->Owner->IsNeutral() || pTechno->Owner->IsObserver()
+					|| pHouse->IsAlliedWith(pTechno->Owner) || pTechno->Owner->IsNeutral() || NeuralAI::IsSpectatorHouse(pTechno->Owner)
 					|| pTechno->Owner->Defeated || !IsCellKnownToAI(pHouse, pTechno->GetMapCoords()))
 				{
 					return;
@@ -17926,7 +17926,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				}
 
 				if (pEB->Owner == pHouse || pHouse->IsAlliedWith(pEB->Owner) || !IsEnemyBuildingKnown(pHouse, pEB) || pEB->Owner->IsNeutral()
-					|| pEB->Owner->IsObserver() || pEB->Owner->Defeated)
+					|| NeuralAI::IsSpectatorHouse(pEB->Owner) || pEB->Owner->Defeated)
 				{
 					continue;
 				}
@@ -17944,7 +17944,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 					continue;
 
 				if (pEU->Owner == pHouse || pHouse->IsAlliedWith(pEU->Owner) || !IsCellVisibleToAI(pHouse, pEU->GetCell()) || pEU->Owner->IsNeutral()
-					|| pEU->Owner->IsObserver() || pEU->Owner->Defeated)
+					|| NeuralAI::IsSpectatorHouse(pEU->Owner) || pEU->Owner->Defeated)
 				{
 					continue;
 				}
@@ -21514,7 +21514,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 						const bool isNeutralTech = (pBld->Owner->IsNeutral() && pBld->Type->Capturable);
 
 						const bool isEnemyBld = (pBld->Owner != pHouse && !pHouse->IsAlliedWith(pBld->Owner)
-							&& !pBld->Owner->IsNeutral() && !pBld->Owner->IsObserver() && !pBld->Owner->Defeated);
+							&& !pBld->Owner->IsNeutral() && !NeuralAI::IsSpectatorHouse(pBld->Owner) && !pBld->Owner->Defeated);
 
 						if (!isNeutralTech && !isEnemyBld)
 							continue;
@@ -21689,7 +21689,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Owner || !pBld->Type || pBld->Type->Immune)
 					continue;
 
-				if (pBld->Owner == pHouse || pHouse->IsAlliedWith(pBld->Owner) || !IsEnemyBuildingKnown(pHouse, pBld) || pBld->Owner->IsObserver()
+				if (pBld->Owner == pHouse || pHouse->IsAlliedWith(pBld->Owner) || !IsEnemyBuildingKnown(pHouse, pBld) || NeuralAI::IsSpectatorHouse(pBld->Owner)
 					|| pBld->Owner->Defeated)
 				{
 					continue;
@@ -22145,7 +22145,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 							auto const pOwn = pBld->Owner;
 
-							if (pOwn == pHouse || pHouse->IsAlliedWith(pOwn) || pOwn->IsNeutral() || pOwn->IsObserver()
+							if (pOwn == pHouse || pHouse->IsAlliedWith(pOwn) || pOwn->IsNeutral() || NeuralAI::IsSpectatorHouse(pOwn)
 								|| pOwn->Defeated)
 							{
 								continue;

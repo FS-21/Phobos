@@ -1355,7 +1355,7 @@ namespace
 						}
 
 						if (pEB->Owner == pFoot->Owner || pFoot->Owner->IsAlliedWith(pEB->Owner) || !IsEnemyBuildingKnown(pFoot->Owner, pEB)
-							|| pEB->Owner->IsNeutral() || pEB->Owner->IsObserver() || pEB->Owner->Defeated)
+							|| pEB->Owner->IsNeutral() || NeuralAI::IsSpectatorHouse(pEB->Owner) || pEB->Owner->Defeated)
 						{
 							continue;
 						}
@@ -1376,7 +1376,7 @@ namespace
 								continue;
 
 							if (pEU->Owner == pFoot->Owner || pFoot->Owner->IsAlliedWith(pEU->Owner) || !IsCellVisibleToAI(pFoot->Owner, pEU->GetCell())
-								|| pEU->Owner->IsNeutral() || pEU->Owner->IsObserver() || pEU->Owner->Defeated)
+								|| pEU->Owner->IsNeutral() || NeuralAI::IsSpectatorHouse(pEU->Owner) || pEU->Owner->Defeated)
 							{
 								continue;
 							}
@@ -1528,7 +1528,7 @@ namespace
 			}
 
 			if (pEB->Owner == pHouse || pHouse->IsAlliedWith(pEB->Owner) || pEB->Owner->IsNeutral()
-				|| pEB->Owner->IsObserver() || pEB->Owner->Defeated || !IsEnemyBuildingKnown(pHouse, pEB))
+				|| NeuralAI::IsSpectatorHouse(pEB->Owner) || pEB->Owner->Defeated || !IsEnemyBuildingKnown(pHouse, pEB))
 			{
 				continue;
 			}
@@ -2341,7 +2341,7 @@ namespace
 			}
 
 			if (pBld->Owner == pHouse || pHouse->IsAlliedWith(pBld->Owner) || pBld->Owner->IsNeutral()
-				|| pBld->Owner->IsObserver() || pBld->Owner->Defeated || !IsEnemyBuildingKnown(pHouse, pBld))
+				|| NeuralAI::IsSpectatorHouse(pBld->Owner) || pBld->Owner->Defeated || !IsEnemyBuildingKnown(pHouse, pBld))
 			{
 				continue;
 			}

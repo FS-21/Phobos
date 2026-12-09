@@ -524,7 +524,7 @@ namespace
 
 		for (auto const pHouse : HouseClass::Array)
 		{
-			if (!pHouse || pHouse->ArrayIndex < 0 || pHouse->ArrayIndex >= 32 || pHouse->IsNeutral() || pHouse->IsObserver())
+			if (!pHouse || pHouse->ArrayIndex < 0 || pHouse->ArrayIndex >= 32 || pHouse->IsNeutral() || NeuralAI::IsSpectatorHouse(pHouse))
 				continue;
 
 			auto& stats = Practice.Houses[pHouse->ArrayIndex];
@@ -574,7 +574,7 @@ namespace
 
 		for (auto const pHouse : HouseClass::Array)
 		{
-			if (!pHouse || pHouse->ArrayIndex < 0 || pHouse->ArrayIndex >= 32 || pHouse->IsNeutral() || pHouse->IsObserver())
+			if (!pHouse || pHouse->ArrayIndex < 0 || pHouse->ArrayIndex >= 32 || pHouse->IsNeutral() || NeuralAI::IsSpectatorHouse(pHouse))
 				continue;
 
 			auto const& stats = Practice.Houses[pHouse->ArrayIndex];

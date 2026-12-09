@@ -119,7 +119,7 @@ namespace
 	bool IsTeamMember(const HouseClass* pHouse, HouseClass* pOther)
 	{
 		return pHouse && pOther && pOther != pHouse && pOther->ArrayIndex >= 0 && pOther->ArrayIndex < 32
-			&& !pOther->IsNeutral() && !pOther->IsObserver() && !pOther->Defeated
+			&& !pOther->IsNeutral() && !NeuralAI::IsSpectatorHouse(pOther) && !pOther->Defeated
 			&& pHouse->IsAlliedWith(pOther) && pOther->IsAlliedWith(pHouse);
 	}
 
@@ -517,7 +517,7 @@ namespace
 			if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Owner || pBld->Type->Insignificant
 				|| pBld->Type->InvisibleInGame || pBld->Owner->ArrayIndex < 0 || pBld->Owner->ArrayIndex >= 32
 				|| pBld->Owner == pViewer || pViewer->IsAlliedWith(pBld->Owner) || pBld->Owner->IsNeutral()
-				|| pBld->Owner->IsObserver() || pBld->Owner->Defeated || !IsEnemyBuildingKnown(pViewer, pBld))
+				|| NeuralAI::IsSpectatorHouse(pBld->Owner) || pBld->Owner->Defeated || !IsEnemyBuildingKnown(pViewer, pBld))
 			{
 				continue;
 			}

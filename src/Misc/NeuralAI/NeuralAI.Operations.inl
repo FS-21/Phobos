@@ -523,7 +523,7 @@ namespace
 
 		auto const isEnemy = [pHouse](HouseClass* pOwner)
 		{
-			return pOwner && pOwner != pHouse && !pHouse->IsAlliedWith(pOwner) && !pOwner->IsNeutral() && !pOwner->IsObserver()
+			return pOwner && pOwner != pHouse && !pHouse->IsAlliedWith(pOwner) && !pOwner->IsNeutral() && !NeuralAI::IsSpectatorHouse(pOwner)
 				&& !pOwner->Defeated;
 		};
 
@@ -5436,7 +5436,7 @@ namespace
 
 		auto const isEnemy = [pHouse](HouseClass* pOwner)
 		{
-			return pOwner && pOwner != pHouse && !pHouse->IsAlliedWith(pOwner) && !pOwner->IsNeutral() && !pOwner->IsObserver()
+			return pOwner && pOwner != pHouse && !pHouse->IsAlliedWith(pOwner) && !pOwner->IsNeutral() && !NeuralAI::IsSpectatorHouse(pOwner)
 				&& !pOwner->Defeated;
 		};
 
@@ -5846,7 +5846,7 @@ namespace
 	// send and no crate run to make, and its buildings stand until the trained house destroys them.
 	void UpdateLastResort(HouseClass* pHouse)
 	{
-		if (!pHouse || pHouse->Defeated || pHouse->IsNeutral() || pHouse->IsObserver() || !IsAITickWindow(LastResortTickFrames, 7)
+		if (!pHouse || pHouse->Defeated || pHouse->IsNeutral() || NeuralAI::IsSpectatorHouse(pHouse) || !IsAITickWindow(LastResortTickFrames, 7)
 			|| Unsorted::CurrentFrame < LastResortTickFrames || PracticeStructuresRival(pHouse) || CanHouseStillProduce(pHouse))
 		{
 			return;

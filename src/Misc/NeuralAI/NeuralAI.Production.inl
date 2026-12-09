@@ -516,6 +516,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 	if (!NeuralAI::IsEnabledForHouse(pHouse))
 		return 30;
 
+	LogSpectatorHousesOnce(NeuralAI::LoadedFromSave);
+
 	if (!NeuralAI::IsCampaignRestricted(pHouse))
 	{
 		pHouse->Production = true;
@@ -1893,7 +1895,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 				auto const pOther = pEnemyBld->Owner;
 
-				if (pOther == pHouse || pHouse->IsAlliedWith(pOther) || pOther->IsNeutral() || pOther->IsObserver()
+				if (pOther == pHouse || pHouse->IsAlliedWith(pOther) || pOther->IsNeutral() || NeuralAI::IsSpectatorHouse(pOther)
 					|| pOther->Defeated || !IsEnemyBuildingKnown(pHouse, pEnemyBld))
 				{
 					continue;
@@ -2271,7 +2273,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			{
 				if (!pEB || pEB->InLimbo || !pEB->IsAlive || !pEB->Owner || !pEB->Type || pEB->Type->Insignificant
 					|| pEB->Type->InvisibleInGame || pEB->Owner == pHouse || pHouse->IsAlliedWith(pEB->Owner) || !IsEnemyBuildingKnown(pHouse, pEB)
-					|| pEB->Owner->IsNeutral() || pEB->Owner->IsObserver() || pEB->Owner->Defeated)
+					|| pEB->Owner->IsNeutral() || NeuralAI::IsSpectatorHouse(pEB->Owner) || pEB->Owner->Defeated)
 				{
 					continue;
 				}
@@ -2292,7 +2294,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			for (auto const pEU : UnitClass::Array)
 			{
 				if (!pEU || pEU->InLimbo || !pEU->IsAlive || !pEU->Owner || !pEU->Type || pEU->Owner == pHouse
-					|| pHouse->IsAlliedWith(pEU->Owner) || !IsCellVisibleToAI(pHouse, pEU->GetCell()) || pEU->Owner->IsNeutral() || pEU->Owner->IsObserver()
+					|| pHouse->IsAlliedWith(pEU->Owner) || !IsCellVisibleToAI(pHouse, pEU->GetCell()) || pEU->Owner->IsNeutral() || NeuralAI::IsSpectatorHouse(pEU->Owner)
 					|| pEU->Owner->Defeated)
 				{
 					continue;

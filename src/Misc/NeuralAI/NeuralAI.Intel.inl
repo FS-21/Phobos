@@ -973,7 +973,7 @@ namespace
 			HouseClass* const pOwner = pFoot->Owner;
 
 			if (!pOwner || pOwner == pHouse || pHouse->IsAlliedWith(pOwner) || pOwner->IsNeutral()
-				|| pOwner->IsObserver())
+				|| NeuralAI::IsSpectatorHouse(pOwner))
 			{
 				continue;
 			}
@@ -1002,7 +1002,7 @@ namespace
 			HouseClass* const pOwner = pBld->Owner;
 
 			if (!pOwner || pOwner == pHouse || pHouse->IsAlliedWith(pOwner) || !IsEnemyBuildingKnown(pHouse, pBld) || pOwner->IsNeutral()
-				|| pOwner->IsObserver())
+				|| NeuralAI::IsSpectatorHouse(pOwner))
 			{
 				continue;
 			}
