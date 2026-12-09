@@ -14261,8 +14261,9 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				if (!pFiringCell || !OrderShoreFire(pFoot, pWaterWaveBld))
 					return false;
 
-				waveMacro.WaveGoals[pFoot->UniqueID] = { pFiringCell->MapCoords, ObjectZone(pFoot, MovementZone::Normal),
-					Unsorted::CurrentFrame };
+				auto& shoreGoal = waveMacro.WaveGoals[pFoot->UniqueID];
+				shoreGoal = { pFiringCell->MapCoords, ObjectZone(pFoot, MovementZone::Normal), Unsorted::CurrentFrame };
+				KeepLandCell(shoreGoal.Land, pFoot->GetMapCoords(), shoreGoal.Zone);
 				landAtWaterTarget++;
 
 				return true;
