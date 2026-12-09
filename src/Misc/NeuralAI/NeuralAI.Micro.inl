@@ -14261,8 +14261,9 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				if (!pFiringCell || !OrderShoreFire(pFoot, pWaterWaveBld))
 					return false;
 
-				waveMacro.WaveGoals[pFoot->UniqueID] = { pFiringCell->MapCoords, ObjectZone(pFoot, MovementZone::Normal),
-					Unsorted::CurrentFrame };
+				auto& shoreGoal = waveMacro.WaveGoals[pFoot->UniqueID];
+				shoreGoal = { pFiringCell->MapCoords, ObjectZone(pFoot, MovementZone::Normal), Unsorted::CurrentFrame };
+				KeepLandCell(shoreGoal.Land, pFoot->GetMapCoords(), shoreGoal.Zone);
 				landAtWaterTarget++;
 
 				return true;
@@ -14361,7 +14362,11 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			}
 
 			if (!keepsEarlierGoal && (pUnitWaveGoal == pWaveTargetCell || pUnitWaveGoal == pSecondaryWaveTargetCell))
-				waveMacro.WaveGoals[pU->UniqueID] = { pUnitWaveGoal->MapCoords, goalZone, Unsorted::CurrentFrame };
+			{
+				auto& marchGoal = waveMacro.WaveGoals[pU->UniqueID];
+				marchGoal = { pUnitWaveGoal->MapCoords, goalZone, Unsorted::CurrentFrame };
+				KeepLandCell(marchGoal.Land, pU->GetMapCoords(), goalZone);
+			}
 
 			if (pU->Type->JumpJet && pU->Type->Strength >= 1000 && pU->DistanceFrom(pUnitWaveGoal) > 7680)
 			{
@@ -14517,7 +14522,11 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				continue;
 
 			if (!infKeepsEarlierGoal && (pInfWaveGoal == pWaveTargetCell || pInfWaveGoal == pSecondaryWaveTargetCell))
-				waveMacro.WaveGoals[pI->UniqueID] = { pInfWaveGoal->MapCoords, infGoalZone, Unsorted::CurrentFrame };
+			{
+				auto& marchGoal = waveMacro.WaveGoals[pI->UniqueID];
+				marchGoal = { pInfWaveGoal->MapCoords, infGoalZone, Unsorted::CurrentFrame };
+				KeepLandCell(marchGoal.Land, pI->GetMapCoords(), infGoalZone);
+			}
 
 			const int infWpnRange = (pI->Type->GetWeapon(0) && pI->Type->GetWeapon(0)->WeaponType)
 				? pI->Type->GetWeapon(0)->WeaponType->Range
