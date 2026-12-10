@@ -731,7 +731,7 @@ namespace
 	// Pauses the stall clocks of a base deployer while it really waits for a carryall (DeployerAirlift*,
 	// NeuralAI.State.inl): both move on by the time it waited since its last run (lastRun), so never past
 	// now. The carryall must still be there, alive and of the house; the order helpers do not ask for that
-	// (IsAwaitingAirlift), and its job outlives it. With a refuge to go to, with no site or behind a wave
+	// (IsAwaitingAirlift), and its job outlives it until the next tick. With a refuge to go to, with no site or behind a wave
 	// nothing pauses: the clocks are not looked at and start again later. Holds and jobs are only read.
 	void PauseDeployerClocks(HouseClass* pHouse, const UnitClass* pUnit, NeuralDeployOrder& order, int lastRun)
 	{
@@ -5751,6 +5751,60 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				}
 
 				orderMacro.DeployOrders.erase(itOrder);
+			}
+		}
+	}
+
+	// Airlift jobs whose carryall died (user, 2026-12-10: «Sí, libéralo»): the job and the hold on its vehicle
+	// end at once, so the order helpers stop keeping the vehicle where it is (IsAwaitingAirlift), it may go its
+	// way and another carryall may come for it. Only jobs for a vehicle of this house; a carryall that is not
+	// in the game any more, not alive, with no health or crashing is dead. Ended in UniqueID order.
+	if (!AirliftJobs.empty())
+	{
+		const int now = Unsorted::CurrentFrame;
+		std::vector<DWORD> deadCarryalls;
+
+		for (auto const& [carryallID, job] : AirliftJobs)
+		{
+			bool alive = false;
+
+			for (auto const pAir : AircraftClass::Array)
+			{
+				if (pAir && pAir->UniqueID == carryallID)
+				{
+					alive = pAir->IsAlive && pAir->Health > 0 && !pAir->IsCrashing;
+					break;
+				}
+			}
+
+			if (!alive && FindOwnFootByID(pHouse, job.CargoID))
+				deadCarryalls.push_back(carryallID);
+		}
+
+		std::sort(deadCarryalls.begin(), deadCarryalls.end());
+
+		for (const DWORD carryallID : deadCarryalls)
+		{
+			auto const itJob = AirliftJobs.find(carryallID);
+			const NeuralAirliftJob job = itJob->second;
+			AirliftJobs.erase(itJob);
+			bool heldIt = false;
+
+			if (auto const itHold = AirliftCargoHolds.find(job.CargoID); itHold != AirliftCargoHolds.end() && itHold->second == carryallID)
+			{
+				AirliftCargoHolds.erase(itHold);
+				heldIt = true;
+			}
+
+			// TEMP diagnostic: each job released.
+			if (auto& count = AirliftReleaseLogCount[std::clamp(pHouse->ArrayIndex, 0, 31)]; count < CarryallRefusalLogLines)
+			{
+				++count;
+				auto const pCargo = FindOwnFootByID(pHouse, job.CargoID);
+				Debug::Log("[NeuralAI] House %d airlift job released, its carryall died: carryall %u, cargo %s %u, job age %d frames, "
+					"pickup order %d frames ago, lifted %d, hold released %d, frame %d.\n",
+					pHouse->ArrayIndex, carryallID, pCargo ? pCargo->GetTechnoType()->ID : "?", job.CargoID, now - job.Frame,
+					job.OrderFrame >= 0 ? now - job.OrderFrame : -1, job.Lifted ? 1 : 0, heldIt ? 1 : 0, now);
 			}
 		}
 	}

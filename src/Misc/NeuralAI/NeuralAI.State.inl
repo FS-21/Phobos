@@ -3469,6 +3469,8 @@ namespace
 	std::unordered_map<DWORD, DWORD> AirliftCargoHolds;
 	// TEMP diagnostic: the pickups that went wrong, logged per house this match (CarryallRefusalLogLines).
 	std::array<int, 32> AirliftRefusalLogCount {};
+	// TEMP diagnostic: the jobs released because their carryall died, logged per house this match.
+	std::array<int, 32> AirliftReleaseLogCount {};
 
 	constexpr int CarryallPickupTimeoutFrames = 900;
 	constexpr int CarryallRefusedPickupFrames = 1800;
