@@ -1166,6 +1166,7 @@ void NeuralAI::ResetMatchMemory(bool newMatch)
 	AirliftRefusedUntil.clear();
 	AirliftCargoHolds.clear();
 	AirliftRefusalLogCount.fill(0);
+	AirliftReleaseLogCount.fill(0);
 	HouseStyleSalt.fill(0);
 	AirDropAborts.clear();
 
