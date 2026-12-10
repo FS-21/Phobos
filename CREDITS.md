@@ -214,6 +214,7 @@ This page lists all the individual contributions to the project by their author.
   - Building production progress bar
   - Fix the path finding freeze at high bridges reaching the map edge
   - Fix a crash caused by buildings that share a cell
+  - Fix a crash when the path finder's subzone tables grow past 32767 entries
 - **Starkku**:
   - Misc. minor bugfixes & improvements
   - AI script actions:

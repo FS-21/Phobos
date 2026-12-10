@@ -350,6 +350,7 @@ This page describes all ingame logics that are fixed or improved in Phobos witho
 - Fixed the game freezing in path finding when a high bridge reaches the map edge: the bridge flags were left on the cell the game uses for every cell outside the map, and the search for the ends of a bridge could then walk outside the map forever.
 - Fixed ground units sent to a cell held by a building with no free cell around it taking a cell outside the map as their new destination.
 - Fixed a crash when two buildings share a cell (such as map buildings placed on top of each other) and the one placed first is destroyed before the other.
+- Fixed a crash in long matches on big maps with many trees or walls. Every destroyed tree, wall or other change of terrain gave the path finder's subzones around it new numbers without reusing the old ones; once a number passed 32767 the game wrote outside its tables. The tables are now rebuilt from scratch, as at the start of a scenario, before that happens.
 
 ## Fixes / interactions with other extensions
 

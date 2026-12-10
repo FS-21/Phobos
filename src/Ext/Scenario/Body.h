@@ -105,6 +105,10 @@ public:
 		int MissionTimer_Variable;
 		bool MissionTimer_Reverse;
 
+		// Set when a rebuild of the subzone tables left them too full to help (Misc/Hooks.BugFixes.cpp).
+		// Not saved: loading a game rebuilds the tables, so the check starts over.
+		bool SubzoneRebuildsStopped;
+
 		ExtData(ScenarioClass* OwnerObject) : Extension<ScenarioClass>(OwnerObject)
 			, ShowBriefing { false }
 			, BriefingTheme { -1 }
@@ -172,6 +176,7 @@ public:
 			, MissionTimer_Type { 0 }
 			, MissionTimer_Variable { 0 }
 			, MissionTimer_Reverse { false }
+			, SubzoneRebuildsStopped { false }
 		{ }
 
 		static void SetVariableToByID(bool bIsGlobal, int nIndex, char bState);
