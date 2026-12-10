@@ -215,8 +215,13 @@ namespace
 		// Rotating Raids: the frame its outgunned group began to fall back to the other one (-1 none).
 		int RegroupFrame { -1 };
 		// Rotating Raids: it ends with no target left after others destroyed its targets while it
-		// destroyed and lost nothing: no defeat (its weight stays, no outcome is counted).
+		// destroyed and lost nothing. Ally sites: the ally lost its ConYard or the alliance. No defeat
+		// (its weight stays, no outcome is counted).
 		bool Neutral { false };
+		// Ally Backup: the building types its site lacked when it started (MissingForAllyBackup, war
+		// factory first), kept for the whole plan: a base of ours that loses what its MCV needs, the
+		// danger the site is for, does not lose the list with it.
+		std::vector<int> SiteTypes {};
 		// Airborne Front: how many were aboard at the last tick of its unloading.
 		int UnloadAboard { 0 };
 		// Preemptive Strike: where the enemy force was gathering when the plan started. Airborne

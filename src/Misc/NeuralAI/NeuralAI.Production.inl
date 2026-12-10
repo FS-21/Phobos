@@ -5277,6 +5277,38 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			NoteShadowStep(ShadowBuildings, ShadowRule::TechFloor, bestBldIdx);
 		}
 
+		// Ally site plans (Ally Backup, Ally Forward Outpost) ask for one building next to an ally's base:
+		// it comes before the other picks, the bank governor's factories included, under the terms of the
+		// plan rules below (which win when they ask too), and never while our base is under attack. A gate on
+		// the score never lets it win, as routine picks score 4000 to 9000: in the 692 logs of 78c673316, with
+		// a gate at 2700 and the cost saved up, the 124 site plans that ran out of time never held the queue in
+		// 1028 samples (user approved, 2026-12-10, «Sí, aplica A1 y A2»). Paid as it goes, like the others.
+		{
+			auto const& siteMacro = GetMacroState(pHouse);
+
+			if (siteMacro.AllySiteUntilFrame > Unsorted::CurrentFrame && siteMacro.AllySiteBuildType >= 0
+				&& siteMacro.AllySiteBuildType < BuildingTypeClass::Array.Count && hasActiveBuildingIncome && !bestFillsAirDeficit
+				&& inProgressBldIdx < 0 && inProgressDefIdx < 0 && !siteMacro.CounterUnderAttack)
+			{
+				auto const pSiteType = BuildingTypeClass::Array.GetItem(siteMacro.AllySiteBuildType);
+				auto const cdIt = siteMacro.BuildingPlacementCooldownUntilFrame.find(siteMacro.AllySiteBuildType);
+				const bool coolingDown = cdIt != siteMacro.BuildingPlacementCooldownUntilFrame.end()
+					&& Unsorted::CurrentFrame < cdIt->second;
+
+				if (pSiteType && !coolingDown && !HouseExt::IsDisabledFromShell(pHouse, pSiteType)
+					&& CanBuildUnderHumanRules(pHouse, pSiteType))
+				{
+					if (bestBldIdx != siteMacro.AllySiteBuildType)
+						yardRule = NeuralDecision::StartBldPlan;
+
+					bestBldIdx = siteMacro.AllySiteBuildType;
+					// The mark of this rule in the logs (AirDefense DIAG: scored pick ... score 2700).
+					bestBldScore = 2700;
+					NoteShadowStep(ShadowBuildings, ShadowRule::AllySite, bestBldIdx);
+				}
+			}
+		}
+
 		// Forward Repair: the second repair station comes before the other picks, the bank governor's
 		// factories included, under the same terms as Island Hold below (which wins when both ask).
 		// The plan has 5400 frames for one building and its score alone never won: in the archive of
@@ -5332,34 +5364,6 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			bestBldScore = std::max(bestBldScore, bestIslandHoldScore);
 			yardRule = NeuralDecision::StartBldPlan;
 			NoteShadowStep(ShadowBuildings, ShadowRule::IslandHold, bestBldIdx);
-		}
-
-		// Ally site plans (Ally Backup, Ally Forward Outpost) ask for one building next to an ally's
-		// base: it comes before routine picks, never before restoring income, a building already
-		// under construction or anything scored as an emergency (2700+).
-		{
-			auto const& siteMacro = GetMacroState(pHouse);
-
-			if (siteMacro.AllySiteUntilFrame > Unsorted::CurrentFrame && siteMacro.AllySiteBuildType >= 0
-				&& siteMacro.AllySiteBuildType < BuildingTypeClass::Array.Count && hasActiveBuildingIncome
-				&& inProgressBldIdx < 0 && bestBldScore < 2700)
-			{
-				auto const pSiteType = BuildingTypeClass::Array.GetItem(siteMacro.AllySiteBuildType);
-				auto const cdIt = siteMacro.BuildingPlacementCooldownUntilFrame.find(siteMacro.AllySiteBuildType);
-				const bool coolingDown = cdIt != siteMacro.BuildingPlacementCooldownUntilFrame.end()
-					&& Unsorted::CurrentFrame < cdIt->second;
-
-				if (pSiteType && !coolingDown && !HouseExt::IsDisabledFromShell(pHouse, pSiteType)
-					&& CanBuildUnderHumanRules(pHouse, pSiteType) && money >= pSiteType->GetActualCost(pHouse))
-				{
-					if (bestBldIdx != siteMacro.AllySiteBuildType)
-						yardRule = NeuralDecision::StartBldPlan;
-
-					bestBldIdx = siteMacro.AllySiteBuildType;
-					bestBldScore = 2700;
-					NoteShadowStep(ShadowBuildings, ShadowRule::AllySite, bestBldIdx);
-				}
-			}
 		}
 
 		// Pre-Build Power Cushion Interception (from AdvAI):
@@ -5648,9 +5652,13 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			const int ordersUnderWay = static_cast<int>(orderMacro.DeployerBuilds.size() + orderMacro.DeployOrders.size());
 			const int ordersMost = DeployerOrdersMost + pHouse->NumWarFactories;
 			const int yardNextIdx = yardBestIdx != bestBldIdx ? yardBestIdx : yardSecondIdx;
+			// The building an ally site asks for is the yard's: placement puts it on the cell reserved at the
+			// site, and a deployer would take it to a goal of our own base (FindDeployerGoal reads no site).
+			const bool allySitePick = orderMacro.AllySiteUntilFrame > Unsorted::CurrentFrame && bestBldIdx == orderMacro.AllySiteBuildType;
 			bool deployerBrings = false;
 
-			if (itDeployer != deployerOfBuilding.end() && !yardBuildingPick && !isOnTheWay(bestBldIdx) && ordersUnderWay < ordersMost)
+			if (itDeployer != deployerOfBuilding.end() && !allySitePick && !yardBuildingPick && !isOnTheWay(bestBldIdx)
+				&& ordersUnderWay < ordersMost)
 			{
 				auto const pDeployerType = itDeployer->second;
 				NeuralPlacementGoalKind goalKind = NeuralPlacementGoalKind::None;
