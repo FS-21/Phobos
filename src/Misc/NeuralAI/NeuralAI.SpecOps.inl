@@ -1006,6 +1006,80 @@ namespace
 		return wanted ? 1 : 0;
 	}
 
+	// TEMP diagnostic (user, 2026-12-10: «Sí, mídelo»): a building an engineer of a Neural AI house went for
+	// (EngineerCaptureTargets) is destroyed, and by whom. The waves skip a building our engineer claims, but a unit
+	// of ours may still fire at it on its own. Read only: it does not call IsCaptureClaimedByOther, which keeps the
+	// stall record. At most 100 lines a match.
+	void NoteClaimedBuildingDestroyed(BuildingClass* pBld, TechnoClass* pKiller)
+	{
+		static int serial = -1;
+		static int lines = 0;
+
+		if (serial != NeuralMatchSerial)
+		{
+			serial = NeuralMatchSerial;
+			lines = 0;
+		}
+
+		if (!pBld || !pBld->Type || lines >= 100)
+			return;
+
+		// A spawned missile or aircraft kills for its launcher.
+		if (pKiller && pKiller->SpawnOwner && pKiller->SpawnOwner->IsAlive)
+			pKiller = pKiller->SpawnOwner;
+
+		auto const pKillerHouse = pKiller ? pKiller->Owner : nullptr;
+		auto const pKillerType = pKiller ? pKiller->GetTechnoType() : nullptr;
+		const CellStruct at = pBld->GetMapCoords();
+
+		for (auto const pHouse : HouseClass::Array)
+		{
+			if (!pHouse || pHouse == pBld->Owner || pHouse->Defeated || !NeuralAI::IsEnabledForHouse(pHouse))
+				continue;
+
+			DWORD engineerUid = 0;
+			int claimFrame = 0;
+
+			for (auto const& [uid, claim] : GetMacroState(pHouse).EngineerCaptureTargets)
+			{
+				if (claim.first == pBld->UniqueID && (!engineerUid || uid < engineerUid) && FindOwnFootByID(pHouse, uid))
+				{
+					engineerUid = uid;
+					claimFrame = claim.second;
+				}
+			}
+
+			auto const pEngineer = FindOwnFootByID(pHouse, engineerUid);
+
+			if (!pEngineer)
+				continue;
+
+			const char* by = !pKillerHouse ? "no killer" : pKillerHouse == pHouse ? "the claimer"
+				: pKillerHouse->IsAlliedWith(pHouse) ? "an ally of the claimer" : pKillerHouse == pBld->Owner ? "its owner" : "another house";
+			char caller[128] = "none";
+
+			if (pKillerHouse && pKillerHouse->ArrayIndex >= 0 && pKillerHouse->ArrayIndex < 32)
+			{
+				auto const& callers = LastOrderCaller[pKillerHouse->ArrayIndex];
+
+				if (auto const it = callers.find(pKiller->UniqueID); it != callers.end() && it->second.File && it->second.Kind)
+				{
+					sprintf_s(caller, "%s from %s:%d %d frames ago", it->second.Kind, it->second.File, it->second.Line,
+						Unsorted::CurrentFrame - it->second.Frame);
+				}
+			}
+
+			++lines;
+			Debug::Log("[NeuralAI] TEMP claimed building destroyed: house %d engineer %u (%s, %d cells away, claim of frame %d) wanted %s %u"
+				" of house %d at (%d,%d); destroyed by %s: %s %u of house %d, aimed at it %d, mission %d, last order %s, frame %d.\n",
+				pHouse->ArrayIndex, engineerUid, pEngineer->InLimbo ? "aboard" : "on foot",
+				pEngineer->InLimbo ? -1 : static_cast<int>(pEngineer->GetMapCoords().DistanceFrom(at)), claimFrame, pBld->Type->ID,
+				pBld->UniqueID, pBld->Owner ? pBld->Owner->ArrayIndex : -1, at.X, at.Y, by, pKillerType ? pKillerType->ID : "-",
+				pKiller ? pKiller->UniqueID : 0, pKillerHouse ? pKillerHouse->ArrayIndex : -1, pKiller && pKiller->Target == pBld ? 1 : 0,
+				pKiller ? static_cast<int>(pKiller->CurrentMission) : -1, caller, Unsorted::CurrentFrame);
+		}
+	}
+
 	// May any engineer of ours walk to this neutral building now? Known as neutral, not walled in
 	// (an engineer alone would wait at the wall), not blocked by recent failures, not taken by an
 	// Expert 4 capture nor claimed by an ally, and out of known enemy defense reach.
