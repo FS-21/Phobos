@@ -10816,7 +10816,7 @@ namespace
 				return room;
 			};
 
-			// TEMP diagnostic: why a site plan ended badly.
+			// TEMP diagnostic: why a site plan ended without its buildings (badly, or neutral: plan.Neutral).
 			auto const endSiteBadly = [&](NeuralPlanId id, NeuralPlanInstance& plan, const char* reason)
 			{
 				Debug::Log("[NeuralAI] House %d plan %s site ended: %s, after %d frames, frame %d.\n", houseIdx,
@@ -10833,6 +10833,9 @@ namespace
 				if (!pYard || !pYard->Owner || !pHouse->IsAlliedWith(pYard->Owner) || pHouse->ConYards.Count == 0
 					|| Unsorted::CurrentFrame >= plan.Deadline || !ok || macro.AllySiteFailedFrame >= plan.StartFrame)
 				{
+					// An ally that lost its ConYard or the alliance is no fault of the plan (user approved,
+					// 2026-12-10, «Sí, aplica A1 y A2»: 29 of the 177 bad ends in the logs of 78c673316).
+					plan.Neutral = !pYard || !pYard->Owner || !pHouse->IsAlliedWith(pYard->Owner);
 					endSiteBadly(id, plan, !pYard ? "ally yard gone" : (!pYard->Owner || !pHouse->IsAlliedWith(pYard->Owner)) ? "no longer allied"
 						: pHouse->ConYards.Count == 0 ? "no ConYard of ours" : Unsorted::CurrentFrame >= plan.Deadline ? "deadline"
 						: !ok ? "building list unavailable" : "placement found no room");
@@ -10875,11 +10878,33 @@ namespace
 				}
 			};
 
+			// Ally Backup builds the list it kept at its start (SiteTypes), not one worked out again: that one
+			// only takes an MCV we can build today, and none is left when a base of ours loses its war factory
+			// or its service depot, the very danger the site is for (user approved, 2026-12-10, «Sí, aplica A1
+			// y A2»: 17 of the 133 bad ends of Ally Backup in the logs of 78c673316). The plan ends only when
+			// the next type of the list can no longer be built.
 			if (backup.Active)
 			{
 				auto const pYard = FindBuildingByID(backup.TargetID);
-				bool ok = pYard != nullptr;
-				auto const missing = pYard ? MissingForAllyBackup(pHouse, pYard->GetMapCoords(), ok) : std::vector<BuildingTypeClass*> {};
+				std::vector<BuildingTypeClass*> missing;
+
+				if (pYard)
+				{
+					auto const siteBuildings = OwnBuildingsAtAllySite(pHouse, pYard->GetMapCoords());
+
+					for (const int idx : backup.SiteTypes)
+					{
+						const bool standing = std::any_of(siteBuildings.begin(), siteBuildings.end(), [idx](BuildingClass* pBld)
+							{
+								return pBld->Type->ArrayIndex == idx;
+							});
+
+						if (!standing)
+							missing.push_back(BuildingTypeClass::Array.GetItem(idx));
+					}
+				}
+
+				const bool ok = pYard && (missing.empty() || CanBuildUnderHumanRules(pHouse, missing.front()));
 				runSite(NeuralPlanId::AllyBackup, backup, missing, ok);
 			}
 			else if (outpost.Active)
@@ -10939,6 +10964,12 @@ namespace
 						&& shouldTryStart(NeuralPlanId::AllyBackup, utility))
 					{
 						startPlan(NeuralPlanId::AllyBackup, std::vector<FootClass*> {}, pBest->GetMapCoords(), site, pBest->UniqueID, 9000);
+
+						if (backup.Active)
+						{
+							for (auto const pType : missing)
+								backup.SiteTypes.push_back(pType->ArrayIndex);
+						}
 					}
 				}
 
