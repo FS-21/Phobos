@@ -1006,7 +1006,8 @@ namespace
 	// given and last run, the cell it was last sent to and the closest it got to it and when, the unpack
 	// orders on its site and the frame of the last one, since when it stands on or next to the site, how
 	// many sites it took for its goal and the ones that refused it, the cell it last stood on and since
-	// when, whether it is held in a pocket, and its TEMP diagnostic lines.
+	// when, how long its clocks were paused for a carryall and for which site (PauseDeployerClocks),
+	// whether it is held in a pocket, and its TEMP diagnostic lines.
 	struct NeuralDeployOrder
 	{
 		int BuildingType { -1 };
@@ -1037,6 +1038,8 @@ namespace
 		std::vector<CellStruct> FailedSites {};
 		CellStruct LastCell { CellStruct::Empty };
 		int LastCellFrame { -1 };
+		CellStruct AirliftPausedSite { CellStruct::Empty };
+		int AirliftPausedFrames { 0 };
 		bool HeldIn { false };
 		bool PocketLogged { false };
 		bool NeighboursLogged { false };
@@ -3498,8 +3501,27 @@ namespace
 	// True while the unit carryall logic gives its own orders through the helpers (a safe air hop).
 	bool CarryallOrdersOpen = false;
 
-	// Whether a carryall of ours comes for the vehicle now: the real pickup order went out at most
-	// CarryallPickupTimeoutFrames ago and the vehicle is not aboard yet.
+	// The job of this carryall while it comes for this vehicle, or null: the real pickup order went out at
+	// most CarryallPickupTimeoutFrames ago and the vehicle is not aboard yet. It only reads, and does not
+	// ask whether the carryall is still there.
+	const NeuralAirliftJob* FindPendingAirliftJob(DWORD carryallID, DWORD cargoID)
+	{
+		auto const itJob = AirliftJobs.find(carryallID);
+
+		if (itJob == AirliftJobs.end())
+			return nullptr;
+
+		auto const& job = itJob->second;
+		const int age = Unsorted::CurrentFrame - job.OrderFrame;
+
+		if (job.CargoID != cargoID || job.Lifted || job.OrderFrame < 0 || age < 0 || age > CarryallPickupTimeoutFrames)
+			return nullptr;
+
+		return &job;
+	}
+
+	// Whether a carryall of ours comes for the vehicle now (FindPendingAirliftJob). A hold whose job is
+	// over is dropped.
 	bool IsAwaitingAirlift(const FootClass* pFoot)
 	{
 		auto const itHold = AirliftCargoHolds.find(pFoot->UniqueID);
@@ -3507,11 +3529,7 @@ namespace
 		if (itHold == AirliftCargoHolds.end())
 			return false;
 
-		auto const itJob = AirliftJobs.find(itHold->second);
-		const int age = itJob != AirliftJobs.end() ? Unsorted::CurrentFrame - itJob->second.OrderFrame : -1;
-
-		if (itJob == AirliftJobs.end() || itJob->second.CargoID != pFoot->UniqueID || itJob->second.Lifted
-			|| itJob->second.OrderFrame < 0 || age < 0 || age > CarryallPickupTimeoutFrames)
+		if (!FindPendingAirliftJob(itHold->second, pFoot->UniqueID))
 		{
 			AirliftCargoHolds.erase(itHold);
 			return false;
@@ -4476,6 +4494,18 @@ namespace
 	// and its next site is looked for around it.
 	constexpr int DeployerReachCells = 24;
 	constexpr int DeployerNoMoveFrames = 450;
+	// The wait for a carryall is no stall (user, 2026-12-01: «Sí, todas», to «no contar como atasco el tiempo
+	// que un desplegable espera de verdad a un carryall»; one lost its site after 795 frames of a pickup that
+	// may take 900). The DeployerNoMoveFrames and DeployerStallFrames clocks pause while a carryall comes for
+	// the deployer and go on from where they were (PauseDeployerClocks). The wait told to the user is three
+	// pickups of CarryallPickupTimeoutFrames, but that is the limit of one job: when its carryall is
+	// destroyed another may come at once, any number of times. So the clocks of a site pause for
+	// DeployerAirliftPauseMost frames at most, all carryalls together, and then run as ever. Only another
+	// site starts that count again, not a move nor a lift. Only the time between two runs of the deployer
+	// counts, and only when they are DeployerAirliftGapFrames apart at most: the slowest AI tick is 105
+	// frames, with some room to spare; a longer gap is time it spent elsewhere (aboard, in an operation).
+	constexpr int DeployerAirliftPauseMost = (1 + CarryallPickupRetries) * CarryallPickupTimeoutFrames;
+	constexpr int DeployerAirliftGapFrames = 150;
 	// Never idle (user, 2026-11-25: Nanocores stood thousands of frames with no site for their goal while
 	// the yard waited for them): after DeployerNoSitePicks searches in a row with no site, the base expert
 	// gives a new goal for the building, then the base, then where the deployer stands. A deployer with no
