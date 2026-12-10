@@ -880,6 +880,10 @@ void NeuralAI::OnTechnoDestroyed(TechnoClass* pVictim, TechnoClass* pKiller)
 		NoteAirForceKill(pKiller->Owner, static_cast<AircraftClass*>(pKiller), static_cast<BuildingClass*>(pVictim));
 	}
 
+	// TEMP diagnostic (NoteClaimedBuildingDestroyed): a building an engineer of a Neural AI house went for is destroyed.
+	if (pVictim->WhatAmI() == AbstractType::Building)
+		NoteClaimedBuildingDestroyed(static_cast<BuildingClass*>(pVictim), pKiller);
+
 	// Expansion MCVs wait after a ConYard of ours is destroyed (ExpansionMcvLossFrames).
 	if (pVictimOwner && pVictim->WhatAmI() == AbstractType::Building && NeuralAI::IsEnabledForHouse(pVictimOwner))
 	{
