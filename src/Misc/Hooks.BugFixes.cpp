@@ -11,6 +11,7 @@
 #include <Ext/SWType/Body.h>
 #include <Ext/WarheadType/Body.h>
 #include <Ext/Cell/Body.h>
+#include <Ext/Scenario/Body.h>
 #include <Ext/Script/Body.h>
 #include <Ext/TerrainType/Body.h>
 #include <Ext/OverlayType/Body.h>
@@ -3928,3 +3929,75 @@ DEFINE_HOOK(0x706085, TechnoClass_DrawShape_Disguise_Palette, 0x7)
 
 	return Others;
 }
+
+#pragma region SubzoneOverflow
+
+// The hierarchical path finder sorts the map into subzones at three levels. Each level has a
+// table in MapClass::SubzoneTracking, and each cell keeps its subzone numbers as signed 16-bit
+// values. A change of terrain (a tree or wall destroyed, rubble, a crater, a cliff collapse)
+// gives the subzones around it new numbers at the end of the tables and never reuses the old
+// ones, so the tables keep growing during a match. Once a number passes 32767 it reads as
+// negative: the engine then writes before the table (0x584DF7) and the path finder reads
+// garbage. Big maps with many trees reach it in long matches. Before that happens, rebuild the
+// tables from scratch, the way the engine does at the start of a scenario and after a load.
+namespace SubzoneOverflow
+{
+	// Leaves room for the entries a single cell update can add.
+	constexpr int RebuildAt = 31744;
+
+	// Still this many right after a rebuild: the map itself is too dense, rebuilding again
+	// would not help and would only repeat the cost.
+	constexpr int GiveUpAt = 30720;
+
+	static bool AnyLevelReaches(const MapClass* pMap, int count)
+	{
+		for (auto const& tracking : pMap->SubzoneTracking)
+		{
+			if (tracking.Count >= count)
+				return true;
+		}
+
+		return false;
+	}
+}
+
+DEFINE_HOOK(0x584550, MapClass_UpdateCellSubzones_RebuildBeforeOverflow, 0x6)
+{
+	GET(MapClass*, pThis, ECX);
+
+	auto const pScenarioExt = ScenarioExt::Global();
+
+	if (!pScenarioExt || pScenarioExt->SubzoneRebuildsStopped
+		|| !SubzoneOverflow::AnyLevelReaches(pThis, SubzoneOverflow::RebuildAt))
+	{
+		return 0;
+	}
+
+	auto const& tracking = pThis->SubzoneTracking;
+	const int before[3] = { tracking[0].Count, tracking[1].Count, tracking[2].Count };
+
+	LARGE_INTEGER frequency, start, end;
+	QueryPerformanceFrequency(&frequency);
+	QueryPerformanceCounter(&start);
+
+	// MapClass::Clear_SubzoneTracking: rebuilds the three levels and resets the path finder.
+	reinterpret_cast<void(__thiscall*)(MapClass*)>(0x581F50)(pThis);
+
+	QueryPerformanceCounter(&end);
+	const double ms = (end.QuadPart - start.QuadPart) * 1000.0 / frequency.QuadPart;
+
+	Debug::Log("[Phobos] Rebuilt the subzone tables at frame %d: %d/%d/%d entries before, %d/%d/%d after (%.1f ms).\n",
+		Unsorted::CurrentFrame, before[0], before[1], before[2],
+		tracking[0].Count, tracking[1].Count, tracking[2].Count, ms);
+
+	if (SubzoneOverflow::AnyLevelReaches(pThis, SubzoneOverflow::GiveUpAt))
+	{
+		pScenarioExt->SubzoneRebuildsStopped = true;
+		Debug::Log("[Phobos] Warning: the subzone tables still have %d/%d/%d entries after a rebuild; no more rebuilds this match.\n",
+			tracking[0].Count, tracking[1].Count, tracking[2].Count);
+	}
+
+	return 0;
+}
+
+#pragma endregion

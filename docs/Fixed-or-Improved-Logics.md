@@ -349,6 +349,7 @@ This page describes all ingame logics that are fixed or improved in Phobos witho
 - Fixed the bug where slaves responded to cheer events while enslaved.
 - Fixed the bug that `IsLocomotor` warhead won't consider deploying units or moving jumpjet units on detonation.
 - Fixed incorrect lighting after loading a saved game.
+- Fixed a crash in long matches on big maps with many trees or walls. Every destroyed tree, wall or other change of terrain gave the path finder's subzones around it new numbers without reusing the old ones; once a number passed 32767 the game wrote outside its tables. The tables are now rebuilt from scratch, as at the start of a scenario, before that happens.
 
 ## Fixes / interactions with other extensions
 

@@ -2095,6 +2095,7 @@ PreserveCSFWhitespace=false      ; boolean
 - Fixed the issue where the AI-triggered reachability check incorrectly rejects reachable transport teams that are summarized as having `MovementZone` of `Amphibious`, `AmphibiousCrusher`, `AmphibiousDestroyer`, or `Fly` (by Noble_Fish)
 - Fixed the issue where AI triggers also perform reachability checks on teams that only execute guard, wait, or auxiliary script actions (by Noble_Fish)
 - Fixed incorrect lighting after loading a saved game (by Trsdy)
+- Fixed a crash in long matches on big maps with many trees, when the subzone tables of the path finder grew past 32767 entries (by FS-21)
 
 #### Phobos fixes:
 - Fixed a game crash when parsing string list with null entry (by Ollerus)
