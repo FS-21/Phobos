@@ -11680,8 +11680,9 @@ namespace
 		// An armored ground transport carries engineers to a capturable valuable enemy building
 		// (one-engineer capture, or already damaged down to the capture level) and unloads them
 		// next to it. Members[0] = transport. AuxBaseline = phase (0 boarding, 1 driving, 2 out).
-		// The transport and the engineers are the free ones nearest each other (EngineerAssaultPairCells);
-		// it drives off once an engineer of the plan is aboard, and no other soldier boards it.
+		// The transport and the engineer are the free ones nearest each other, however far apart, with the free
+		// engineers near that one (EngineerAssaultCrewCells); it drives off once the engineers of the plan are
+		// aboard (EngineerAssaultCrewWaitFrames after the first at most), and no other soldier boards it.
 		// A target walled in by its owner (a ring of walls around a yard): wall breakers of ours go
 		// along (Targets) and knock a piece down (Cells: the piece and our ground next to it) while the
 		// engineers board and the transport waits by that ground, AuxPeak pieces down so far; once the
@@ -11856,21 +11857,36 @@ namespace
 						}
 					}
 
-					if (planAboard > 0 && (waiting == 0 || Unsorted::CurrentFrame - plan.StartFrame >= 900))
+					// The wait for the others starts when the first engineer of the plan is aboard: after a long drive
+					// to the pair, a wait counted from the start was over before anyone boarded.
+					if (planAboard > 0 && plan.FirstAboardFrame < 0)
+						plan.FirstAboardFrame = Unsorted::CurrentFrame;
+
+					const int boardingUntil = plan.BoardingUntil >= 0 ? plan.BoardingUntil : plan.StartFrame + EngineerAssaultBoardFrames;
+
+					if (planAboard > 0 && (waiting == 0 || Unsorted::CurrentFrame - plan.FirstAboardFrame >= EngineerAssaultCrewWaitFrames))
 					{
 						plan.AuxBaseline = 1;
 
 						if (canLogEngineerAssault())
 						{
 							Debug::Log("[NeuralAI] House %d TEMP engineer assault: %s drives off with %d of %d engineers of the plan aboard and %d other "
-								"passengers, %d frames after the start, %d cells from %s at (%d,%d), frame %d.\n", houseIdx, pTransport->GetTechnoType()->ID,
-								planAboard, static_cast<int>(engineers.size()), static_cast<int>(aboard.size()) - planAboard,
-								Unsorted::CurrentFrame - plan.StartFrame, static_cast<int>(pTransport->GetMapCoords().DistanceFrom(pTarget->GetMapCoords())),
+								"passengers, %d frames after the start (%d after the first boarded), %d cells from %s at (%d,%d), frame %d.\n", houseIdx,
+								pTransport->GetTechnoType()->ID, planAboard, static_cast<int>(engineers.size()), static_cast<int>(aboard.size()) - planAboard,
+								Unsorted::CurrentFrame - plan.StartFrame, Unsorted::CurrentFrame - plan.FirstAboardFrame,
+								static_cast<int>(pTransport->GetMapCoords().DistanceFrom(pTarget->GetMapCoords())),
 								pTarget->Type->ID, pTarget->GetMapCoords().X, pTarget->GetMapCoords().Y, Unsorted::CurrentFrame);
 						}
 					}
-					else if (planAboard == 0 && Unsorted::CurrentFrame - plan.StartFrame >= 1500)
+					else if (planAboard == 0 && Unsorted::CurrentFrame >= boardingUntil)
 					{
+						if (canLogEngineerAssault())
+						{
+							Debug::Log("[NeuralAI] House %d TEMP engineer assault: nobody boarded %s in %d frames, %d cells from its nearest engineer, "
+								"frame %d.\n", houseIdx, pTransport->GetTechnoType()->ID, Unsorted::CurrentFrame - plan.StartFrame,
+								pNearest ? static_cast<int>(pNearest->GetMapCoords().DistanceFrom(pTransport->GetMapCoords())) : -1, Unsorted::CurrentFrame);
+						}
+
 						finishPlan(NeuralPlanId::EngineerAssault, false, true);
 					}
 				}
@@ -11948,10 +11964,10 @@ namespace
 					}
 				}
 
-				// The pair nearest each other, EngineerAssaultPairCells apart at most (then the older transport,
-				// then the older engineer); none that near, no assault this time.
+				// The pair nearest each other, however far apart (then the older transport, then the older engineer).
 				FootClass* pTransport = nullptr;
-				std::tuple<int, DWORD, DWORD> bestPair { EngineerAssaultPairCells * EngineerAssaultPairCells + 1, 0, 0 };
+				FootClass* pPairEngineer = nullptr;
+				std::tuple<int, DWORD, DWORD> bestPair { INT_MAX, 0, 0 };
 
 				for (auto const pTrans : freeTransports)
 				{
@@ -11963,30 +11979,42 @@ namespace
 						{
 							bestPair = pair;
 							pTransport = pTrans;
+							pPairEngineer = pEng;
 						}
 					}
 				}
 
-				// Its engineers: the free ones within EngineerAssaultPairCells of the transport, nearest first.
+				// Its engineers: that one and the free ones within EngineerAssaultCrewCells of it, nearest it first.
 				std::vector<FootClass*> engineers;
+				const int pairCells = pTransport ? static_cast<int>(std::sqrt(static_cast<double>(std::get<0>(bestPair)))) : -1;
 
 				if (pTransport)
 				{
 					for (auto const pEng : freeEngineers)
 					{
-						if (cellsApart2(pEng, pTransport) <= EngineerAssaultPairCells * EngineerAssaultPairCells)
+						if (cellsApart2(pEng, pPairEngineer) <= EngineerAssaultCrewCells * EngineerAssaultCrewCells)
 							engineers.push_back(pEng);
 					}
 
 					std::sort(engineers.begin(), engineers.end(), [&](FootClass* a, FootClass* b)
 						{
-							const int da = cellsApart2(a, pTransport);
-							const int db = cellsApart2(b, pTransport);
+							const int da = cellsApart2(a, pPairEngineer);
+							const int db = cellsApart2(b, pPairEngineer);
 
 							return da != db ? da < db : a->UniqueID < b->UniqueID;
 						});
 					engineers.resize(std::min<size_t>(engineers.size(), std::min(3, pTransport->GetTechnoType()->Passengers)));
 				}
+
+				// TEMP (EngineerAssaultWhyNot*): what the target search turned down.
+				int knownTargets = 0;
+				int notCapturable = 0;
+				int claimed = 0;
+				int offGround = 0;
+				int notCapturableNow = 0;
+				int worthless = 0;
+				int defended = 0;
+				int fit = 0;
 
 				BuildingClass* pTarget = nullptr;
 				int bestScore = INT_MIN;
@@ -11997,11 +12025,19 @@ namespace
 				{
 					for (auto const pBld : knownEnemyBuildingList)
 					{
+						++knownTargets;
+
+						if (!isKnownEnemyBuildingToCapture(pBld) || !pBld->Type->Capturable)
+						{
+							++notCapturable;
+							continue;
+						}
+
 						// Not one our wave or another plan goes for: it would fall to them before our engineers
 						// got in (user, 2026-12-11, «Sí, las cuatro»).
-						if (!isKnownEnemyBuildingToCapture(pBld) || !pBld->Type->Capturable
-							|| claimedByOurAttack(NeuralPlanId::EngineerAssault, pBld, pBld->GetMapCoords()))
+						if (claimedByOurAttack(NeuralPlanId::EngineerAssault, pBld, pBld->GetMapCoords()))
 						{
+							++claimed;
 							continue;
 						}
 
@@ -12014,14 +12050,22 @@ namespace
 						const bool onOurGround = ObjectZone(pBld, MovementZone::Normal) == homeZone || IsBuildingEnterableFromZone(pBld, homeZone);
 
 						if (wallState == 2 || (wallState == 0 && !onOurGround) || (wallState == 1 && wallZone != homeZone))
+						{
+							++offGround;
 							continue;
+						}
 
 						const bool capturableNow = captureLevel >= 0.99 || pBld->GetHealthPercentage() <= captureLevel + 0.05;
 						const int worth = valuableBuildingWorth(pBld->Type) + (pBld->Type->ConstructionYard ? 300 : 0);
 						const int defenses = CountKnownEnemyDefensesNear(pHouse, pBld->GetMapCoords(), 8.0, false);
 
 						if (!capturableNow || worth <= 0 || defenses > 2)
+						{
+							++(!capturableNow ? notCapturableNow : (worth <= 0 ? worthless : defended));
 							continue;
+						}
+
+						++fit;
 
 						const int score = worth - defenses * 80 - static_cast<int>(pBld->GetMapCoords().DistanceFrom(homeCell))
 							- (wallState == 1 ? 60 : 0);
@@ -12040,29 +12084,44 @@ namespace
 				// assault this time.
 				std::vector<FootClass*> breakers;
 
-				if (pTarget && targetWall != CellStruct::Empty && CollectWallBreakersForPlan(pHouse, targetWall, homeZone, 2, breakers) == 0)
+				const bool noBreaker = pTarget && targetWall != CellStruct::Empty
+					&& CollectWallBreakersForPlan(pHouse, targetWall, homeZone, 2, breakers) == 0;
+
+				if (noBreaker)
 					pTarget = nullptr;
 
 				const int utility = pTarget ? (300 + bestScore / 4) : -1000;
+				const bool tried = utility > 0 && shouldTryStart(NeuralPlanId::EngineerAssault, utility);
+				bool startedNow = false;
 
-				if (utility > 0 && shouldTryStart(NeuralPlanId::EngineerAssault, utility))
+				if (tried)
 				{
+					// The way to the pair comes first: the boarding phase and the deadline grow with it.
+					const int boardExtra = pairCells * EngineerAssaultBoardFramesPerCellSpeed
+						/ std::max(1, pTransport->GetTechnoType()->Speed);
 					std::vector<FootClass*> group { pTransport };
 					group.insert(group.end(), engineers.begin(), engineers.end());
 					group.insert(group.end(), breakers.begin(), breakers.end());
 					startPlan(NeuralPlanId::EngineerAssault, group, pTarget->GetMapCoords(), CellStruct::Empty, pTarget->UniqueID,
-						targetWall != CellStruct::Empty ? 8100 : 4500);
+						(targetWall != CellStruct::Empty ? 8100 : 4500) + boardExtra);
 					auto& started = planOf(NeuralPlanId::EngineerAssault);
 					started.AuxBaseline = 0;
+					startedNow = started.Active && started.StartFrame == Unsorted::CurrentFrame;
 
-					if (started.Active && started.StartFrame == Unsorted::CurrentFrame && canLogEngineerAssault())
+					if (startedNow)
+					{
+						started.BoardingUntil = started.StartFrame + EngineerAssaultBoardFrames + boardExtra;
+						started.FirstAboardFrame = -1;
+					}
+
+					if (startedNow && canLogEngineerAssault())
 					{
 						Debug::Log("[NeuralAI] House %d TEMP engineer assault starts: transport %s (%u) and engineer %s (%u) %d cells apart, %d engineers, "
-							"target %s at (%d,%d) %d cells from the transport, frame %d.\n", houseIdx, pTransport->GetTechnoType()->ID, pTransport->UniqueID,
-							engineers.front()->GetTechnoType()->ID, engineers.front()->UniqueID,
-							static_cast<int>(pTransport->GetMapCoords().DistanceFrom(engineers.front()->GetMapCoords())), static_cast<int>(engineers.size()),
-							pTarget->Type->ID, pTarget->GetMapCoords().X, pTarget->GetMapCoords().Y,
-							static_cast<int>(pTransport->GetMapCoords().DistanceFrom(pTarget->GetMapCoords())), Unsorted::CurrentFrame);
+							"target %s at (%d,%d) %d cells from the transport, boarding until %d frames, frame %d.\n", houseIdx,
+							pTransport->GetTechnoType()->ID, pTransport->UniqueID, engineers.front()->GetTechnoType()->ID, engineers.front()->UniqueID,
+							pairCells, static_cast<int>(engineers.size()), pTarget->Type->ID, pTarget->GetMapCoords().X, pTarget->GetMapCoords().Y,
+							static_cast<int>(pTransport->GetMapCoords().DistanceFrom(pTarget->GetMapCoords())), EngineerAssaultBoardFrames + boardExtra,
+							Unsorted::CurrentFrame);
 					}
 
 					if (started.Active && started.StartFrame == Unsorted::CurrentFrame && targetWall != CellStruct::Empty)
@@ -12078,6 +12137,40 @@ namespace
 								pHouse->ArrayIndex, pTarget->Type->ID, pTarget->GetMapCoords().X, pTarget->GetMapCoords().Y,
 								static_cast<int>(breakers.size()), breakers.front()->GetTechnoType()->ID, targetWall.X, targetWall.Y, Unsorted::CurrentFrame);
 						}
+					}
+				}
+
+				// TEMP (user, 2026-12-11, «Sí, que lo prepare»: no assault started in the 40 matches of the engineerAssault
+				// focus of d378eb670): why a ready plan did not start, a line per house every EngineerAssaultWhyNotFrames
+				// at most, EngineerAssaultWhyNotLines a match.
+				if (!startedNow)
+				{
+					static int whyNotSerial = -1;
+					static int whyNotLines = 0;
+					static std::array<int, 32> whyNotFrame {};
+
+					if (whyNotSerial != NeuralMatchSerial)
+					{
+						whyNotSerial = NeuralMatchSerial;
+						whyNotLines = 0;
+						whyNotFrame.fill(-100000);
+					}
+
+					const int whyNotNow = Unsorted::CurrentFrame;
+					int& lastFrame = whyNotFrame[static_cast<size_t>(houseIdx & 31)];
+
+					if (whyNotLines < EngineerAssaultWhyNotLines
+						&& (whyNotNow - lastFrame >= EngineerAssaultWhyNotFrames || whyNotNow < lastFrame))
+					{
+						++whyNotLines;
+						lastFrame = whyNotNow;
+						Debug::Log("[NeuralAI] House %d TEMP engineer assault not started: %d free transports, %d free engineers, pair %d cells apart, "
+							"%d engineers; %d known enemy buildings: %d not capturable, %d claimed by our attack, %d off our ground, %d not "
+							"capturable now, %d worthless, %d defended, %d fit; target %s, %s, utility %d, %s, frame %d.\n", houseIdx,
+							static_cast<int>(freeTransports.size()), static_cast<int>(freeEngineers.size()), pairCells,
+							static_cast<int>(engineers.size()), knownTargets, notCapturable, claimed, offGround, notCapturableNow, worthless, defended,
+							fit, pTarget ? pTarget->Type->ID : "none", noBreaker ? "walled in with no wall breaker" : "breaker not needed or found",
+							utility, tried ? "tried and refused" : "not tried", whyNotNow);
 					}
 				}
 			}

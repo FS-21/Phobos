@@ -212,6 +212,11 @@ namespace
 		bool BoardingParked { false };
 		// Airborne Front: the frame its transport first parked by its soldiers (-1 not yet).
 		int BoardingParkedFrame { -1 };
+		// Engineer Assault: the last frame its boarding phase may end with no engineer aboard (it grows with how
+		// far apart the pair started, EngineerAssaultBoardFrames*), and the frame the first engineer of the plan was
+		// seen aboard (-1 not yet).
+		int BoardingUntil { -1 };
+		int FirstAboardFrame { -1 };
 		// Rotating Raids: the frame its outgunned group began to fall back to the other one (-1 none).
 		int RegroupFrame { -1 };
 		// Rotating Raids: it ends with no target left after others destroyed its targets while it
@@ -5083,13 +5088,26 @@ namespace
 	// that do no damage to a building). The raid splits in two groups only when each half has RaidBaseGroup
 	// units; a smaller raid is one group that switches targets in time.
 	constexpr int RaidMinSpeed = 6;
-	// Engineer Assault pairs the free transport and the free engineer nearest each other, at most
-	// EngineerAssaultPairCells apart (user, 2026-12-11, «Sí, las cuatro»: the oldest of each was taken
-	// wherever they were, and 28 of 44 assaults of 78c673316 ended with nobody aboard or the transport dead
-	// before it unloaded). In the boarding phase the transport drives to its engineer and stops
-	// EngineerAssaultMeetCells from it: a transport on its way turns its passengers away.
-	constexpr int EngineerAssaultPairCells = 30;
+	// Engineer Assault pairs the free transport and the free engineer nearest each other (user, 2026-12-11,
+	// «Sí, las cuatro»: the oldest of each was taken wherever they were, and 28 of 44 assaults of 78c673316
+	// ended with nobody aboard or the transport dead before it unloaded), however far apart (user, 2026-12-11,
+	// «Sí, que lo prepare»: with a cap of 30 cells no assault started in the 40 matches of the engineerAssault
+	// focus of d378eb670, the free transports are mostly at the front and the engineers at home). The other
+	// engineers of the plan are the free ones within EngineerAssaultCrewCells of that engineer. In the boarding
+	// phase the transport drives to its engineer and stops EngineerAssaultMeetCells from it: a transport on its
+	// way turns its passengers away. With no engineer aboard by EngineerAssaultBoardFrames plus
+	// EngineerAssaultBoardFramesPerCellSpeed over the transport's Speed for each cell the pair started apart
+	// (the scouts' measure of a leg), the plan fails; its deadline grows by the same. Once one is aboard the
+	// transport waits EngineerAssaultCrewWaitFrames at most for the others.
+	constexpr int EngineerAssaultCrewCells = 30;
 	constexpr int EngineerAssaultMeetCells = 3;
+	constexpr int EngineerAssaultBoardFrames = 1500;
+	constexpr int EngineerAssaultBoardFramesPerCellSpeed = 400;
+	constexpr int EngineerAssaultCrewWaitFrames = 900;
+	// TEMP (user, 2026-12-11, «Sí, que lo prepare»): why a ready Engineer Assault does not start, a line per
+	// house every EngineerAssaultWhyNotFrames at most, EngineerAssaultWhyNotLines a match.
+	constexpr int EngineerAssaultWhyNotFrames = 1800;
+	constexpr int EngineerAssaultWhyNotLines = 120;
 	// Themed waves (user, 2026-12-11, «T1 y T2»: the waves were 89 % soldiers in the 663 logs of a09f86e5d, 54 % of
 	// those of 5 or more had no vehicle, and the user wants to see waves of one kind, powerful, long range, basic
 	// tanks or fast ones). Every ThemedWaveEvery-th new main wave is the vehicles of one role (ThemedWaveRolesOf): the
