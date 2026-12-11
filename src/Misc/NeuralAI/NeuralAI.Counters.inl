@@ -23,6 +23,9 @@ namespace
 		std::vector<NeuralCounterTarget> Targets {};
 		int TotalValue { 0 };
 		int GroundRange { 0 };
+		// The Speed= of the seen enemy artillery in the rules (IniSpeedOf), by value; a fast enemy at close range
+		// (FastClose) has Speed=7 or more there, an artillery hunter Speed=6 and two more than the artillery
+		// (user, 2026-12-11, «Los siete»).
 		int ArtillerySpeed { 0 };
 		int VehicleShare { 0 };
 		int ArtilleryShare { 0 };
@@ -136,7 +139,7 @@ namespace
 			auto const pSightWS = const_cast<TechnoTypeClass*>(sighting.Type)->GetWeapon(0);
 			auto const pSightWpn = pSightWS ? pSightWS->WeaponType : nullptr;
 			const bool fastClose = sighting.Category != EnemyForceCategory::Air
-				&& sighting.Type->Speed >= 7 && (!pSightWpn || pSightWpn->Range <= 5 * Unsorted::LeptonsPerCell);
+				&& IniSpeedOf(sighting.Type) >= 7 && (!pSightWpn || pSightWpn->Range <= 5 * Unsorted::LeptonsPerCell);
 
 			auto const it = std::find_if(view.Targets.begin(), view.Targets.end(),
 				[&](const NeuralCounterTarget& target)
@@ -204,7 +207,7 @@ namespace
 
 			if (sighting.Category == EnemyForceCategory::Artillery)
 			{
-				speedSum += static_cast<long long>(sighting.Type->Speed) * weighted;
+				speedSum += static_cast<long long>(IniSpeedOf(sighting.Type)) * weighted;
 				artilleryValue += weighted;
 			}
 			else if (sighting.Category == EnemyForceCategory::Vehicle)
@@ -257,7 +260,7 @@ namespace
 					: byInfantry ? EnemyForceCategory::Infantry : EnemyForceCategory::Vehicle;
 				const bool submerged = rec.AttackerType->Naval && rec.AttackerType->Underwater;
 				const bool organic = rec.AttackerType->Organic || byInfantry;
-				view.Targets.push_back({ armorIndex, category, value, true, submerged, organic, rec.AttackerType->Speed >= 7,
+				view.Targets.push_back({ armorIndex, category, value, true, submerged, organic, IniSpeedOf(rec.AttackerType) >= 7,
 					shieldIndex, rec.AttackerType });
 				view.TotalValue += value;
 				recordEnemyWeaponThreat(rec.AttackerType, value);
@@ -578,7 +581,7 @@ namespace
 			fit += view.VehicleShare * 35 / 100 + std::clamp(static_cast<int>(view.RoleScores[2]) / 30, -8, 14);
 
 		if (view.ArtilleryShare >= 10 && groundRange > 0
-			&& (isAircraft || (!isBuilding && pType->Speed >= std::max(6, view.ArtillerySpeed + 2))))
+			&& (isAircraft || (!isBuilding && IniSpeedOf(pType) >= std::max(6, view.ArtillerySpeed + 2))))
 		{
 			fit += view.ArtilleryShare / 2 + std::clamp(static_cast<int>(view.RoleScores[0]) / 25, -8, 16);
 		}
@@ -629,11 +632,11 @@ namespace
 			else
 			{
 				view.Targets.push_back({ armorIndex, category, sighting.Value, false, submerged, organic,
-					sighting.Type->Speed >= 7, shieldIndex, sighting.Type });
+					IniSpeedOf(sighting.Type) >= 7, shieldIndex, sighting.Type });
 			}
 
 			view.TotalValue += sighting.Value;
-			speedSum += static_cast<long long>(sighting.Type->Speed) * sighting.Value;
+			speedSum += static_cast<long long>(IniSpeedOf(sighting.Type)) * sighting.Value;
 		}
 
 		if (view.TotalValue > 0 && category == EnemyForceCategory::Artillery)

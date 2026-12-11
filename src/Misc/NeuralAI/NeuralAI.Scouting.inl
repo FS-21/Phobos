@@ -985,9 +985,10 @@ namespace
 					[pFoot](const std::pair<DWORD, int>& bench) { return bench.first == pFoot->UniqueID; });
 		};
 
+		// A ground scout has Speed=4 or more in the rules (IniSpeedOf) and Sight=4 or more.
 		auto isIdleGround = [&](FootClass* pFoot, TechnoTypeClass* pType) -> bool
 		{
-			return isFree(pFoot) && pType && !pType->Naval && pType->Cost <= 1000 && pType->Speed >= 4 && pType->Sight >= 4
+			return isFree(pFoot) && pType && !pType->Naval && pType->Cost <= 1000 && IniSpeedOf(pType) >= 4 && pType->Sight >= 4
 				&& pFoot->Target == nullptr && pFoot->GetHealthPercentage() >= 0.6 && !pFoot->Veterancy.IsElite()
 				&& (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard
 					|| pFoot->CurrentMission == Mission::Sleep);
@@ -1048,7 +1049,7 @@ namespace
 		{
 			for (auto const pUnit : UnitClass::Array)
 			{
-				if (pUnit && macro.TankGuard.contains(pUnit->UniqueID) && isFree(pUnit) && pUnit->Type->Speed >= 4 && pUnit->Type->Sight >= 4
+				if (pUnit && macro.TankGuard.contains(pUnit->UniqueID) && isFree(pUnit) && IniSpeedOf(pUnit->Type) >= 4 && pUnit->Type->Sight >= 4
 					&& pUnit->Target == nullptr && pUnit->GetHealthPercentage() >= 0.6
 					&& (pUnit->CurrentMission == Mission::Guard || pUnit->CurrentMission == Mission::Area_Guard
 						|| pUnit->CurrentMission == Mission::Sleep || pUnit->CurrentMission == Mission::Move))

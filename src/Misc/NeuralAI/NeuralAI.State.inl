@@ -5074,7 +5074,9 @@ namespace
 	// a raid of 16). Each idle ground unit that shows up is set aside (RaidRecruits) and walks to the
 	// rally point (our first ConYard) until the lesson's size is reached; after RaidRecruitFrames the
 	// raid sets out with what it has, RaidBaseGroup at least. Meanwhile the war factories favour fast
-	// armed vehicles, RaidRecruitSpeedBonus per point of Speed, RaidRecruitMostBonus at most.
+	// armed vehicles, RaidRecruitSpeedBonus per point of Speed in the rules (IniSpeedOf), RaidRecruitMostBonus at
+	// most: 140 at Speed=4, 210 at 6, 350 at 10, the most from 13 (user, 2026-12-11, «Escala del INI»: on the
+	// engine's Speed it gave 350 at Speed=4 and the most from 5, to nearly any armed vehicle).
 	constexpr int RaidRecruitFrames = 2700;
 	constexpr int RaidRecruitSpeedBonus = 35;
 	constexpr int RaidRecruitMostBonus = 450;
