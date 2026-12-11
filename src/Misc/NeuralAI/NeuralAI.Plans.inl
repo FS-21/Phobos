@@ -11793,7 +11793,33 @@ namespace
 
 				const char* breachFailure = nullptr;
 
-				if (pTarget && pTarget->Owner != pHouse && plan.Cells.size() >= 2)
+				// A failed end lets the engineers of the plan out of the transport where it is, on our ground, before the
+				// plan ends (AuxBaseline 3, EngineerAssaultUnloadFrames at most, UnloadEndRule the rule that failed it);
+				// the end then sends them home (user, 2026-12-11, «Sí, prepáralo», «Yes, unload them», «Sí, a todos»:
+				// match 41532, Crash Site, the enemy packed up the target yard and our engineer stayed in the HTK,
+				// which a wave then took). With none aboard, or the transport off our ground, it ends at once.
+				auto const failAssault = [&](const char* why, int rule = __builtin_LINE())
+				{
+					if (pTransport && planAboard > 0 && ObjectZone(pTransport, MovementZone::Normal) == homeZone)
+					{
+						plan.AuxBaseline = 3;
+						plan.Deadline = Unsorted::CurrentFrame + EngineerAssaultUnloadFrames;
+						plan.UnloadEndRule = rule;
+
+						if (canLogEngineerAssault())
+						{
+							Debug::Log("[NeuralAI] House %d TEMP engineer assault: %s, %s lets %d engineers of the plan out %d cells from home, "
+								"frame %d.\n", houseIdx, why, pTransport->GetTechnoType()->ID, planAboard,
+								static_cast<int>(pTransport->GetMapCoords().DistanceFrom(homeCell)), Unsorted::CurrentFrame);
+						}
+
+						return;
+					}
+
+					finishPlan(NeuralPlanId::EngineerAssault, false, true, rule);
+				};
+
+				if (pTarget && pTarget->Owner != pHouse && plan.Cells.size() >= 2 && plan.AuxBaseline != 3)
 				{
 					// The piece is down: a fresh reading says whether the way is open or the next piece.
 					if (!IsWallPieceAt(plan.Cells[0]))
@@ -11846,13 +11872,37 @@ namespace
 					}
 				}
 
-				if (!pTarget)
+				// Whether the plan lost nobody: then a target that fell to others is no fault of the plan.
+				auto const lostNobody = [&]()
+				{
+					return std::all_of(plan.Members.begin(), plan.Members.end(), [&](DWORD uid)
+						{ return findOwnFoot(uid) || std::find(aboard.begin(), aboard.end(), uid) != aboard.end(); });
+				};
+
+				if (plan.AuxBaseline == 3)
+				{
+					// Letting the engineers out after a failed end (failAssault): the end comes once none of them is
+					// aboard, the transport is gone or the time is up.
+					if (pTransport && planAboard > 0 && Unsorted::CurrentFrame < plan.Deadline)
+					{
+						if (pTransport->CurrentMission != Mission::Unload)
+						{
+							pTransport->SetDestination(nullptr, true);
+							pTransport->QueueMission(Mission::Unload, true);
+						}
+					}
+					else
+					{
+						plan.Neutral = plan.Neutral && lostNobody();
+						finishPlan(NeuralPlanId::EngineerAssault, false, true, plan.UnloadEndRule);
+					}
+				}
+				else if (!pTarget)
 				{
 					// The target fell to others before our engineers got in (all 10 ends of 78c673316 for a
 					// target gone): no fault of the plan while it lost nobody (user, 2026-12-11, «Sí, las cuatro»).
-					plan.Neutral = std::all_of(plan.Members.begin(), plan.Members.end(), [&](DWORD uid)
-						{ return findOwnFoot(uid) || std::find(aboard.begin(), aboard.end(), uid) != aboard.end(); });
-					finishPlan(NeuralPlanId::EngineerAssault, false, true);
+					plan.Neutral = lostNobody();
+					failAssault("target gone");
 				}
 				else if (pTarget->Owner == pHouse)
 				{
@@ -11860,7 +11910,7 @@ namespace
 				}
 				else if (Unsorted::CurrentFrame >= plan.Deadline || (plan.AuxBaseline < 2 && !pTransport))
 				{
-					finishPlan(NeuralPlanId::EngineerAssault, false, true);
+					failAssault(pTransport ? "out of time" : "transport lost");
 				}
 				else if (breachFailure)
 				{
@@ -11871,7 +11921,7 @@ namespace
 							Unsorted::CurrentFrame - plan.StartFrame, plan.AuxPeak, Unsorted::CurrentFrame);
 					}
 
-					finishPlan(NeuralPlanId::EngineerAssault, false, true);
+					failAssault("breach failed");
 				}
 				else if (plan.AuxBaseline == 0)
 				{

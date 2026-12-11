@@ -217,6 +217,9 @@ namespace
 		// seen aboard (-1 not yet).
 		int BoardingUntil { -1 };
 		int FirstAboardFrame { -1 };
+		// Engineer Assault: the rule (source line) of the failed end that waits while its transport lets the engineers
+		// of the plan out (AuxBaseline 3, EngineerAssaultUnloadFrames; -1 none).
+		int UnloadEndRule { -1 };
 		// Rotating Raids: the frame its outgunned group began to fall back to the other one (-1 none).
 		int RegroupFrame { -1 };
 		// Rotating Raids: it ends with no target left after others destroyed its targets while it
@@ -5126,6 +5129,11 @@ namespace
 	constexpr int EngineerAssaultBoardFrames = 1500;
 	constexpr int EngineerAssaultBoardFramesPerCellSpeed = 400;
 	constexpr int EngineerAssaultCrewWaitFrames = 900;
+	// A failed end (target gone, out of time, breach failed) while engineers of the plan are aboard: the
+	// transport lets them out where it is, on our ground, EngineerAssaultUnloadFrames at most (a transport on
+	// Unload that long cannot drop them), then the plan ends and sends them home (user, 2026-12-11, «Sí,
+	// prepáralo», «Yes, unload them», «Sí, a todos»).
+	constexpr int EngineerAssaultUnloadFrames = 450;
 	// TEMP (user, 2026-12-11, «Sí, que lo prepare»): why a ready Engineer Assault does not start, a line per
 	// house every EngineerAssaultWhyNotFrames at most, EngineerAssaultWhyNotLines a match.
 	constexpr int EngineerAssaultWhyNotFrames = 1800;
