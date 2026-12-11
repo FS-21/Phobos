@@ -1888,6 +1888,9 @@ namespace
 		int ThemedWaveQuietUntil { -1 };
 		std::vector<DWORD> ThemedWaveUnits {};
 		std::unordered_set<DWORD> ThemedWaveCapital {};
+		// The idle vehicles of its role a themed wave sets aside while it holds the main wave (ThemedWaveReserveCells, below): out
+		// of the other plans like plan members, Base Threat Intercept apart; a plan that takes one drops it from here.
+		std::vector<DWORD> ThemedWaveReserve {};
 		// Capital groups by domain (0 ground, 1 air, 2 sea) and the capital units they hold back from
 		// waves and lone strikes (UpdateCapitalGroups).
 		std::array<NeuralCapitalGroup, 3> CapitalGroups {};
@@ -2700,6 +2703,7 @@ namespace
 			this->ThemedWaveQuietUntil = -1;
 			this->ThemedWaveUnits.clear();
 			this->ThemedWaveCapital.clear();
+			this->ThemedWaveReserve.clear();
 			this->CapitalGroups = {};
 			this->CapitalHeld.clear();
 			this->RemnantHunters.clear();
@@ -4170,8 +4174,8 @@ namespace
 	// capturable, with at most EngineerSoftCaptureDefenses known defenses within 8 cells and no enemy
 	// seen within 7. While there are more of them than engineers, an engineer scores
 	// EngineerSoftCaptureBonus as for a neutral building and is trained even short of money
-	// (ArmyFirstShortCredits). The engineer assault needs a closed land transport: with an engineer
-	// and none, one scores EngineerTransportBonus.
+	// (ArmyFirstShortCredits). The engineer assault needs a closed land transport: with a free engineer
+	// and no free transport, as the plan finds them, one scores EngineerTransportBonus.
 	constexpr int EngineerSoftCaptureDefenses = 1;
 	constexpr int EngineerSoftCaptureBonus = 680;
 	constexpr int EngineerTransportBonus = 900;
@@ -5118,11 +5122,18 @@ namespace
 	// holds the main wave, at most ThemedWaveHoldFrames from the first tick that wave was ready, and the war factories
 	// give the vehicles of its role ThemedWaveBonus, the most the raid bonus gives. Once it left, the main wave stays
 	// home ThemedWaveQuietFrames (the 900 frames that part two waves), so what stayed home does not join it.
+	// While it holds, the idle vehicles of its role are set aside (ThemedWaveReserve; user, 2026-12-11, «Reservar sus
+	// vehículos»: in 40 matches of 0f6942102 none of 37 themed waves left, and those that had their count lost it to other
+	// rules within 400 to 700 frames): no other plan takes them and no lone push sends them at an enemy building; they wait
+	// within ThemedWaveReserveCells of the rally point (CapitalRallyCell). Base Threat Intercept still takes them, and the
+	// engine's guard still fights what comes near. When the hold ends they are free again, for the mixed wave that goes
+	// in its place too.
 	constexpr int ThemedWaveEvery = 3;
 	constexpr int ThemedWaveLeast = 4;
 	constexpr int ThemedWaveHoldFrames = 2700;
 	constexpr int ThemedWaveQuietFrames = 900;
 	constexpr int ThemedWaveBonus = 450;
+	constexpr double ThemedWaveReserveCells = 6.0;
 	// The roles (a bit each, ThemedRoleNames): a main battle tank of ThemedHeavyCost and ThemedHeavyStrength or more
 	// is a heavy tank (the user: the Mammoth Mk.II, the Apocalypse; these are capital units, and a themed wave of them
 	// takes those the ground capital group holds at home), any other a basic tank (the user: the Grizzly, Rhino,

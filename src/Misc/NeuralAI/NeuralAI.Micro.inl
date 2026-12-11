@@ -12594,6 +12594,14 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			|| CellClass::Coord2Cell(pFoot->Destination->GetCoords()).DistanceFrom(pFoot->GetMapCoords()) <= 1.5;
 	};
 
+	// The vehicles a themed wave set aside (ThemedWaveReserve): plan members for every other rule, idle for the waves, on
+	// their way to the rally point too.
+	auto const& themedReserve = GetMacroState(pHouse).ThemedWaveReserve;
+	auto const isThemedReserved = [&themedReserve](const FootClass* pFoot)
+	{
+		return std::find(themedReserve.begin(), themedReserve.end(), pFoot->UniqueID) != themedReserve.end();
+	};
+
 	for (auto const pUnit : UnitClass::Array)
 	{
 		if (!pUnit || pUnit->Owner != pHouse || pUnit->InLimbo || !pUnit->IsAlive || !pUnit->Type)
@@ -12829,14 +12837,17 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			continue;
 		}
 
+		const bool themedReserved = isThemedReserved(pUnit);
+
 		if (pUnit->CurrentMission == Mission::Guard || pUnit->CurrentMission == Mission::Area_Guard
 			|| pUnit->CurrentMission == Mission::AttackMove
-			|| (pUnit->CurrentMission == Mission::Move && pUnit->MegaMission == Mission::AttackMove) || isFinishedMove(pUnit))
+			|| (pUnit->CurrentMission == Mission::Move && pUnit->MegaMission == Mission::AttackMove) || isFinishedMove(pUnit)
+			|| (themedReserved && pUnit->CurrentMission == Mission::Move))
 		{
 			// A seated fighting vehicle held at home to fill (UpdatePassengerFill) waits for its soldiers.
 			if (IsPassengerFillHeld(pHouse, pUnit))
 				++notIdlePlan;
-			else if (!IsPlanMember(pHouse, pUnit->UniqueID) && !IsSpecOpsBreacher(pHouse, pUnit->UniqueID))
+			else if (themedReserved || (!IsPlanMember(pHouse, pUnit->UniqueID) && !IsSpecOpsBreacher(pHouse, pUnit->UniqueID)))
 				(IsLetGoHeavyShip(pHouse, pUnit) ? letGoShips : idleCombatUnits).push_back(pUnit);
 			else
 				++notIdlePlan;
@@ -14164,6 +14175,35 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 	const bool themedSend = themedLaunch || themedContinues;
 	// The vehicles this dispatch sends: a themed wave its own, else the idle units.
 	const std::vector<UnitClass*>& waveVehicles = themedSend ? themedSendList : idleCombatUnits;
+
+	// The reserve of a themed wave (ThemedWaveReserve; user, 2026-12-11, «Reservar sus vehículos»): while it holds the main
+	// wave, the idle vehicles of its role it counts are set aside, out of the other rules of this tick (the lone pushes at
+	// a building, the boarding for an island) and within ThemedWaveReserveCells of the rally point, where its heavy tanks
+	// of the capital group wait already. Not holding, or leaving now, it frees them. No wave is dispatched while it holds.
+	for (const DWORD uid : waveMacro.ThemedWaveReserve)
+		waveMacro.PlanMembers.erase(uid);
+
+	waveMacro.ThemedWaveReserve.clear();
+
+	if (themedHoldsWave && !themedSend && waveMacro.ThemedWaveHoldSince >= 0 && themedRole >= 0)
+	{
+		auto const pRally = CapitalRallyCell(pHouse);
+		const int rallyZone = pRally ? MapClass::Instance.GetMovementZoneType(pRally->MapCoords, MovementZone::Normal, false) : -1;
+
+		for (auto const pU : themedUnits[static_cast<size_t>(themedRole)])
+		{
+			if (waveMacro.CapitalHeld.contains(pU->UniqueID))
+				continue;
+
+			waveMacro.ThemedWaveReserve.push_back(pU->UniqueID);
+			waveMacro.PlanMembers.insert(pU->UniqueID);
+
+			if (pRally && rallyZone >= 0 && ObjectZone(pU, MovementZone::Normal) == rallyZone)
+				IssueMoveOrder(pU, pRally, ThemedWaveReserveCells);
+		}
+
+		std::erase_if(idleCombatUnits, [&isThemedReserved](UnitClass* pU) { return isThemedReserved(pU); });
+	}
 
 	// Coordinated Multi-Squadron Offensive Strike Wave (Slot 37: Rush vs Mass
 	// Timing) Splits forces into parallel Squadron Alpha (pWaveTargetCell) and
