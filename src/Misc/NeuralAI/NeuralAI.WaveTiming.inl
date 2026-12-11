@@ -1165,8 +1165,11 @@ namespace
 
 		for (auto const pUnit : UnitClass::Array)
 		{
+			// The transport of an Engineer Assault takes the plan's engineers alone: a soldier of ours seated
+			// in it at home left no seat for the engineer, or rode to the target in its place (user,
+			// 2026-12-11, «Sí, las cuatro»).
 			if (!pUnit || pUnit->Owner != pHouse || !pUnit->IsAlive || pUnit->InLimbo || !IsSeatedFightingVehicleType(pUnit->Type)
-				|| IsInLandTaxi(pHouse, pUnit->UniqueID))
+				|| IsInLandTaxi(pHouse, pUnit->UniqueID) || planOf(pUnit->UniqueID) == static_cast<int>(NeuralPlanId::EngineerAssault))
 			{
 				continue;
 			}

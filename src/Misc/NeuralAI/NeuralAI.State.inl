@@ -1867,6 +1867,7 @@ namespace
 		// Units set aside for the next Rotating Raids while it gathers the bigger group a lesson asks
 		// for (kept out of the waves and the other plans like plan members), the frame it began
 		// (-1 not gathering), and how many it still wants (production favours fast vehicles meanwhile).
+		// Not gathering, RaidRecruitWanted is how many fast units that damage the target it lacks to start.
 		std::vector<DWORD> RaidRecruits {};
 		int RaidRecruitFrame { -1 };
 		int RaidRecruitWanted { 0 };
@@ -5055,8 +5056,21 @@ namespace
 	constexpr int RaidRecruitMostBonus = 450;
 	// A raid target is no building within RaidClaimedCells of the target of another active plan of the
 	// house or of its wave: those fell to our own attack right after the raid set out, and the raid
-	// ended with no target left (3 of 3 quick ends of 2026-11-18).
+	// ended with no target left (3 of 3 quick ends of 2026-11-18). Engineer Assault leaves them alone too.
 	constexpr double RaidClaimedCells = 6.0;
+	// A Rotating Raids member damages its target (HurtsBuilding) and has a Speed of RaidMinSpeed at least
+	// (user, 2026-12-11, «Sí, las cuatro»: in the 692 logs of 78c673316, 111 of 170 raids turned back before
+	// they arrived, a median of 61 cells from the goal, mostly soldiers of Speed 4 and 5, and dogs and clones
+	// that do no damage to a building). The raid splits in two groups only when each half has RaidBaseGroup
+	// units; a smaller raid is one group that switches targets in time.
+	constexpr int RaidMinSpeed = 6;
+	// Engineer Assault pairs the free transport and the free engineer nearest each other, at most
+	// EngineerAssaultPairCells apart (user, 2026-12-11, «Sí, las cuatro»: the oldest of each was taken
+	// wherever they were, and 28 of 44 assaults of 78c673316 ended with nobody aboard or the transport dead
+	// before it unloaded). In the boarding phase the transport drives to its engineer and stops
+	// EngineerAssaultMeetCells from it: a transport on its way turns its passengers away.
+	constexpr int EngineerAssaultPairCells = 30;
+	constexpr int EngineerAssaultMeetCells = 3;
 	// In-match weight of a plan against an enemy house (PlanEnemyWeight, in percent of the plan's
 	// utility, from 100): a plan that destroyed more than it lost against that house gains
 	// PlanEnemyWeightUpStep, PlanEnemyWeightFallStep when its target fell too; one that failed or
