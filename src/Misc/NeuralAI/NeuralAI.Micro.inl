@@ -13863,11 +13863,147 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			pWaveTargetCell ? pWaveTargetCell->MapCoords.Y : -1, teamOrder.Hold ? 1 : 0, endgameRemnantHunt ? 1 : 0,
 			waveArmy, static_cast<int>(armyShareUnits), missions(notIdleMissionShips).c_str(), missions(notIdleMissionVehicles).c_str());
 	}
+
+	// Themed waves (ThemedWave*; user, 2026-12-11, «T1 y T2»): every ThemedWaveEvery-th new main wave is the vehicles of
+	// one role. Not in the endgame or remnant hunt, nor while the team leads the waves.
+	const int themedNow = Unsorted::CurrentFrame;
+	// Whether a dispatch now starts a new wave: the same test the dispatch makes (900 quiet frames or another target).
+	const bool startsNewWave = pWaveTargetCell && (themedNow - waveMacro.LastWaveDispatchFrame > 900
+		|| waveMacro.LastWaveTargetCell == CellStruct::Empty || waveMacro.LastWaveTargetCell.DistanceFrom(pWaveTargetCell->MapCoords) > 12.0);
+	const bool themedQuiet = waveMacro.ThemedWaveQuietUntil > themedNow && waveMacro.ThemedWaveQuietUntil - themedNow <= ThemedWaveQuietFrames;
+
+	if (!themedQuiet)
+		waveMacro.ThemedWaveUnits.clear();
+
+	const bool themedDue = !themedQuiet && !endgameRemnantHunt && !remnantPhase && teamOrder.TargetCell == CellStruct::Empty
+		&& teamOrder.MinWaveUnits == 0 && waveMacro.ThemedWaveCount >= ThemedWaveEvery - 1;
+	// The vehicles of each role idle that reach the target; heavy tanks also from the ground capital group, those it
+	// holds at home, ready and idle (themedCapital); the long range ones with their escort of basic tanks. And how many
+	// of each role the house has, for a tie.
+	std::array<std::vector<UnitClass*>, ThemedRoleCount> themedUnits {};
+	std::array<int, ThemedRoleCount> themedOwned {};
+	std::vector<UnitClass*> themedCapital;
+	int themedRole = -1;
+	const size_t themedNeed = std::max(static_cast<size_t>(ThemedWaveLeast), waveUnitsNeeded);
+	bool themedHoldOver = false;
+
+	if (themedDue)
+	{
+		auto const pRally = pWaveTargetCell ? CapitalRallyCell(pHouse) : nullptr;
+		auto const& groundGroup = waveMacro.CapitalGroups[0];
+
+		for (auto const pUnit : UnitClass::Array)
+		{
+			if (!pUnit || pUnit->Owner != pHouse || !pUnit->IsAlive || pUnit->InLimbo || !pUnit->Type)
+				continue;
+
+			const unsigned roles = ThemedWaveRolesOf(pUnit->Type);
+
+			for (int role = 0; role < ThemedRoleCount; ++role)
+			{
+				if ((roles & (1u << role)) != 0)
+					++themedOwned[static_cast<size_t>(role)];
+			}
+
+			if (pRally && (roles & (1u << ThemedRoleHeavy)) != 0 && waveMacro.CapitalHeld.contains(pUnit->UniqueID)
+				&& !groundGroup.Members.contains(pUnit->UniqueID) && !groundGroup.Returning.contains(pUnit->UniqueID)
+				&& pUnit->GetMapCoords().DistanceFrom(pRally->MapCoords) <= CapitalHomeCells && pUnit->GetHealthPercentage() >= 0.6
+				&& !pUnit->Target && (pUnit->CurrentMission == Mission::Guard || pUnit->CurrentMission == Mission::Area_Guard
+					|| pUnit->CurrentMission == Mission::Sleep || pUnit->CurrentMission == Mission::None)
+				&& reachesWaveGoal(pUnit))
+			{
+				themedCapital.push_back(pUnit);
+			}
+		}
+
+		if (pWaveTargetCell)
+		{
+			for (auto const pU : idleCombatUnits)
+			{
+				const unsigned roles = ThemedWaveRolesOf(pU->Type);
+
+				if (roles == 0u || !reachesWaveGoal(pU))
+					continue;
+
+				for (int role = 0; role < ThemedRoleCount; ++role)
+				{
+					if ((roles & (1u << role)) != 0)
+						themedUnits[static_cast<size_t>(role)].push_back(pU);
+				}
+			}
+
+			auto& heavy = themedUnits[ThemedRoleHeavy];
+			heavy.insert(heavy.end(), themedCapital.begin(), themedCapital.end());
+
+			// One basic tank that is not long range itself for every two long range ones.
+			auto& longRange = themedUnits[ThemedRoleRange];
+			const size_t escortsWanted = longRange.size() / 2;
+			size_t escorts = 0;
+
+			for (auto const pU : themedUnits[ThemedRoleBasic])
+			{
+				if (escorts >= escortsWanted)
+					break;
+
+				if ((ThemedWaveRolesOf(pU->Type) & (1u << ThemedRoleRange)) == 0)
+				{
+					longRange.push_back(pU);
+					++escorts;
+				}
+			}
+		}
+
+		// The role with most units; on a tie the one the house has most of, then the first.
+		for (int role = 0; role < ThemedRoleCount; ++role)
+		{
+			const size_t count = themedUnits[static_cast<size_t>(role)].size();
+			const size_t bestCount = themedRole >= 0 ? themedUnits[static_cast<size_t>(themedRole)].size() : 0;
+
+			if (themedRole < 0 || count > bestCount
+				|| (count == bestCount && themedOwned[static_cast<size_t>(role)] > themedOwned[static_cast<size_t>(themedRole)]))
+			{
+				themedRole = role;
+			}
+		}
+
+		themedHoldOver = waveMacro.ThemedWaveHoldSince >= 0
+			&& (themedNow - waveMacro.ThemedWaveHoldSince >= ThemedWaveHoldFrames || themedNow < waveMacro.ThemedWaveHoldSince);
+	}
+	else
+	{
+		waveMacro.ThemedWaveHoldSince = -1;
+	}
+
+	const size_t themedHave = themedRole >= 0 ? themedUnits[static_cast<size_t>(themedRole)].size() : 0;
+	// It holds the main wave while its role has ThemedWaveLeast units and the hold is not over, and may go once it has
+	// as many as the main wave asks for.
+	const bool themedHolds = themedDue && !themedHoldOver && themedHave >= static_cast<size_t>(ThemedWaveLeast);
+	const bool themedCountMet = themedHolds && pWaveTargetCell && themedHave >= themedNeed;
+	waveMacro.ThemedWaveRole = (themedDue && !themedHoldOver) ? themedRole : -1;
+
+	if (themedHolds && waveCountReady && waveMacro.ThemedWaveHoldSince < 0)
+	{
+		waveMacro.ThemedWaveHoldSince = themedNow;
+		waveMacro.ThemedWaveHoldLogged = false;
+	}
+
+	if (themedHolds && waveMacro.ThemedWaveHoldSince >= 0 && !waveMacro.ThemedWaveHoldLogged)
+	{
+		waveMacro.ThemedWaveHoldLogged = true;
+		Debug::Log("[NeuralAI] Frame %d | House #%d themed wave of %s holds the main wave: %u of %u (basic tanks %u, heavy tanks %u with "
+			"%u of the capital group, long range %u, fast %u)\n", themedNow, pHouse->ArrayIndex, ThemedRoleNames[themedRole],
+			static_cast<unsigned>(themedHave), static_cast<unsigned>(themedNeed),
+			static_cast<unsigned>(themedUnits[ThemedRoleBasic].size()), static_cast<unsigned>(themedUnits[ThemedRoleHeavy].size()),
+			static_cast<unsigned>(themedCapital.size()), static_cast<unsigned>(themedUnits[ThemedRoleRange].size()),
+			static_cast<unsigned>(themedUnits[ThemedRoleFast].size()));
+	}
+
 	std::unordered_set<DWORD> waveDispatchedUIDs;
 	NeuralWaveCheck waveCheck {};
 	waveCheck.Launch = true;
 
-	if (pWaveTargetCell && !endgameRemnantHunt && waveCountReady)
+	// A themed wave that has its count is weighed alone: the main wave is held meanwhile (themedHolds).
+	if (pWaveTargetCell && !endgameRemnantHunt && (waveCountReady || themedCountMet))
 	{
 		const CellStruct gateTarget = pWaveTargetCell->MapCoords;
 		int readyValue = 0;
@@ -13882,11 +14018,19 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				readyValue += OwnGroundFighterValue(pFoot);
 		};
 
-		for (auto const pU : idleCombatUnits)
-			addReadyValue(pU);
+		if (themedCountMet)
+		{
+			for (auto const pU : themedUnits[static_cast<size_t>(themedRole)])
+				addReadyValue(pU);
+		}
+		else
+		{
+			for (auto const pU : idleCombatUnits)
+				addReadyValue(pU);
 
-		for (auto const pI : idleCombatInf)
-			addReadyValue(pI);
+			for (auto const pI : idleCombatInf)
+				addReadyValue(pI);
+		}
 
 		// The waves before on their way to this target count too: each packet was judged alone
 		// against the whole defense (match #11465: "value 159 vs 1035 expected" while 47 units of
@@ -13922,7 +14066,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 	// can build one, at most TankMassEscortWaitFrames; otherwise it goes as it is.
 	bool waveAwaitsEscort = false;
 
-	if (tankMassWaves && pWaveTargetCell && !endgameRemnantHunt && waveCountReady && waveCheck.Launch)
+	if (tankMassWaves && pWaveTargetCell && !endgameRemnantHunt && waveCountReady && waveCheck.Launch && !themedCountMet)
 	{
 		auto const pEscortGoal = pWaveTargetCell->GetBuilding();
 		const bool escorted = std::any_of(idleCombatUnits.begin(), idleCombatUnits.end(),
@@ -13990,12 +14134,41 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 	const bool missionPlanAhead = waveMacro.MissionHeadPlan >= 0 && Unsorted::CurrentFrame - waveMacro.MissionHeadFrame <= 60
 		&& !massOverflow;
 
+	// The themed wave goes as a new wave of its own once it has its count and passes the strength check. A base full of
+	// fighting vehicles of the tank mass is not held for it. Once it left, its units idle on the way (at the staging
+	// point) are sent on while the quiet lasts, and the main wave stays home.
+	const bool themedLaunch = themedCountMet && waveCheck.Launch && startsNewWave && !teamOrder.Hold && !missionPlanAhead;
+	const bool themedHoldsWave = themedHolds && !massOverflow;
+	std::vector<UnitClass*> themedSendList;
+
+	if (themedLaunch)
+	{
+		themedSendList = themedUnits[static_cast<size_t>(themedRole)];
+	}
+	else if (themedQuiet && !waveMacro.ThemedWaveUnits.empty() && pWaveTargetCell && !endgameRemnantHunt)
+	{
+		for (auto const pU : idleCombatUnits)
+		{
+			if (std::find(waveMacro.ThemedWaveUnits.begin(), waveMacro.ThemedWaveUnits.end(), pU->UniqueID) != waveMacro.ThemedWaveUnits.end()
+				&& reachesWaveGoal(pU))
+			{
+				themedSendList.push_back(pU);
+			}
+		}
+	}
+
+	const bool themedContinues = !themedLaunch && !themedSendList.empty();
+	const bool themedSend = themedLaunch || themedContinues;
+	// The vehicles this dispatch sends: a themed wave its own, else the idle units.
+	const std::vector<UnitClass*>& waveVehicles = themedSend ? themedSendList : idleCombatUnits;
+
 	// Coordinated Multi-Squadron Offensive Strike Wave (Slot 37: Rush vs Mass
 	// Timing) Splits forces into parallel Squadron Alpha (pWaveTargetCell) and
 	// Squadron Bravo (pSecondaryWaveTargetCell)
 	if (pWaveTargetCell && !teamOrder.Hold
-		&& (endgameRemnantHunt || ((waveAbleUnits >= waveUnitsNeeded
-			|| (waveAbleUnits + waveAbleInf >= waveUnitsNeeded + 4)) && waveStrengthReady && !missionPlanAhead)))
+		&& (endgameRemnantHunt || themedSend || ((waveAbleUnits >= waveUnitsNeeded
+			|| (waveAbleUnits + waveAbleInf >= waveUnitsNeeded + 4)) && waveStrengthReady && !missionPlanAhead && !themedHoldsWave
+			&& !themedQuiet)))
 	{
 		const int waveTargetZone
 			= MapClass::Instance.GetMovementZoneType(pWaveTargetCell->MapCoords, MovementZone::Normal, false);
@@ -14010,7 +14183,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		const size_t desiredUnitReserve = endgameRemnantHunt
 			? 0u
 			: static_cast<size_t>(std::clamp(1 + (reserveBias / 180) + reserveThreatBonus, 0, 4));
-		const size_t reserveCount = idleCombatUnits.size() > (desiredUnitReserve + 1) ? desiredUnitReserve : 0;
+		// A themed wave keeps no reserve of its own: every unit not of its role stays home.
+		const size_t reserveCount = (!themedSend && idleCombatUnits.size() > (desiredUnitReserve + 1)) ? desiredUnitReserve : 0;
 
 		// Forward Staging / Rally Assembly ("reúne las que necesite en un lugar y
 		// mandarlas contra objetivos enemigos"): If our battalion units on the
@@ -14056,14 +14230,14 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			return freeCells >= minFree;
 		};
 
-		if (!endgameRemnantHunt && idleCombatUnits.size() < 20 && waveTargetZone >= 0 && !waveTargetInWater)
+		if (!endgameRemnantHunt && waveVehicles.size() < 20 && waveTargetZone >= 0 && !waveTargetInWater)
 		{
 			int sameZoneCount = 0;
 			int sumX = 0;
 			int sumY = 0;
-			for (size_t i = reserveCount; i < idleCombatUnits.size(); ++i)
+			for (size_t i = reserveCount; i < waveVehicles.size(); ++i)
 			{
-				auto const pCheckU = idleCombatUnits[i];
+				auto const pCheckU = waveVehicles[i];
 				if (!pCheckU || pCheckU->Type->Naval || IsAmphibiousOrAirTransport(pCheckU->Type))
 					continue;
 
@@ -14234,9 +14408,9 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 					{
 						int gatheredNearStage = 0;
 						bool anyVanguardUnderFire = false;
-						for (size_t i = reserveCount; i < idleCombatUnits.size(); ++i)
+						for (size_t i = reserveCount; i < waveVehicles.size(); ++i)
 						{
-							auto const pCheckU = idleCombatUnits[i];
+							auto const pCheckU = waveVehicles[i];
 							if (!pCheckU || pCheckU->Type->Naval || IsAmphibiousOrAirTransport(pCheckU->Type))
 								continue;
 
@@ -14381,7 +14555,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				if (!pGun || pGun->Owner != pHouse || !IsSiegeScreenGun(pGun)
 					|| (waveTargetZone >= 0 && ObjectZone(pGun, MovementZone::Normal) != waveTargetZone)
 					|| (!waveMacro.WaveGoals.contains(pGun->UniqueID)
-						&& std::find(idleCombatUnits.begin(), idleCombatUnits.end(), pGun) == idleCombatUnits.end()))
+						&& std::find(waveVehicles.begin(), waveVehicles.end(), pGun) == waveVehicles.end()))
 				{
 					continue;
 				}
@@ -14446,9 +14620,9 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			return true;
 		};
 
-		for (size_t i = reserveCount; i < idleCombatUnits.size(); ++i)
+		for (size_t i = reserveCount; i < waveVehicles.size(); ++i)
 		{
-			auto const pU = idleCombatUnits[i];
+			auto const pU = waveVehicles[i];
 			const int uz = ObjectZone(pU, MovementZone::Normal);
 			// Never abort a unit's current attack target/objective or pull a
 			// frontline unit away from an active enemy front!
@@ -14472,7 +14646,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			CellClass* pUnitWaveGoal = pWaveTargetCell;
 			int goalZone = waveTargetZone;
 
-			if (pUnitWaveGoal == pWaveTargetCell && pSecondaryWaveTargetCell
+			// A themed wave goes for one target, all of it.
+			if (pUnitWaveGoal == pWaveTargetCell && pSecondaryWaveTargetCell && !themedSend
 				&& idleCombatUnits.size() >= (minWaveUnits + 2) && (pU->UniqueID % 3 == 0)
 				&& (canCrossWaterDirectly || (secWaveZone >= 0 && uz == secWaveZone)))
 			{
@@ -14605,7 +14780,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		const size_t desiredInfReserve = static_cast<size_t>(std::clamp(1 + (reserveBias / 160), 0, 3));
 		const size_t infReserve = idleCombatInf.size() > (desiredInfReserve + 2) ? desiredInfReserve : 0;
 		size_t dispatchedInf = 0;
-		for (size_t i = infReserve; i < idleCombatInf.size(); ++i)
+		// No soldier goes with a themed wave.
+		for (size_t i = infReserve; !themedSend && i < idleCombatInf.size(); ++i)
 		{
 			auto const pI = idleCombatInf[i];
 			const int iz = ObjectZone(pI, MovementZone::Normal);
@@ -14715,7 +14891,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			const bool newWave = Unsorted::CurrentFrame - waveMacro.LastWaveDispatchFrame > 900 || waveMacro.LastWaveTargetCell == CellStruct::Empty
 				|| waveMacro.LastWaveTargetCell.DistanceFrom(pWaveTargetCell->MapCoords) > 12.0;
 
-			if (newWave && !endgameRemnantHunt && counted >= static_cast<size_t>(WaveShortCountedLeast)
+			// A themed wave sends its role alone, not those counted.
+			if (newWave && !endgameRemnantHunt && !themedSend && counted >= static_cast<size_t>(WaveShortCountedLeast)
 				&& sent * 100 <= counted * static_cast<size_t>(WaveShortSentPercent))
 			{
 				noteShortWavePlace(counted, sent, handedVeh + handedInf);
@@ -14860,6 +15037,107 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				else
 				{
 					waveCoal.OtherWaves++;
+				}
+
+				// Themed waves (ThemedWave*): a themed wave takes its heavy tanks from the ground capital group and
+				// starts the quiet; a mixed wave in the place of a themed one starts the count again; any other counts.
+				if (themedLaunch)
+				{
+					int fromCapital = 0;
+
+					for (auto const pU : themedCapital)
+					{
+						if (waveDispatchedUIDs.contains(pU->UniqueID))
+						{
+							waveMacro.CapitalHeld.erase(pU->UniqueID);
+							waveMacro.ThemedWaveCapital.insert(pU->UniqueID);
+							++fromCapital;
+						}
+					}
+
+					waveMacro.ThemedWaveUnits.clear();
+
+					for (auto const pU : waveVehicles)
+					{
+						if (waveDispatchedUIDs.contains(pU->UniqueID))
+							waveMacro.ThemedWaveUnits.push_back(pU->UniqueID);
+					}
+
+					const int held = waveMacro.ThemedWaveHoldSince >= 0 ? themedNow - waveMacro.ThemedWaveHoldSince : 0;
+					Debug::Log("[NeuralAI] Frame %d | House #%d themed wave of %s leaves for (%d,%d): %zu vehicles sent (%d of the capital "
+						"group), %zu handed to transport operations, the main wave held %d frames\n", themedNow, pHouse->ArrayIndex,
+						ThemedRoleNames[themedRole], pWaveTargetCell->MapCoords.X, pWaveTargetCell->MapCoords.Y, dispatchedVeh, fromCapital,
+						handedVeh, held);
+					waveMacro.ThemedWaveCount = 0;
+					waveMacro.ThemedWaveRole = -1;
+					waveMacro.ThemedWaveHoldSince = -1;
+					waveMacro.ThemedWaveQuietUntil = themedNow + ThemedWaveQuietFrames;
+				}
+				else if (!themedContinues && themedDue)
+				{
+					const char* const reason = themedHoldOver ? "its hold is over"
+						: (themedHave < static_cast<size_t>(ThemedWaveLeast) ? "too few of any role" : "a base full of vehicles");
+					Debug::Log("[NeuralAI] Frame %d | House #%d themed wave gives way to a mixed wave, %s: %s had %u of %u, the main wave held "
+						"%d frames\n", themedNow, pHouse->ArrayIndex, reason, themedRole >= 0 ? ThemedRoleNames[themedRole] : "none",
+						static_cast<unsigned>(themedHave), static_cast<unsigned>(themedNeed),
+						waveMacro.ThemedWaveHoldSince >= 0 ? themedNow - waveMacro.ThemedWaveHoldSince : 0);
+					waveMacro.ThemedWaveCount = 0;
+					waveMacro.ThemedWaveRole = -1;
+					waveMacro.ThemedWaveHoldSince = -1;
+				}
+				else if (!themedContinues && !endgameRemnantHunt)
+				{
+					waveMacro.ThemedWaveCount = std::min(ThemedWaveEvery - 1, waveMacro.ThemedWaveCount + 1);
+				}
+
+				// TEMP diagnostic (themed waves T1, user 2026-12-11, «T1 y T2»): the types a new wave sends or hands to
+				// transport operations, once a wave, at most WaveTypesLogLines a match.
+				{
+					static int waveTypesSerial = -1;
+					static int waveTypesLines = 0;
+
+					if (waveTypesSerial != NeuralMatchSerial)
+					{
+						waveTypesSerial = NeuralMatchSerial;
+						waveTypesLines = 0;
+					}
+
+					if (waveTypesLines < WaveTypesLogLines)
+					{
+						++waveTypesLines;
+						std::map<std::string, int> sentTypes;
+
+						auto const noteSent = [&](FootClass* pFoot)
+						{
+							if (waveDispatchedUIDs.contains(pFoot->UniqueID) || IsInTransportOp(pHouse, pFoot->UniqueID))
+								++sentTypes[pFoot->GetTechnoType()->ID];
+						};
+
+						for (size_t i = reserveCount; i < waveVehicles.size(); ++i)
+							noteSent(waveVehicles[i]);
+
+						for (size_t i = infReserve; !themedSend && i < idleCombatInf.size(); ++i)
+							noteSent(idleCombatInf[i]);
+
+						std::string typeList;
+
+						for (auto const& [typeID, count] : sentTypes)
+						{
+							if (typeList.size() > 500)
+							{
+								typeList += ", ...";
+								break;
+							}
+
+							typeList += (typeList.empty() ? "" : ", ") + typeID + " x" + std::to_string(count);
+						}
+
+						Debug::Log("[NeuralAI] Frame %d | House #%d TEMP wave types: new %s wave to (%d,%d), %zu vehicles + %zu infantry sent, "
+							"%zu + %zu handed to transport operations: %s\n", Unsorted::CurrentFrame, pHouse->ArrayIndex,
+							themedSend ? (themedRole >= 0 ? ThemedRoleNames[themedRole] : "themed") : "mixed", pWaveTargetCell->MapCoords.X,
+							pWaveTargetCell->MapCoords.Y, dispatchedVeh, dispatchedInf, handedVeh, handedInf,
+							typeList.empty() ? "none" : typeList.c_str());
+					}
 				}
 			}
 

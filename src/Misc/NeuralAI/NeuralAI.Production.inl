@@ -8129,6 +8129,13 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				score += std::min(RaidRecruitMostBonus, std::max(0, pUnit->Speed) * RaidRecruitSpeedBonus);
 			}
 
+			// A themed wave gathers (ThemedWaveRole): the vehicles of its role come first (user, 2026-12-11, «T1 y T2»).
+			if (const int themedRole = GetMacroState(pHouse).ThemedWaveRole;
+				themedRole >= 0 && (ThemedWaveRolesOf(pUnit) & (1u << themedRole)) != 0)
+			{
+				score += ThemedWaveBonus;
+			}
+
 			// The plan request the main wave waits for lacks vehicles (MissionUnitsWanted): the armed ground
 			// vehicles it can take come first.
 			if (GetMacroState(pHouse).MissionUnitsWanted > 0 && pWpn && !pUnit->Naval && !isEconomyUnit && !isMCV && !isTransportClass

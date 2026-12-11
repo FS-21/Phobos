@@ -1318,6 +1318,81 @@ namespace
 		return (pType->JumpJet || pType->MovementZone == MovementZone::Fly || pType->ConsideredAircraft) ? 1 : 0;
 	}
 
+	// The roles of a themed wave a vehicle type fits (ThemedRole*, a bit each), by its rules alone (user, 2026-12-11,
+	// «T1 y T2»). A ground vehicle whose first weapon fights head on, as a main battle tank's does (it hits the ground,
+	// beyond MainTankMinRangeCells, and is no suicide, parasite, mind control or berserk gas): a main battle tank is a
+	// heavy or a basic tank, and long range too with ThemedRangeCells or more against the ground and no arcing shell
+	// (no main battle tank is artillery: the V3, the Magnetron and the howitzers are not long range here); any of them
+	// with Speed RaidMinSpeed or more is fast. No ship, aircraft, jumpjet, gatherer, base deployer, suicide unit or
+	// amphibious or air transport. Rules do not change in a match: each type is worked out once a match.
+	unsigned ThemedWaveRolesOf(UnitTypeClass* pType)
+	{
+		if (!pType)
+			return 0u;
+
+		static int cacheSerial = -1;
+		static std::vector<unsigned> cache;
+
+		if (cacheSerial != NeuralMatchSerial)
+		{
+			cacheSerial = NeuralMatchSerial;
+			cache.clear();
+		}
+
+		const int index = pType->ArrayIndex;
+
+		if (index >= 0 && static_cast<size_t>(index) < cache.size() && cache[static_cast<size_t>(index)] != 0u)
+			return cache[static_cast<size_t>(index)] - 1u;
+
+		auto const remember = [index](unsigned roles)
+		{
+			if (index >= 0)
+			{
+				if (static_cast<size_t>(index) >= cache.size())
+					cache.resize(static_cast<size_t>(index) + 1, 0u);
+
+				cache[static_cast<size_t>(index)] = roles + 1u;
+			}
+
+			return roles;
+		};
+
+		if (pType->Naval || CapitalDomainOf(pType) != 0 || pType->Harvester || pType->ResourceGatherer
+			|| (pType->DeploysInto && !IsDeployableSiegeUnitType(pType)) || IsVehicleRaiderType(pType) || IsAmphibiousOrAirTransport(pType))
+		{
+			return remember(0u);
+		}
+
+		auto const pWS = pType->GetWeapon(0);
+		auto const pWeapon = pWS ? pWS->WeaponType : nullptr;
+
+		if (!pWeapon || !pWeapon->Warhead || !CanWarheadDamageEnemy(pWeapon->Warhead) || pWeapon->Suicide || pWeapon->Warhead->Parasite
+			|| pWeapon->Warhead->MindControl || pWeapon->Warhead->Psychedelic || (pWeapon->Projectile && !pWeapon->Projectile->AG)
+			|| pWeapon->Range <= static_cast<int>(MainTankMinRangeCells * Unsorted::LeptonsPerCell))
+		{
+			return remember(0u);
+		}
+
+		unsigned roles = 0u;
+
+		if (IsMainBattleTankType(pType))
+		{
+			const bool heavy = pType->Cost >= ThemedHeavyCost && pType->Strength >= ThemedHeavyStrength;
+			roles |= 1u << (heavy ? ThemedRoleHeavy : ThemedRoleBasic);
+
+			if (!IsDeployableSiegeUnitType(pType) && GroundRangeOf(pType) >= ThemedRangeCells * Unsorted::LeptonsPerCell
+				&& !(pWeapon->Projectile && pWeapon->Projectile->Arcing))
+			{
+				roles |= 1u << ThemedRoleRange;
+			}
+		}
+
+		if (pType->Speed >= RaidMinSpeed)
+			roles |= 1u << ThemedRoleFast;
+
+		return remember(roles);
+	}
+
 	// A heavy ship of the sea group that also crosses land (amphibious, hover: not IsWaterBound). As before C, it
 	// waits for no one and is never let go, so it sets out only with a group (user, 2026-12-02: «Sí, todas»,
 	// decision 6, 2B).
@@ -1886,6 +1961,9 @@ namespace
 
 		const size_t need = HasOffensiveBank(pHouse) ? 2 : 3;
 		std::array<std::vector<UnitClass*>, 3> pool;
+		// The heavy tanks a themed wave took (ThemedWaveCapital) stay with it while they march to its target and while
+		// the quiet after it lasts; then they come back to the group.
+		std::unordered_set<DWORD> themedStill;
 
 		for (auto const pUnit : UnitClass::Array)
 		{
@@ -1894,9 +1972,18 @@ namespace
 				&& !macro.PlanMembers.contains(pUnit->UniqueID) && !IsOnRepairTrip(pHouse, pUnit->UniqueID)
 				&& !IsInTransportOp(pHouse, pUnit->UniqueID))
 			{
+				if (macro.ThemedWaveCapital.contains(pUnit->UniqueID)
+					&& (IsOnWaveMarch(pHouse, pUnit) || (macro.ThemedWaveQuietUntil > now && macro.ThemedWaveQuietUntil - now <= ThemedWaveQuietFrames)))
+				{
+					themedStill.insert(pUnit->UniqueID);
+					continue;
+				}
+
 				pool[static_cast<size_t>(CapitalDomainOf(pUnit->Type))].push_back(pUnit);
 			}
 		}
+
+		macro.ThemedWaveCapital = std::move(themedStill);
 
 		auto const worthOf = [](BuildingTypeClass* pT)
 		{
