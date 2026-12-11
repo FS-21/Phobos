@@ -11562,10 +11562,39 @@ namespace
 			}
 		}
 
+		// A building our wave or another active plan of ours (not plan self) goes for (RaidClaimedCells): Rotating
+		// Raids and Engineer Assault leave it alone, as it falls to that attack.
+		auto claimedByOurAttack = [&](NeuralPlanId self, BuildingClass* pBld, const CellStruct& bc) -> bool
+		{
+			if (macro.LastWaveTargetCell != CellStruct::Empty && Unsorted::CurrentFrame - macro.LastWaveDispatchFrame <= 3600
+				&& bc.DistanceFrom(macro.LastWaveTargetCell) <= RaidClaimedCells)
+			{
+				return true;
+			}
+
+			for (size_t i = 0; i < macro.Plans.size(); ++i)
+			{
+				auto const& other = macro.Plans[i];
+
+				if (!other.Active || i == static_cast<size_t>(self))
+					continue;
+
+				if (other.TargetID == pBld->UniqueID || std::find(other.Targets.begin(), other.Targets.end(), pBld->UniqueID) != other.Targets.end()
+					|| (other.TargetCell != CellStruct::Empty && bc.DistanceFrom(other.TargetCell) <= RaidClaimedCells))
+				{
+					return true;
+				}
+			}
+
+			return false;
+		};
+
 		// ---------------------------------------------------------------- Plan 24: Engineer Assault
 		// An armored ground transport carries engineers to a capturable valuable enemy building
 		// (one-engineer capture, or already damaged down to the capture level) and unloads them
 		// next to it. Members[0] = transport. AuxBaseline = phase (0 boarding, 1 driving, 2 out).
+		// The transport and the engineers are the free ones nearest each other (EngineerAssaultPairCells);
+		// it drives off once an engineer of the plan is aboard, and no other soldier boards it.
 		// A target walled in by its owner (a ring of walls around a yard): wall breakers of ours go
 		// along (Targets) and knock a piece down (Cells: the piece and our ground next to it) while the
 		// engineers board and the transport waits by that ground, AuxPeak pieces down so far; once the
@@ -11573,6 +11602,30 @@ namespace
 		{
 			auto& plan = planOf(NeuralPlanId::EngineerAssault);
 			const double captureLevel = RulesClass::Instance ? RulesClass::Instance->EngineerCaptureLevel : 1.0;
+
+			// TEMP diagnostic (user, 2026-12-11, «Sí, las cuatro»): how far apart the pair starts and who is
+			// aboard when the transport drives off. At most 60 lines a match.
+			auto const canLogEngineerAssault = []()
+			{
+				static int logSerial = -1;
+				static int logCount = 0;
+
+				if (logSerial != NeuralMatchSerial)
+				{
+					logSerial = NeuralMatchSerial;
+					logCount = 0;
+				}
+
+				return logCount++ < 60;
+			};
+
+			auto const cellsApart2 = [](FootClass* a, FootClass* b)
+			{
+				const int dx = a->GetMapCoords().X - b->GetMapCoords().X;
+				const int dy = a->GetMapCoords().Y - b->GetMapCoords().Y;
+
+				return dx * dx + dy * dy;
+			};
 
 			if (plan.Active)
 			{
@@ -11585,6 +11638,21 @@ namespace
 					if (std::find(plan.Targets.begin(), plan.Targets.end(), plan.Members[m]) == plan.Targets.end())
 						engineers.push_back(plan.Members[m]);
 				}
+
+				// Who is aboard the transport: the engineers of the plan count, any other soldier does not.
+				std::vector<DWORD> aboard;
+
+				if (pTransport)
+				{
+					for (FootClass* pPass = pTransport->Passengers.GetFirstPassenger(); pPass != nullptr;
+						pPass = abstract_cast<FootClass*>(pPass->NextObject))
+					{
+						aboard.push_back(pPass->UniqueID);
+					}
+				}
+
+				const int planAboard = static_cast<int>(std::count_if(aboard.begin(), aboard.end(),
+					[&engineers](DWORD uid) { return std::find(engineers.begin(), engineers.end(), uid) != engineers.end(); }));
 
 				const char* breachFailure = nullptr;
 
@@ -11643,6 +11711,10 @@ namespace
 
 				if (!pTarget)
 				{
+					// The target fell to others before our engineers got in (all 10 ends of 78c673316 for a
+					// target gone): no fault of the plan while it lost nobody (user, 2026-12-11, «Sí, las cuatro»).
+					plan.Neutral = std::all_of(plan.Members.begin(), plan.Members.end(), [&](DWORD uid)
+						{ return findOwnFoot(uid) || std::find(aboard.begin(), aboard.end(), uid) != aboard.end(); });
 					finishPlan(NeuralPlanId::EngineerAssault, false, true);
 				}
 				else if (pTarget->Owner == pHouse)
@@ -11667,6 +11739,7 @@ namespace
 				else if (plan.AuxBaseline == 0)
 				{
 					int waiting = 0;
+					FootClass* pNearest = nullptr;
 
 					for (const DWORD uid : engineers)
 					{
@@ -11674,13 +11747,45 @@ namespace
 						{
 							waiting++;
 							OrderFootToEnter(pEng, pTransport);
+
+							if (!pNearest || cellsApart2(pEng, pTransport) < cellsApart2(pNearest, pTransport))
+								pNearest = pEng;
 						}
 					}
 
-					if (pTransport->Passengers.NumPassengers > 0 && (waiting == 0 || Unsorted::CurrentFrame - plan.StartFrame >= 900))
+					// The transport drives to the nearest engineer still out and stands once near it
+					// (EngineerAssaultMeetCells).
+					if (pNearest && !IsOnRepairTrip(pHouse, pTransport->UniqueID))
+					{
+						if (cellsApart2(pNearest, pTransport) > EngineerAssaultMeetCells * EngineerAssaultMeetCells)
+						{
+							if (auto const pMeetCell = MapClass::Instance.TryGetCellAt(pNearest->GetMapCoords()))
+								IssueMoveOrder(pTransport, pMeetCell, 2.0);
+						}
+						else if (pTransport->Destination && pTransport->CurrentMission == Mission::Move)
+						{
+							pTransport->SetDestination(nullptr, true);
+							pTransport->QueueMission(Mission::Guard, false);
+						}
+					}
+
+					if (planAboard > 0 && (waiting == 0 || Unsorted::CurrentFrame - plan.StartFrame >= 900))
+					{
 						plan.AuxBaseline = 1;
-					else if (pTransport->Passengers.NumPassengers == 0 && Unsorted::CurrentFrame - plan.StartFrame >= 1500)
+
+						if (canLogEngineerAssault())
+						{
+							Debug::Log("[NeuralAI] House %d TEMP engineer assault: %s drives off with %d of %d engineers of the plan aboard and %d other "
+								"passengers, %d frames after the start, %d cells from %s at (%d,%d), frame %d.\n", houseIdx, pTransport->GetTechnoType()->ID,
+								planAboard, static_cast<int>(engineers.size()), static_cast<int>(aboard.size()) - planAboard,
+								Unsorted::CurrentFrame - plan.StartFrame, static_cast<int>(pTransport->GetMapCoords().DistanceFrom(pTarget->GetMapCoords())),
+								pTarget->Type->ID, pTarget->GetMapCoords().X, pTarget->GetMapCoords().Y, Unsorted::CurrentFrame);
+						}
+					}
+					else if (planAboard == 0 && Unsorted::CurrentFrame - plan.StartFrame >= 1500)
+					{
 						finishPlan(NeuralPlanId::EngineerAssault, false, true);
+					}
 				}
 				else if (plan.AuxBaseline == 1)
 				{
@@ -11731,37 +11836,68 @@ namespace
 			}
 			else if (planReady(NeuralPlanId::EngineerAssault))
 			{
-				FootClass* pTransport = nullptr;
+				std::vector<FootClass*> freeTransports;
+				std::vector<FootClass*> freeEngineers;
 
 				for (auto const& [uid, pFoot] : ownFoots)
 				{
-					auto const pUnit = abstract_cast<UnitClass*>(pFoot);
-
-					// Accepts closed land APCs (Soviet HTK Flak Track, Passengers=5) and fast empty 1-seat
-					// Gunner IFVs (Allied FV, Passengers=1, Speed=10) for rapid engineer building capture.
-					if (pUnit && pUnit->Type && !pUnit->Type->Naval && pUnit->Type->Passengers >= 1 && !pUnit->Type->OpenTopped
-						&& (pUnit->Type->Passengers >= 2 || (pUnit->Type->Gunner && pUnit->Type->Speed >= 8))
-						&& !IsAmphibiousOrAirTransport(pUnit->Type) && pUnit->Passengers.NumPassengers == 0
-						&& !HasNoManualEnter(pUnit->Type) && !HasNoManualUnload(pUnit->Type) && isFreeForPlan(pUnit)
-						&& ObjectZone(pUnit, MovementZone::Normal) == homeZone && (!pTransport || uid < pTransport->UniqueID))
+					if (auto const pUnit = abstract_cast<UnitClass*>(pFoot))
 					{
-						pTransport = pUnit;
+						// Accepts closed land APCs (Soviet HTK Flak Track, Passengers=5) and fast empty 1-seat
+						// Gunner IFVs (Allied FV, Passengers=1, Speed=10) for rapid engineer building capture.
+						if (pUnit->Type && !pUnit->Type->Naval && pUnit->Type->Passengers >= 1 && !pUnit->Type->OpenTopped
+							&& (pUnit->Type->Passengers >= 2 || (pUnit->Type->Gunner && pUnit->Type->Speed >= 8))
+							&& !IsAmphibiousOrAirTransport(pUnit->Type) && pUnit->Passengers.NumPassengers == 0
+							&& !HasNoManualEnter(pUnit->Type) && !HasNoManualUnload(pUnit->Type) && isFreeForPlan(pUnit)
+							&& ObjectZone(pUnit, MovementZone::Normal) == homeZone)
+						{
+							freeTransports.push_back(pUnit);
+						}
+					}
+					else if (auto const pInf = abstract_cast<InfantryClass*>(pFoot))
+					{
+						if (pInf->Type && pInf->Type->Engineer && isFreeForPlan(pInf) && ObjectZone(pInf, MovementZone::Normal) == homeZone)
+							freeEngineers.push_back(pInf);
 					}
 				}
 
+				// The pair nearest each other, EngineerAssaultPairCells apart at most (then the older transport,
+				// then the older engineer); none that near, no assault this time.
+				FootClass* pTransport = nullptr;
+				std::tuple<int, DWORD, DWORD> bestPair { EngineerAssaultPairCells * EngineerAssaultPairCells + 1, 0, 0 };
+
+				for (auto const pTrans : freeTransports)
+				{
+					for (auto const pEng : freeEngineers)
+					{
+						const std::tuple<int, DWORD, DWORD> pair { cellsApart2(pTrans, pEng), pTrans->UniqueID, pEng->UniqueID };
+
+						if (pair < bestPair)
+						{
+							bestPair = pair;
+							pTransport = pTrans;
+						}
+					}
+				}
+
+				// Its engineers: the free ones within EngineerAssaultPairCells of the transport, nearest first.
 				std::vector<FootClass*> engineers;
 
 				if (pTransport)
 				{
-					for (auto const& [uid, pFoot] : ownFoots)
+					for (auto const pEng : freeEngineers)
 					{
-						auto const pInf = abstract_cast<InfantryClass*>(pFoot);
-
-						if (pInf && pInf->Type && pInf->Type->Engineer && isFreeForPlan(pInf) && ObjectZone(pInf, MovementZone::Normal) == homeZone)
-							engineers.push_back(pInf);
+						if (cellsApart2(pEng, pTransport) <= EngineerAssaultPairCells * EngineerAssaultPairCells)
+							engineers.push_back(pEng);
 					}
 
-					std::sort(engineers.begin(), engineers.end(), [](FootClass* a, FootClass* b) { return a->UniqueID < b->UniqueID; });
+					std::sort(engineers.begin(), engineers.end(), [&](FootClass* a, FootClass* b)
+						{
+							const int da = cellsApart2(a, pTransport);
+							const int db = cellsApart2(b, pTransport);
+
+							return da != db ? da < db : a->UniqueID < b->UniqueID;
+						});
 					engineers.resize(std::min<size_t>(engineers.size(), std::min(3, pTransport->GetTechnoType()->Passengers)));
 				}
 
@@ -11774,8 +11910,13 @@ namespace
 				{
 					for (auto const pBld : knownEnemyBuildingList)
 					{
-						if (!isKnownEnemyBuildingToCapture(pBld) || !pBld->Type->Capturable)
+						// Not one our wave or another plan goes for: it would fall to them before our engineers
+						// got in (user, 2026-12-11, «Sí, las cuatro»).
+						if (!isKnownEnemyBuildingToCapture(pBld) || !pBld->Type->Capturable
+							|| claimedByOurAttack(NeuralPlanId::EngineerAssault, pBld, pBld->GetMapCoords()))
+						{
 							continue;
+						}
 
 						// On our ground, open or behind a wall a breach opens from our ground. A ring of walls
 						// left the cells under the building a zone of their own, so it was not taken at all.
@@ -11826,6 +11967,16 @@ namespace
 						targetWall != CellStruct::Empty ? 8100 : 4500);
 					auto& started = planOf(NeuralPlanId::EngineerAssault);
 					started.AuxBaseline = 0;
+
+					if (started.Active && started.StartFrame == Unsorted::CurrentFrame && canLogEngineerAssault())
+					{
+						Debug::Log("[NeuralAI] House %d TEMP engineer assault starts: transport %s (%u) and engineer %s (%u) %d cells apart, %d engineers, "
+							"target %s at (%d,%d) %d cells from the transport, frame %d.\n", houseIdx, pTransport->GetTechnoType()->ID, pTransport->UniqueID,
+							engineers.front()->GetTechnoType()->ID, engineers.front()->UniqueID,
+							static_cast<int>(pTransport->GetMapCoords().DistanceFrom(engineers.front()->GetMapCoords())), static_cast<int>(engineers.size()),
+							pTarget->Type->ID, pTarget->GetMapCoords().X, pTarget->GetMapCoords().Y,
+							static_cast<int>(pTransport->GetMapCoords().DistanceFrom(pTarget->GetMapCoords())), Unsorted::CurrentFrame);
+					}
 
 					if (started.Active && started.StartFrame == Unsorted::CurrentFrame && targetWall != CellStruct::Empty)
 					{
@@ -12123,37 +12274,13 @@ namespace
 		}
 
 		// ---------------------------------------------------------------- Plan 27: Rotating Raids
-		// Two small fast groups raid two lightly defended known enemy buildings far apart and
-		// switch to new targets every 900 frames (or once theirs falls), so the defender is
-		// always pulled two ways. AuxBaseline = size of group A, AuxPeak = next switch frame.
+		// Fast units that damage the target (RaidMinSpeed) raid lightly defended known enemy buildings and
+		// switch to new targets every 900 frames (or once theirs falls), so the defender is always pulled
+		// around. From 2 * RaidBaseGroup members they go as two groups at two targets far apart, so the
+		// defender is pulled two ways; fewer go as one group (StagingCell = TargetCell).
+		// AuxBaseline = size of group A, AuxPeak = next switch frame.
 		{
 			auto& plan = planOf(NeuralPlanId::RotatingRaids);
-
-			// A building our wave or another active plan of ours goes for (RaidClaimedCells).
-			auto claimedByOurAttack = [&](BuildingClass* pBld, const CellStruct& bc) -> bool
-			{
-				if (macro.LastWaveTargetCell != CellStruct::Empty && Unsorted::CurrentFrame - macro.LastWaveDispatchFrame <= 3600
-					&& bc.DistanceFrom(macro.LastWaveTargetCell) <= RaidClaimedCells)
-				{
-					return true;
-				}
-
-				for (size_t i = 0; i < macro.Plans.size(); ++i)
-				{
-					auto const& other = macro.Plans[i];
-
-					if (!other.Active || i == static_cast<size_t>(NeuralPlanId::RotatingRaids))
-						continue;
-
-					if (other.TargetID == pBld->UniqueID || std::find(other.Targets.begin(), other.Targets.end(), pBld->UniqueID) != other.Targets.end()
-						|| (other.TargetCell != CellStruct::Empty && bc.DistanceFrom(other.TargetCell) <= RaidClaimedCells))
-					{
-						return true;
-					}
-				}
-
-				return false;
-			};
 
 			auto pickRaidTarget = [&](const CellStruct& avoidA, const CellStruct& avoidB) -> BuildingClass*
 			{
@@ -12168,7 +12295,7 @@ namespace
 					const CellStruct bc = pBld->GetMapCoords();
 
 					if (zoneOf(bc) != homeZone || (avoidA != CellStruct::Empty && bc.DistanceFrom(avoidA) < 15.0)
-						|| (avoidB != CellStruct::Empty && bc.DistanceFrom(avoidB) < 15.0) || claimedByOurAttack(pBld, bc))
+						|| (avoidB != CellStruct::Empty && bc.DistanceFrom(avoidB) < 15.0) || claimedByOurAttack(NeuralPlanId::RotatingRaids, pBld, bc))
 					{
 						continue;
 					}
@@ -12330,10 +12457,16 @@ namespace
 						recruits.push_back(pFoot);
 				}
 
-				std::vector<FootClass*> group = collectIdleGround(false);
-				sortFastest(group);
 				auto const pTargetA = pickRaidTarget(CellStruct::Empty, CellStruct::Empty);
 				auto const pTargetB = pTargetA ? pickRaidTarget(pTargetA->GetMapCoords(), CellStruct::Empty) : nullptr;
+				// Only fast units that damage the target raid (RaidMinSpeed): the soldiers, slow tanks, dogs and
+				// clones stay for the waves.
+				std::vector<FootClass*> group = collectIdleGround(false);
+				std::erase_if(group, [pTargetA](FootClass* pFoot)
+					{
+						return pFoot->GetTechnoType()->Speed < RaidMinSpeed || (pTargetA && !HurtsBuilding(pFoot->GetTechnoType(), pTargetA));
+					});
+				sortFastest(group);
 				const int targetOwner = (pTargetA && pTargetA->Owner) ? pTargetA->Owner->ArrayIndex : -1;
 				const size_t raidSize = rotatingRaidsSize(targetOwner);
 				const bool haveTargets = pTargetA && pTargetB;
@@ -12419,7 +12552,15 @@ namespace
 
 					if (auto& raid = planOf(NeuralPlanId::RotatingRaids); raid.Active)
 					{
-						raid.AuxBaseline = static_cast<int>(members.size() / 2);
+						// Two groups only when each half has RaidBaseGroup units; fewer go as one group at target A
+						// and switch targets in time, as two groups do once joined (user, 2026-12-11, «Sí, las cuatro»:
+						// 147 of 170 raids of 78c673316 set out with 8, as two groups of 4).
+						const bool twoGroups = members.size() >= static_cast<size_t>(2 * RaidBaseGroup);
+						raid.AuxBaseline = static_cast<int>(twoGroups ? members.size() / 2 : members.size());
+
+						if (!twoGroups)
+							raid.StagingCell = raid.TargetCell;
+
 						raid.AuxPeak = -1;
 						raid.RegroupFrame = -1;
 						raid.TargetOwner = targetOwner;
@@ -12444,6 +12585,12 @@ namespace
 
 					macro.RaidRecruitWanted = static_cast<int>(raidSize - std::min(raidSize, recruits.size()));
 					moveGroup(macro.RaidRecruits, MapClass::Instance.TryGetCellAt(homeCell), 6.0);
+				}
+				else
+				{
+					// Too few fast units that damage the target are idle: the factories are asked for them
+					// all the same, not only in a lesson (user, 2026-12-11, «Sí, las cuatro»).
+					macro.RaidRecruitWanted = haveTargets ? static_cast<int>(raidSize - std::min(raidSize, group.size())) : 0;
 				}
 			}
 			else if (macro.RaidRecruitFrame < 0)

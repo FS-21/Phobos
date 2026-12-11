@@ -8120,8 +8120,9 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				score += 1500;
 			}
 
-			// A Rotating Raids recruiting the bigger group of a lesson (RaidRecruitWanted) asks for fast
-			// armed vehicles: the raid takes the fastest idle units first (never suicide trucks).
+			// A Rotating Raids short of members (RaidRecruitWanted: the bigger group of a lesson, or too few
+			// fast units idle) asks for fast armed vehicles: the raid takes the fastest idle units first
+			// (never suicide trucks).
 			if (GetMacroState(pHouse).RaidRecruitWanted > 0 && pWpn && !pUnit->Naval && !isEconomyUnit && !isMCV && !isTransportClass
 				&& !isAA && !isSuicideVehicle)
 			{
