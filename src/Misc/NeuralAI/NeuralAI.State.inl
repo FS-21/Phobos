@@ -5082,10 +5082,10 @@ namespace
 	// house or of its wave: those fell to our own attack right after the raid set out, and the raid
 	// ended with no target left (3 of 3 quick ends of 2026-11-18). Engineer Assault leaves them alone too.
 	constexpr double RaidClaimedCells = 6.0;
-	// A Rotating Raids member damages its target (HurtsBuilding) and has a Speed of RaidMinSpeed at least
-	// (user, 2026-12-11, «Sí, las cuatro»: in the 692 logs of 78c673316, 111 of 170 raids turned back before
-	// they arrived, a median of 61 cells from the goal, mostly soldiers of Speed 4 and 5, and dogs and clones
-	// that do no damage to a building). The raid splits in two groups only when each half has RaidBaseGroup
+	// A Rotating Raids member damages its target (HurtsBuilding) and has a Speed= of RaidMinSpeed at least in the
+	// rules (IniSpeedOf, not the engine's Speed * 2.56) (user, 2026-12-11, «Sí, las cuatro»: in the 692 logs of
+	// 78c673316, 111 of 170 raids turned back before they arrived, a median of 61 cells from the goal, mostly
+	// soldiers of Speed 4 and 5, and dogs and clones that do no damage to a building). The raid splits in two groups only when each half has RaidBaseGroup
 	// units; a smaller raid is one group that switches targets in time.
 	constexpr int RaidMinSpeed = 6;
 	// Engineer Assault pairs the free transport and the free engineer nearest each other (user, 2026-12-11,

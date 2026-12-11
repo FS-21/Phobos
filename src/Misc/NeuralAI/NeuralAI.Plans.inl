@@ -101,6 +101,15 @@ namespace
 			&& GroundDeadZoneOf(pType) >= Unsorted::LeptonsPerCell;
 	}
 
+	// The Speed= a type has in the rules. The engine keeps Speed= * 256 / 100 (255 at most) in TechnoTypeClass::Speed,
+	// so a soldier of Speed=4 holds 10 there; a limit written in rules numbers (RaidMinSpeed) compares with this
+	// (user, 2026-12-11, «Yes, fix it first»: R1 and the fast role of T1 let in any unit of Speed=3 or more).
+	// The rounding gives back the rules number exactly.
+	int IniSpeedOf(const TechnoTypeClass* pType)
+	{
+		return pType ? (std::max(0, pType->Speed) * 100 + 128) / 256 : 0;
+	}
+
 	// One of the ground weapons of this type does damage to that building's armor: a dog or a gun
 	// that only hits infantry makes no house answer for its building (Bait Ambush, Feint).
 	bool HurtsBuilding(TechnoTypeClass* pType, BuildingClass* pBld)
@@ -1387,7 +1396,7 @@ namespace
 			}
 		}
 
-		if (pType->Speed >= RaidMinSpeed)
+		if (IniSpeedOf(pType) >= RaidMinSpeed)
 			roles |= 1u << ThemedRoleFast;
 
 		return remember(roles);
@@ -12644,7 +12653,7 @@ namespace
 				std::vector<FootClass*> group = collectIdleGround(false);
 				std::erase_if(group, [pTargetA](FootClass* pFoot)
 					{
-						return pFoot->GetTechnoType()->Speed < RaidMinSpeed || (pTargetA && !HurtsBuilding(pFoot->GetTechnoType(), pTargetA));
+						return IniSpeedOf(pFoot->GetTechnoType()) < RaidMinSpeed || (pTargetA && !HurtsBuilding(pFoot->GetTechnoType(), pTargetA));
 					});
 				sortFastest(group);
 				const int targetOwner = (pTargetA && pTargetA->Owner) ? pTargetA->Owner->ArrayIndex : -1;
