@@ -763,11 +763,24 @@ namespace
 		});
 	}
 
+	// A goal where a packed MCV of the house found no room for its yard lately (McvNoRoomSites).
+	bool IsMcvNoRoomSite(HouseClass* pHouse, const CellStruct& cell, int radius = McvNoRoomSiteCells)
+	{
+		const int now = Unsorted::CurrentFrame;
+		auto const& noRoom = GetMacroState(pHouse).McvNoRoomSites;
+
+		return std::any_of(noRoom.begin(), noRoom.end(), [&](const auto& site)
+		{
+			return site.second > now && std::max(std::abs(cell.X - site.first.X), std::abs(cell.Y - site.first.Y)) <= radius;
+		});
+	}
+
 	// An expansion goal a packed MCV can reach without turning home: off those reaches by
-	// McvSiteDangerMarginCells, and off the goals MCVs of the house turned back from lately.
+	// McvSiteDangerMarginCells, off the goals MCVs of the house turned back from lately, and off those
+	// where one found no room for its yard (IsMcvNoRoomSite).
 	bool IsMcvSiteSafe(HouseClass* pHouse, const std::vector<std::pair<CellStruct, int>>& dangers, const CellStruct& cell)
 	{
-		if (IsInMcvDanger(dangers, cell, McvSiteDangerMarginCells))
+		if (IsInMcvDanger(dangers, cell, McvSiteDangerMarginCells) || IsMcvNoRoomSite(pHouse, cell))
 			return false;
 
 		const int now = Unsorted::CurrentFrame;
@@ -776,6 +789,36 @@ namespace
 		{
 			return fled.second > now && std::max(std::abs(cell.X - fled.first.X), std::abs(cell.Y - fled.first.Y)) <= McvFledSiteCells;
 		});
+	}
+
+	// A packed MCV cannot unfold at its expansion goal and no free stand near it keeps the distance from our hubs
+	// the unfold needs: the goal is kept from the expansion goals of the house for McvNoRoomSiteFrames.
+	void NoteMcvNoRoomSite(HouseClass* pHouse, UnitClass* pMcv, const CellStruct& at, int hubDist, const char* why,
+		const CellStruct& stand, int standHubDist, int neededHubDist)
+	{
+		auto& noRoom = GetMacroState(pHouse).McvNoRoomSites;
+		const int now = Unsorted::CurrentFrame;
+		std::erase_if(noRoom, [now](const auto& site) { return site.second <= now; });
+		noRoom.emplace_back(at, now + McvNoRoomSiteFrames);
+
+		// TEMP diagnostic (user, 2026-12-11, «Fix + log»): each goal an MCV found no room on.
+		static int noRoomLogSerial = -1;
+		static int noRoomLogCount = 0;
+
+		if (noRoomLogSerial != NeuralMatchSerial)
+		{
+			noRoomLogSerial = NeuralMatchSerial;
+			noRoomLogCount = 0;
+		}
+
+		if (noRoomLogCount++ < McvNoRoomLogLines)
+		{
+			const CellStruct goal = pMcv->Destination ? CellClass::Coord2Cell(pMcv->Destination->GetCoords()) : CellStruct::Empty;
+			Debug::Log("[NeuralAI] House %d MCV no room (TEMP): %s %u at (%d,%d), %d cells from our nearest hub, goal (%d,%d), cannot unfold "
+				"(%s); nearest free stand (%d,%d) %d cells from a hub (needs %d); kept from expansion goals until frame %d, frame %d.\n",
+				pHouse->ArrayIndex, pMcv->Type->ID, pMcv->UniqueID, at.X, at.Y, hubDist, goal.X, goal.Y, why ? why : "?", stand.X, stand.Y,
+				standHubDist, neededHubDist, now + McvNoRoomSiteFrames, now);
+		}
 	}
 
 	// A packed MCV turns home for an enemy near it: the goal it drove to (16+ cells from home) is

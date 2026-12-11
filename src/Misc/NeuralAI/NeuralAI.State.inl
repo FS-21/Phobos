@@ -1753,6 +1753,9 @@ namespace
 		std::unordered_set<DWORD> McvInDanger;
 		// Expansion goals packed MCVs turned back from for an enemy near them (goal, frame until).
 		std::vector<std::pair<CellStruct, int>> McvFledSites;
+		// Expansion goals where a packed MCV found no room for its yard far enough from our hubs (cell, frame until;
+		// McvNoRoomSiteFrames).
+		std::vector<std::pair<CellStruct, int>> McvNoRoomSites;
 		// Stolen MCVs that were home at their last look (Micro, slot 82: ForeignMcvHomeCells).
 		std::unordered_set<DWORD> ForeignMcvHome;
 		// Packed MCVs that were unfolding (unit -> NeuralMcvUnfold).
@@ -2635,6 +2638,7 @@ namespace
 			this->ConYardLostFrame = -100000;
 			this->McvInDanger.clear();
 			this->McvFledSites.clear();
+			this->McvNoRoomSites.clear();
 			this->ForeignMcvHome.clear();
 			this->McvUnfolds.clear();
 			this->IslandMcvWaits.clear();
@@ -4687,6 +4691,18 @@ namespace
 	constexpr int McvFledSiteCells = 8;
 	constexpr int McvFledSiteFrames = 9000;
 	constexpr int McvFledLogLines = 30;
+	// An expansion MCV with no room for its yard (user, 2026-12-11, «Fix + log»; match #41531, Infiltrated: a Soviet
+	// MCV drove to a field 14 cells from its yard, could not unfold there, was sent to the nearest free stand, which lay
+	// back inside 12 cells of its hubs, and from there the expansion search picked the same field again, for 7000+
+	// frames). An MCV that cannot unfold at its goal moves to the nearest free stand only when that stand keeps the
+	// distance from our hubs the unfold needs; else the goal is kept McvNoRoomSiteCells from the expansion goals of the
+	// house for McvNoRoomSiteFrames (McvNoRoomSites, IsMcvSiteSafe) and the MCV looks for another goal on its next tick.
+	// McvNoRoomLogLines: lines a match of its TEMP diagnostic.
+	constexpr int McvNoRoomSiteCells = 8;
+	constexpr int McvNoRoomSiteFrames = 3600;
+	// Within McvNoRoomHereCells of such a goal an MCV that cannot unfold stands on it; farther, it is at another goal.
+	constexpr int McvNoRoomHereCells = 3;
+	constexpr int McvNoRoomLogLines = 30;
 	// A stolen MCV is home (slot 82, Micro) within ForeignMcvHomeCells of the yard or of the cell its way
 	// home leads to (the placement cell of its yard, which may lie farther: there it was sent to that cell
 	// again and again and never unfolded), and stays home until it is ForeignMcvHomeExitCells farther: its
