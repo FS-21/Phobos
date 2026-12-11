@@ -1720,6 +1720,56 @@ namespace
 		return home != CellStruct::Empty ? MapClass::Instance.TryGetCellAt(home) : nullptr;
 	}
 
+	// Whether a plan may take a unit (the plans' isFreeForPlan; the war factories ask it of the engineer assault's pair too).
+	bool IsFootFreeForPlan(HouseClass* pHouse, FootClass* pFoot)
+	{
+		auto const& macro = GetMacroState(pHouse);
+
+		// A unit or transport of a transport operation is the operation's until it hands it back.
+		// A seated fighting vehicle held to fill (IsPassengerFillHeld) goes once full.
+		if (!pFoot || macro.PlanMembers.contains(pFoot->UniqueID) || IsOnRepairTrip(pHouse, pFoot->UniqueID)
+			|| IsInTransportOp(pHouse, pFoot->UniqueID) || macro.TankGuard.contains(pFoot->UniqueID)
+			|| IsPassengerFillHeld(pHouse, pFoot))
+			return false;
+
+		// A slave obeys its slave master only: it goes back to work whatever a plan orders, and
+		// the plan waits for it until its deadline.
+		if (pFoot->SlaveOwner)
+			return false;
+
+		// Heavy flyers that are not aircraft (airships, jumpjet bombers) cannot land at a repair
+		// depot and often self-heal only up to a cap below 60%, so their health floor is lower.
+		const bool heavyFlyer = pFoot->WhatAmI() != AbstractType::Aircraft && IsAirborneThreatTechno(pFoot)
+			&& pFoot->GetTechnoType() && pFoot->GetTechnoType()->Strength >= 600;
+
+		if (pFoot->GetHealthPercentage() < (heavyFlyer ? 0.35 : 0.6))
+			return false;
+
+		const bool idle = (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard
+			|| pFoot->CurrentMission == Mission::Sleep) && pFoot->Target == nullptr;
+
+		// Units marching in a generic wave (attack-move, no target yet) are available too: the
+		// waves keep most of the army on the move, and plans needing big groups (Three-Front 15,
+		// Feint 8, Timing Rush 6) recruit from them. Plans keep the last word on their members.
+		// Not one whose wave mission is still under way (IsOnWaveMarch; user, 2026-11-19: a mission
+		// in progress is not disturbed until it ends): a Base Threat Intercept took LTNK of house 7
+		// 26 to 39 cells from home off their march (match #11501).
+		const bool marchingInWave = pFoot->MegaMission == Mission::AttackMove && pFoot->Target == nullptr
+			&& (pFoot->CurrentMission == Mission::Move || pFoot->CurrentMission == Mission::Guard);
+
+		return idle || (marchingInWave && !IsOnWaveMarch(pHouse, pFoot));
+	}
+
+	// A transport of the engineer assault (plan 24): a closed land vehicle that units may enter and leave by order, of
+	// two seats or more (the Soviet Flak Track, Passengers=5), or of one seat that is a fast Gunner (the Allied IFV,
+	// Passengers=1, Speed=10; fast is Speed=8 or more in the rules, IniSpeedOf).
+	bool IsEngineerAssaultTransportType(const UnitTypeClass* pType)
+	{
+		return pType && !pType->Naval && pType->Passengers >= 1 && !pType->OpenTopped
+			&& (pType->Passengers >= 2 || (pType->Gunner && IniSpeedOf(pType) >= 8))
+			&& !IsAmphibiousOrAirTransport(pType) && !HasNoManualEnter(pType) && !HasNoManualUnload(pType);
+	}
+
 	// How far a type of defense fires at a type of ship, in leptons, 0 when it cannot: the weapons the
 	// counters take (CollectCounterWeapons) that can fire at it (CounterWeaponHits: the projectile, and
 	// NavalTargeting for a surface, submerged or organic ship), whatever they do on land. For one that
@@ -3792,41 +3842,10 @@ namespace
 			return true;
 		};
 
+		// Whether a plan may take a unit (IsFootFreeForPlan).
 		auto isFreeForPlan = [&](FootClass* pFoot) -> bool
 		{
-			// A unit or transport of a transport operation is the operation's until it hands it back.
-			// A seated fighting vehicle held to fill (IsPassengerFillHeld) goes once full.
-			if (!pFoot || macro.PlanMembers.contains(pFoot->UniqueID) || IsOnRepairTrip(pHouse, pFoot->UniqueID)
-				|| IsInTransportOp(pHouse, pFoot->UniqueID) || macro.TankGuard.contains(pFoot->UniqueID)
-				|| IsPassengerFillHeld(pHouse, pFoot))
-				return false;
-
-			// A slave obeys its slave master only: it goes back to work whatever a plan orders, and
-			// the plan waits for it until its deadline.
-			if (pFoot->SlaveOwner)
-				return false;
-
-			// Heavy flyers that are not aircraft (airships, jumpjet bombers) cannot land at a repair
-			// depot and often self-heal only up to a cap below 60%, so their health floor is lower.
-			const bool heavyFlyer = pFoot->WhatAmI() != AbstractType::Aircraft && IsAirborneThreatTechno(pFoot)
-				&& pFoot->GetTechnoType() && pFoot->GetTechnoType()->Strength >= 600;
-
-			if (pFoot->GetHealthPercentage() < (heavyFlyer ? 0.35 : 0.6))
-				return false;
-
-			const bool idle = (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard
-				|| pFoot->CurrentMission == Mission::Sleep) && pFoot->Target == nullptr;
-
-			// Units marching in a generic wave (attack-move, no target yet) are available too: the
-			// waves keep most of the army on the move, and plans needing big groups (Three-Front 15,
-			// Feint 8, Timing Rush 6) recruit from them. Plans keep the last word on their members.
-			// Not one whose wave mission is still under way (IsOnWaveMarch; user, 2026-11-19: a mission
-			// in progress is not disturbed until it ends): a Base Threat Intercept took LTNK of house 7
-			// 26 to 39 cells from home off their march (match #11501).
-			const bool marchingInWave = pFoot->MegaMission == Mission::AttackMove && pFoot->Target == nullptr
-				&& (pFoot->CurrentMission == Mission::Move || pFoot->CurrentMission == Mission::Guard);
-
-			return idle || (marchingInWave && !IsOnWaveMarch(pHouse, pFoot));
+			return IsFootFreeForPlan(pHouse, pFoot);
 		};
 
 		// Armed strike aircraft a plan may take: idle, or still on the ground with an attack order
@@ -6556,6 +6575,26 @@ namespace
 					for (auto const& [uid, pFoot] : ownFoots)
 					{
 						if (macro.TankGuard.contains(uid) && !macro.PlanMembers.contains(uid) && !IsOnRepairTrip(pHouse, uid)
+							&& ObjectZone(pFoot, MovementZone::Normal) == homeZone)
+						{
+							idle.push_back(pFoot);
+						}
+					}
+
+					// So do the vehicles a themed wave sets aside (ThemedWaveReserve; user, 2026-12-11, «Reservar sus
+					// vehículos»: the defense of the base may still use them), idle or on their way to the rally point.
+					for (const DWORD uid : macro.ThemedWaveReserve)
+					{
+						auto const itFoot = ownFoots.find(uid);
+
+						if (itFoot == ownFoots.end() || macro.TankGuard.contains(uid) || IsOnRepairTrip(pHouse, uid))
+							continue;
+
+						FootClass* const pFoot = itFoot->second;
+
+						if (pFoot->Target == nullptr && pFoot->GetHealthPercentage() >= 0.6
+							&& (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard
+								|| pFoot->CurrentMission == Mission::Sleep || pFoot->CurrentMission == Mission::Move)
 							&& ObjectZone(pFoot, MovementZone::Normal) == homeZone)
 						{
 							idle.push_back(pFoot);
@@ -11956,13 +11995,9 @@ namespace
 				{
 					if (auto const pUnit = abstract_cast<UnitClass*>(pFoot))
 					{
-						// Accepts closed land APCs (Soviet HTK Flak Track, Passengers=5) and fast empty 1-seat
-						// Gunner IFVs (Allied FV, Passengers=1, Speed=10) for rapid engineer building capture; fast is
-						// Speed=8 or more in the rules (IniSpeedOf).
-						if (pUnit->Type && !pUnit->Type->Naval && pUnit->Type->Passengers >= 1 && !pUnit->Type->OpenTopped
-							&& (pUnit->Type->Passengers >= 2 || (pUnit->Type->Gunner && IniSpeedOf(pUnit->Type) >= 8))
-							&& !IsAmphibiousOrAirTransport(pUnit->Type) && pUnit->Passengers.NumPassengers == 0
-							&& !HasNoManualEnter(pUnit->Type) && !HasNoManualUnload(pUnit->Type) && isFreeForPlan(pUnit)
+						// Closed land APCs and fast empty 1-seat Gunner IFVs (IsEngineerAssaultTransportType) for rapid
+						// engineer building capture.
+						if (IsEngineerAssaultTransportType(pUnit->Type) && pUnit->Passengers.NumPassengers == 0 && isFreeForPlan(pUnit)
 							&& ObjectZone(pUnit, MovementZone::Normal) == homeZone)
 						{
 							freeTransports.push_back(pUnit);
@@ -14409,5 +14444,9 @@ namespace
 		// So are the groups of the follow-up attacks.
 		for (auto const& followUp : macro.FollowUps)
 			macro.PlanMembers.insert(followUp.Members.begin(), followUp.Members.end());
+
+		// And the vehicles a themed wave sets aside (ThemedWaveReserve), but for those a plan took (Base Threat Intercept).
+		std::erase_if(macro.ThemedWaveReserve, [&macro](DWORD uid) { return macro.PlanMembers.contains(uid); });
+		macro.PlanMembers.insert(macro.ThemedWaveReserve.begin(), macro.ThemedWaveReserve.end());
 	}
 } // namespace

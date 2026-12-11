@@ -5911,10 +5911,10 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 	}
 
 	// Enemy buildings an engineer can take at little risk (EngineerSoftCapture*), and what the engineer
-	// assault that takes them lacks.
+	// assault that takes them lacks: a free engineer and a free transport, as the plan finds them.
 	int softEnemyCaptures = 0;
-	int ownedCaptureEngineers = 0;
-	bool ownsClosedLandTransport = false;
+	bool freeCaptureEngineer = false;
+	bool freeAssaultTransport = false;
 
 	for (auto const pEnemyBld : GetKnownEnemyBuildingCache(pHouse).Buildings)
 	{
@@ -5934,26 +5934,45 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		}
 	}
 
+	// The transport is asked for when none is free, not only when the house owns none (user, 2026-12-11, «Pedirlo si no
+	// hay uno libre»: in 40 matches of 0f6942102 no engineer assault started, and a free transport and a free engineer
+	// were there at once in 1 of 2026 checks; the transports the house owned were in waves, taxis or held to fill).
+	// Free as the plan takes them (IsFootFreeForPlan, IsEngineerAssaultTransportType, empty, on the ground of our
+	// first ConYard).
 	if (softEnemyCaptures > 0)
 	{
+		CellStruct assaultHome = pHouse->BaseSpawnCell;
+
+		if (pHouse->ConYards.Count > 0 && pHouse->ConYards.GetItem(0))
+			assaultHome = pHouse->ConYards.GetItem(0)->GetMapCoords();
+
+		const int assaultZone = assaultHome != CellStruct::Empty
+			? MapClass::Instance.GetMovementZoneType(assaultHome, MovementZone::Normal, false)
+			: -1;
+
 		for (auto const pOwnInf : InfantryClass::Array)
 		{
-			if (pOwnInf && pOwnInf->Owner == pHouse && pOwnInf->IsAlive && pOwnInf->Type && pOwnInf->Type->Engineer)
-				ownedCaptureEngineers++;
+			if (assaultZone >= 0 && pOwnInf && pOwnInf->Owner == pHouse && pOwnInf->IsAlive && !pOwnInf->InLimbo && pOwnInf->Type
+				&& pOwnInf->Type->Engineer && IsFootFreeForPlan(pHouse, pOwnInf) && ObjectZone(pOwnInf, MovementZone::Normal) == assaultZone)
+			{
+				freeCaptureEngineer = true;
+				break;
+			}
 		}
 
 		for (auto const pOwnUnit : UnitClass::Array)
 		{
-			if (pOwnUnit && pOwnUnit->Owner == pHouse && pOwnUnit->IsAlive && pOwnUnit->Type && !pOwnUnit->Type->Naval
-				&& !pOwnUnit->Type->OpenTopped && pOwnUnit->Type->Passengers >= 2 && !IsAmphibiousOrAirTransport(pOwnUnit->Type))
+			if (freeCaptureEngineer && pOwnUnit && pOwnUnit->Owner == pHouse && pOwnUnit->IsAlive && !pOwnUnit->InLimbo
+				&& IsEngineerAssaultTransportType(pOwnUnit->Type) && pOwnUnit->Passengers.NumPassengers == 0
+				&& IsFootFreeForPlan(pHouse, pOwnUnit) && ObjectZone(pOwnUnit, MovementZone::Normal) == assaultZone)
 			{
-				ownsClosedLandTransport = true;
+				freeAssaultTransport = true;
 				break;
 			}
 		}
 	}
 
-	const bool engineerAssaultWantsTransport = softEnemyCaptures > 0 && ownedCaptureEngineers > 0 && !ownsClosedLandTransport;
+	const bool engineerAssaultWantsTransport = softEnemyCaptures > 0 && freeCaptureEngineer && !freeAssaultTransport;
 	seaMacro.SeaControlLongRangeShip = false;
 	// Land control (LandControl*): the opposite, the enemy's remnants are at sea.
 	UpdateLandControl(pHouse);
@@ -7960,7 +7979,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 					candSlot = 28;
 					candFree = true;
 
-					// The engineer assault lacks its closed land transport (EngineerTransportBonus).
+					// The engineer assault lacks a free closed land transport (EngineerTransportBonus).
 					if (engineerAssaultWantsTransport && !pUnit->OpenTopped && pUnit->Passengers >= 2)
 						score += EngineerTransportBonus;
 				}
