@@ -7478,11 +7478,18 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 					}
 				}
 			}
-			else if (!twinMcvNearby && (landedOnNewIsland || (!isMovingToDest && minAnchorDist >= requiredAnchorDist && !enemyNearMCV)))
+			// An MCV of a house with a yard that stands on a goal where it found no room for its yard lately
+			// (McvNoRoomSites) and still cannot unfold leaves it to the expansion search below, which picks another goal.
+			else if (!twinMcvNearby
+				&& (landedOnNewIsland
+					|| (!isMovingToDest && minAnchorDist >= requiredAnchorDist && !enemyNearMCV
+						&& !(pHouse->NumConYards > 0 && IsMcvNoRoomSite(pHouse, mcvCell, McvNoRoomHereCells)
+							&& !CanDeployerUnpackHere(pHouse, pType->DeploysInto, pUnit)))))
 			{
 				auto& noSiteSince = GetMacroState(pHouse).DeployerNoSiteSince;
+				const char* unpackWhy = nullptr;
 
-				if (CanDeployerUnpackHere(pHouse, pType->DeploysInto, pUnit))
+				if (CanDeployerUnpackHere(pHouse, pType->DeploysInto, pUnit, &unpackWhy))
 				{
 					noSiteSince.erase(pUnit->UniqueID);
 					OrderDeployerUnpack(pUnit);
@@ -7491,7 +7498,41 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				{
 					const CellStruct deployCell
 						= FindDeployableFoundationNearCell(pHouse, pType->DeploysInto, mcvCell, mcvZone, pUnit);
-					if (deployCell != CellStruct::Empty)
+
+					// The nearest free stand must keep the distance from our hubs the unfold needs (McvNoRoomSite*):
+					// one back inside it sent the MCV where the expansion search picked this goal again.
+					int standHubDist = -1;
+
+					if (!landedOnNewIsland && pHouse->NumConYards > 0 && deployCell != CellStruct::Empty)
+					{
+						standHubDist = 9999;
+
+						for (auto const pOwnBld : pHouse->Buildings)
+						{
+							if (!pOwnBld || pOwnBld->InLimbo || !pOwnBld->IsAlive || !pOwnBld->Type || pOwnBld->Type->Insignificant
+								|| pOwnBld->Type->InvisibleInGame
+								|| (!pOwnBld->Type->ConstructionYard && !pOwnBld->Type->Refinery && !pOwnBld->Type->BaseNormal
+									&& pOwnBld->Type->Factory == AbstractType::None))
+							{
+								continue;
+							}
+
+							const CellStruct bc = pOwnBld->GetMapCoords();
+
+							if (mcvZone >= 0 && MapClass::Instance.GetMovementZoneType(bc, MovementZone::Normal, pOwnBld->OnBridge) != mcvZone)
+								continue;
+
+							standHubDist = std::min(standHubDist, std::max(std::abs(deployCell.X - bc.X), std::abs(deployCell.Y - bc.Y)));
+						}
+					}
+
+					if (!landedOnNewIsland && pHouse->NumConYards > 0
+						&& (deployCell == CellStruct::Empty || standHubDist < requiredAnchorDist))
+					{
+						noSiteSince.erase(pUnit->UniqueID);
+						NoteMcvNoRoomSite(pHouse, pUnit, mcvCell, minAnchorDist, unpackWhy, deployCell, standHubDist, requiredAnchorDist);
+					}
+					else if (deployCell != CellStruct::Empty)
 					{
 						noSiteSince.erase(pUnit->UniqueID);
 
