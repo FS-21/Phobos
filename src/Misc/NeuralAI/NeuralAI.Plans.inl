@@ -101,21 +101,22 @@ namespace
 			&& GroundDeadZoneOf(pType) >= Unsorted::LeptonsPerCell;
 	}
 
-	// The Speed= a type has in the rules. The engine keeps Speed= * 256 / 100 (255 at most) in TechnoTypeClass::Speed,
-	// so a soldier of Speed=4 holds 10 there; a limit written in rules numbers (RaidMinSpeed) compares with this
-	// (user, 2026-12-11, «Yes, fix it first»: R1 and the fast role of T1 let in any unit of Speed=3 or more).
-	// The rounding gives back the rules number exactly.
-	int IniSpeedOf(const TechnoTypeClass* pType)
-	{
-		return pType ? (std::max(0, pType->Speed) * 100 + 128) / 256 : 0;
-	}
-
-	// One of the ground weapons of this type does damage to that building's armor: a dog or a gun
-	// that only hits infantry makes no house answer for its building (Bait Ambush, Feint).
+	// One of the ground weapons of this type does a point of damage or more to that building's armor, its Damage
+	// times the Versus (the engine lifts any hit to a point, MinDamage): a dog, a terror drone or a chaos drone hits
+	// a building only with a Damage=1 scanner (13 to 38 %), and a gun that only hits infantry makes no house answer
+	// for its building (Bait Ambush, Feint). A soldier with C4 and a type that calls an airstrike destroy buildings
+	// their own way (user, 2026-12-11, «Sí, en todos»: dogs and drones were 51 of the 315 raid deaths on the march
+	// in the rotatingRaids focus of d378eb670).
 	bool HurtsBuilding(TechnoTypeClass* pType, BuildingClass* pBld)
 	{
 		if (!pType || !pBld || !pBld->Type)
 			return false;
+
+		if (pType->AirstrikeTeam > 0)
+			return true;
+
+		if (auto const pInfType = abstract_cast<InfantryTypeClass*>(pType); pInfType && pInfType->C4)
+			return true;
 
 		for (int i = 0; i < 2; ++i)
 		{
@@ -124,7 +125,7 @@ namespace
 
 			if (pWeapon && pWeapon->Warhead && CanWarheadDamageEnemy(pWeapon->Warhead) && LandTargetingAllows(pType, i)
 				&& WeaponHitsGround(pWeapon)
-				&& GeneralUtils::GetWarheadVersusArmor(pWeapon->Warhead, pBld, pBld->Type) > 0.0)
+				&& pWeapon->Damage * GeneralUtils::GetWarheadVersusArmor(pWeapon->Warhead, pBld, pBld->Type) >= 1.0)
 			{
 				return true;
 			}
@@ -11956,9 +11957,10 @@ namespace
 					if (auto const pUnit = abstract_cast<UnitClass*>(pFoot))
 					{
 						// Accepts closed land APCs (Soviet HTK Flak Track, Passengers=5) and fast empty 1-seat
-						// Gunner IFVs (Allied FV, Passengers=1, Speed=10) for rapid engineer building capture.
+						// Gunner IFVs (Allied FV, Passengers=1, Speed=10) for rapid engineer building capture; fast is
+						// Speed=8 or more in the rules (IniSpeedOf).
 						if (pUnit->Type && !pUnit->Type->Naval && pUnit->Type->Passengers >= 1 && !pUnit->Type->OpenTopped
-							&& (pUnit->Type->Passengers >= 2 || (pUnit->Type->Gunner && pUnit->Type->Speed >= 8))
+							&& (pUnit->Type->Passengers >= 2 || (pUnit->Type->Gunner && IniSpeedOf(pUnit->Type) >= 8))
 							&& !IsAmphibiousOrAirTransport(pUnit->Type) && pUnit->Passengers.NumPassengers == 0
 							&& !HasNoManualEnter(pUnit->Type) && !HasNoManualUnload(pUnit->Type) && isFreeForPlan(pUnit)
 							&& ObjectZone(pUnit, MovementZone::Normal) == homeZone)

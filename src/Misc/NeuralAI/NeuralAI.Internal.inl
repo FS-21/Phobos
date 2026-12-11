@@ -3226,6 +3226,17 @@ namespace
 		return true;
 	}
 
+	// The Speed= a type has in the rules. The engine keeps Speed= * 256 / 100 (255 at most) in TechnoTypeClass::Speed,
+	// so a soldier of Speed=4 holds 10 there; a limit written in rules numbers compares with this (user, 2026-12-11,
+	// «Yes, fix it first»: R1 and the fast role of T1 let in any unit of Speed=3 or more; «Escala del INI» for the
+	// raid factory bonus and «Los siete» for the fast flanker, the repair trip under fire, the fast enemy at close
+	// range, the fast shooter, the artillery hunter, the engineer's IFV and the scouts). The rounding gives back the
+	// rules number exactly. Ratios and times worked out from Speed need no conversion.
+	inline int IniSpeedOf(const TechnoTypeClass* pType)
+	{
+		return pType ? (std::max(0, pType->Speed) * 100 + 128) / 256 : 0;
+	}
+
 	inline ShieldTypeClass* GetActiveTypeShield(const TechnoTypeClass* pType, Armor& outShieldArmor, int& outShieldStrength)
 	{
 		outShieldArmor = pType ? pType->Armor : Armor::None;

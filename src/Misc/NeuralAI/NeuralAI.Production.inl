@@ -8126,7 +8126,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			if (GetMacroState(pHouse).RaidRecruitWanted > 0 && pWpn && !pUnit->Naval && !isEconomyUnit && !isMCV && !isTransportClass
 				&& !isAA && !isSuicideVehicle)
 			{
-				score += std::min(RaidRecruitMostBonus, std::max(0, pUnit->Speed) * RaidRecruitSpeedBonus);
+				score += std::min(RaidRecruitMostBonus, IniSpeedOf(pUnit) * RaidRecruitSpeedBonus);
 			}
 
 			// A themed wave gathers (ThemedWaveRole): the vehicles of its role come first (user, 2026-12-11, «T1 y T2»).

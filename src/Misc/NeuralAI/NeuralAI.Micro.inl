@@ -4569,7 +4569,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			return nullptr;
 
 		auto const pShooterType = pFoot->GetTechnoType();
-		const int shooterSpeed = pShooterType ? pShooterType->Speed : 0;
+		// Speed= in the rules (IniSpeedOf): a shooter of 7 or more is fast.
+		const int shooterSpeed = IniSpeedOf(pShooterType);
 		auto const pCurrent = abstract_cast<TechnoClass*>(pFoot->Target);
 		TechnoClass* pBest = nullptr;
 		int bestScore = 0;
@@ -4797,7 +4798,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		{
 			if (enemiesHittingNow > 0)
 			{
-				if (health < 0.25 || pFootType->Speed <= 5 || enemiesHittingNow >= 2
+				// A slow unit (Speed=5 or less in the rules, IniSpeedOf) dies on the way: it stays.
+				if (health < 0.25 || IniSpeedOf(pFootType) <= 5 || enemiesHittingNow >= 2
 					|| incomingFirepower * 2 >= pFoot->Health
 					|| !SlotGateHeld(scores[54], 20, 54, pFoot->UniqueID))
 				{
@@ -8629,9 +8631,10 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			}
 		}
 
-		// Slot 80 (Fast Flanker & Jumpjet Counter-Battery vs Enemy Artillery):
+		// Slot 80 (Fast Flanker & Jumpjet Counter-Battery vs Enemy Artillery): a flanker has Speed=8 or more in
+		// the rules (IniSpeedOf).
 		if (pEnemyArtilleryUnit && isUnitIdle && pPrimaryWpn && pPrimaryWpn->Damage > 0
-			&& (pType->Speed >= 8 || pType->JumpJet) && SlotGateHeld(scores[80], 80, 80, pUnit->UniqueID)
+			&& (IniSpeedOf(pType) >= 8 || pType->JumpJet) && SlotGateHeld(scores[80], 80, 80, pUnit->UniqueID)
 			&& pUnit->DistanceFrom(pEnemyArtilleryUnit) <= 4608)
 		{
 			DispatchFootToTargetOrTransport(pUnit, pEnemyArtilleryUnit, Mission::Attack, true);
