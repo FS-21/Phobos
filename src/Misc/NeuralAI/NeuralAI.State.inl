@@ -1871,6 +1871,18 @@ namespace
 		std::vector<DWORD> RaidRecruits {};
 		int RaidRecruitFrame { -1 };
 		int RaidRecruitWanted { 0 };
+		// Themed waves (ThemedWave*): the new main waves since the last themed one (one is due at ThemedWaveEvery - 1),
+		// the role it gathers (an index of ThemedRoleNames, -1 none: the production check reads it), since when it holds
+		// a main wave that was ready (-1 not holding) and whether that was logged, until when the main wave stays home
+		// after one left (-1 none), the units it sent (sent on from the staging point meanwhile), and those of them it
+		// took from the ground capital group, which leaves them alone while they march.
+		int ThemedWaveCount { 0 };
+		int ThemedWaveRole { -1 };
+		int ThemedWaveHoldSince { -1 };
+		bool ThemedWaveHoldLogged { false };
+		int ThemedWaveQuietUntil { -1 };
+		std::vector<DWORD> ThemedWaveUnits {};
+		std::unordered_set<DWORD> ThemedWaveCapital {};
 		// Capital groups by domain (0 ground, 1 air, 2 sea) and the capital units they hold back from
 		// waves and lone strikes (UpdateCapitalGroups).
 		std::array<NeuralCapitalGroup, 3> CapitalGroups {};
@@ -2676,6 +2688,13 @@ namespace
 			this->RaidRecruits.clear();
 			this->RaidRecruitFrame = -1;
 			this->RaidRecruitWanted = 0;
+			this->ThemedWaveCount = 0;
+			this->ThemedWaveRole = -1;
+			this->ThemedWaveHoldSince = -1;
+			this->ThemedWaveHoldLogged = false;
+			this->ThemedWaveQuietUntil = -1;
+			this->ThemedWaveUnits.clear();
+			this->ThemedWaveCapital.clear();
 			this->CapitalGroups = {};
 			this->CapitalHeld.clear();
 			this->RemnantHunters.clear();
@@ -5071,6 +5090,36 @@ namespace
 	// EngineerAssaultMeetCells from it: a transport on its way turns its passengers away.
 	constexpr int EngineerAssaultPairCells = 30;
 	constexpr int EngineerAssaultMeetCells = 3;
+	// Themed waves (user, 2026-12-11, «T1 y T2»: the waves were 89 % soldiers in the 663 logs of a09f86e5d, 54 % of
+	// those of 5 or more had no vehicle, and the user wants to see waves of one kind, powerful, long range, basic
+	// tanks or fast ones). Every ThemedWaveEvery-th new main wave is the vehicles of one role (ThemedWaveRolesOf): the
+	// role with most of them idle that reach the target, ThemedWaveLeast at least (fewer: a mixed wave goes in its
+	// place). It goes once it has as many as the main wave asks for and passes the same strength check; meanwhile it
+	// holds the main wave, at most ThemedWaveHoldFrames from the first tick that wave was ready, and the war factories
+	// give the vehicles of its role ThemedWaveBonus, the most the raid bonus gives. Once it left, the main wave stays
+	// home ThemedWaveQuietFrames (the 900 frames that part two waves), so what stayed home does not join it.
+	constexpr int ThemedWaveEvery = 3;
+	constexpr int ThemedWaveLeast = 4;
+	constexpr int ThemedWaveHoldFrames = 2700;
+	constexpr int ThemedWaveQuietFrames = 900;
+	constexpr int ThemedWaveBonus = 450;
+	// The roles (a bit each, ThemedRoleNames): a main battle tank of ThemedHeavyCost and ThemedHeavyStrength or more
+	// is a heavy tank (the user: the Mammoth Mk.II, the Apocalypse; these are capital units, and a themed wave of them
+	// takes those the ground capital group holds at home), any other a basic tank (the user: the Grizzly, Rhino,
+	// Titan, Tick, Lasher, Predator, Robot Tank, the sonic tanks); a main battle tank with ThemedRangeCells or more
+	// against the ground and no arcing shell is long range too (the Centurion, the Prism), and goes with one basic
+	// tank of escort for every two; an armed vehicle with Speed RaidMinSpeed or more is fast (the Gattling, the IFV).
+	constexpr int ThemedHeavyCost = 1500;
+	constexpr int ThemedHeavyStrength = 600;
+	constexpr int ThemedRangeCells = 8;
+	constexpr int ThemedRoleCount = 4;
+	constexpr int ThemedRoleBasic = 0;
+	constexpr int ThemedRoleHeavy = 1;
+	constexpr int ThemedRoleRange = 2;
+	constexpr int ThemedRoleFast = 3;
+	constexpr const char* ThemedRoleNames[ThemedRoleCount] = { "basic tanks", "heavy tanks", "long range", "fast" };
+	// TEMP (themed waves T1): the lines naming the types a new main wave sends, at most this many a match.
+	constexpr int WaveTypesLogLines = 300;
 	// In-match weight of a plan against an enemy house (PlanEnemyWeight, in percent of the plan's
 	// utility, from 100): a plan that destroyed more than it lost against that house gains
 	// PlanEnemyWeightUpStep, PlanEnemyWeightFallStep when its target fell too; one that failed or
