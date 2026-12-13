@@ -11819,6 +11819,96 @@ namespace
 					finishPlan(NeuralPlanId::EngineerAssault, false, true, rule);
 				};
 
+				// The transport is lost before the deadline, the target still stands and is not ours: the engineers
+				// of the plan go on foot (AuxBaseline 2, EngineerAssaultOnFootFrames at most) when the nearest of them to
+				// the target is out within EngineerAssaultOnFootCells of it, the target can be captured now (the start's
+				// test) and no wall stands in the way; those farther away leave the plan and go home (user,
+				// 2026-12-13, «Sí, las dos»). False: the plan fails as before.
+				auto const goOnFoot = [&]() -> bool
+				{
+					const CellStruct targetCell = pTarget->GetMapCoords();
+					FootClass* pNearest = nullptr;
+					int nearestCells2 = INT_MAX;
+					int out = 0;
+
+					auto const targetCells2 = [&targetCell](FootClass* pFoot)
+					{
+						const int dx = pFoot->GetMapCoords().X - targetCell.X;
+						const int dy = pFoot->GetMapCoords().Y - targetCell.Y;
+
+						return dx * dx + dy * dy;
+					};
+
+					for (const DWORD uid : engineers)
+					{
+						if (auto const pEng = findOwnFoot(uid))
+						{
+							out++;
+
+							if (const int cells2 = targetCells2(pEng); cells2 < nearestCells2)
+							{
+								nearestCells2 = cells2;
+								pNearest = pEng;
+							}
+						}
+					}
+
+					if (!pNearest)
+						return false;
+
+					auto const itLostTrace = plan.Members.empty() ? macro.PlanMemberTraces.end() : macro.PlanMemberTraces.find(plan.Members[0]);
+					const char* const lostID = itLostTrace != macro.PlanMemberTraces.end() && itLostTrace->second.Type
+						? itLostTrace->second.Type->ID : "transport";
+					const int nearestCells = static_cast<int>(pNearest->GetMapCoords().DistanceFrom(targetCell));
+					const bool capturableNow = captureLevel >= 0.99 || pTarget->GetHealthPercentage() <= captureLevel + 0.05;
+					const char* const noFootAssault = nearestCells2 > EngineerAssaultOnFootCells * EngineerAssaultOnFootCells ? "too far"
+						: (!capturableNow ? "not capturable now" : (plan.Cells.size() >= 2 ? "walled in" : nullptr));
+
+					if (noFootAssault)
+					{
+						if (canLogEngineerAssault())
+						{
+							Debug::Log("[NeuralAI] House %d TEMP engineer assault: %s lost, nearest engineer of the plan %d cells from %s, "
+								"no foot assault (%s), frame %d.\n", houseIdx, lostID, nearestCells, pTarget->Type->ID, noFootAssault,
+								Unsorted::CurrentFrame);
+						}
+
+						return false;
+					}
+
+					int sentHome = 0;
+					auto const pHome = MapClass::Instance.TryGetCellAt(homeCell);
+
+					std::erase_if(plan.Members, [&](DWORD uid)
+						{
+							auto const pEng = std::find(engineers.begin(), engineers.end(), uid) != engineers.end() ? findOwnFoot(uid) : nullptr;
+
+							if (!pEng || targetCells2(pEng) <= EngineerAssaultOnFootCells * EngineerAssaultOnFootCells)
+								return false;
+
+							if (pHome)
+								IssueMoveOrder(pEng, pHome, 4.0);
+
+							macro.PlanMembers.erase(uid);
+							sentHome++;
+
+							return true;
+						});
+
+					plan.AuxBaseline = 2;
+					plan.Deadline = std::min(plan.Deadline, Unsorted::CurrentFrame + EngineerAssaultOnFootFrames);
+
+					if (canLogEngineerAssault())
+					{
+						Debug::Log("[NeuralAI] House %d TEMP engineer assault on foot: %s lost, %d of %d engineers of the plan out, nearest %s %d cells "
+							"from %s at (%d,%d), %d sent home, until frame %d, frame %d.\n", houseIdx, lostID, out, static_cast<int>(engineers.size()),
+							pNearest->GetTechnoType()->ID, nearestCells, pTarget->Type->ID, targetCell.X, targetCell.Y, sentHome, plan.Deadline,
+							Unsorted::CurrentFrame);
+					}
+
+					return true;
+				};
+
 				if (pTarget && pTarget->Owner != pHouse && plan.Cells.size() >= 2 && plan.AuxBaseline != 3)
 				{
 					// The piece is down: a fresh reading says whether the way is open or the next piece.
@@ -11910,7 +12000,9 @@ namespace
 				}
 				else if (Unsorted::CurrentFrame >= plan.Deadline || (plan.AuxBaseline < 2 && !pTransport))
 				{
-					failAssault(pTransport ? "out of time" : "transport lost");
+					// A transport lost before the deadline: the engineers may still go on foot (goOnFoot).
+					if (Unsorted::CurrentFrame >= plan.Deadline || !goOnFoot())
+						failAssault(pTransport ? "out of time" : "transport lost");
 				}
 				else if (breachFailure)
 				{
@@ -11927,18 +12019,118 @@ namespace
 				{
 					int waiting = 0;
 					FootClass* pNearest = nullptr;
+					const int boardingUntil = plan.BoardingUntil >= 0 ? plan.BoardingUntil : plan.StartFrame + EngineerAssaultBoardFrames;
+
+					// TEMP (EngineerAssaultBoardDiag*, user, 2026-12-13, «Sí, las dos»: in match 43043 the engine turned the
+					// engineer's Enter into a Move toward its transport every 15 frames and the loop below gave the Enter
+					// again, 1230 frames with the HTK a cell away): the engineer as the engine left it, what the order of this
+					// tick did, and the transport before its own order. It gives no order.
+					static int boardDiagSerial = -1;
+					static int boardDiagLines = 0;
+					static std::array<int, 32> boardDiagFrame {};
+
+					if (boardDiagSerial != NeuralMatchSerial)
+					{
+						boardDiagSerial = NeuralMatchSerial;
+						boardDiagLines = 0;
+						boardDiagFrame.fill(-100000);
+					}
+
+					const int boardDiagNow = Unsorted::CurrentFrame;
+					int& boardDiagLast = boardDiagFrame[static_cast<size_t>(houseIdx & 31)];
+					const bool boardDiagEnd = planAboard == 0 && boardDiagNow >= boardingUntil;
+					const bool boardDiagTick = boardDiagNow - boardDiagLast >= EngineerAssaultBoardDiagFrames || boardDiagNow < boardDiagLast;
+					bool boardDiagLogged = false;
+
+					auto const describeGoal = [&](AbstractClass* pGoal, FootClass* pEng, char* buffer, size_t size)
+					{
+						if (!pGoal)
+						{
+							std::snprintf(buffer, size, "none");
+						}
+						else if (pGoal == pTransport)
+						{
+							std::snprintf(buffer, size, "the transport");
+						}
+						else if (pGoal == pEng)
+						{
+							std::snprintf(buffer, size, "the engineer");
+						}
+						else
+						{
+							const CellStruct goalCell = CellClass::Coord2Cell(pGoal->GetCoords());
+							std::snprintf(buffer, size, "(%d,%d)", goalCell.X, goalCell.Y);
+						}
+					};
 
 					for (const DWORD uid : engineers)
 					{
 						if (auto const pEng = findOwnFoot(uid))
 						{
 							waiting++;
-							OrderFootToEnter(pEng, pTransport);
+
+							const bool boardDiag = boardDiagLines < EngineerAssaultBoardDiagLines && (boardDiagEnd || (boardDiagTick
+								&& cellsApart2(pEng, pTransport) <= (EngineerAssaultMeetCells + 3) * (EngineerAssaultMeetCells + 3)));
+							char engineerBefore[320] = "";
+							bool wasEntering = false;
+
+							if (boardDiag)
+							{
+								// The test OrderFootToEnter skips its order by (NeuralAI.Orders.inl).
+								wasEntering = (pEng->CurrentMission == Mission::Enter || pEng->QueuedMission == Mission::Enter)
+									&& (pEng->ContainsLink(pTransport) || pEng->ArchiveTarget == pTransport || pEng->Destination == pTransport
+										|| (pEng->Destination
+											&& CellClass::Coord2Cell(pEng->Destination->GetCoords()).DistanceFrom(pTransport->GetMapCoords()) <= 3.5));
+
+								char goal[32];
+								describeGoal(pEng->Destination, pEng, goal, sizeof(goal));
+								auto const& callers = LastOrderCaller[static_cast<size_t>(std::clamp(houseIdx, 0, 31))];
+								auto const itCaller = callers.find(uid);
+								std::snprintf(engineerBefore, sizeof(engineerBefore), "mission %d, queued %d, mega %d, destination %s, archive the "
+									"transport %d, linked to it %d, radio contact %d, moving %d, path %d, last order by %s:%d",
+									static_cast<int>(pEng->CurrentMission), static_cast<int>(pEng->QueuedMission), static_cast<int>(pEng->MegaMission),
+									goal, pEng->ArchiveTarget == pTransport ? 1 : 0, pEng->ContainsLink(pTransport) ? 1 : 0, pEng->HasAnyLink() ? 1 : 0,
+									pEng->Locomotor->Is_Moving() ? 1 : 0, static_cast<int>(pEng->PathDirections[0]),
+									itCaller != callers.end() && itCaller->second.File ? itCaller->second.File : "none",
+									itCaller != callers.end() ? itCaller->second.Line : 0);
+							}
+
+							const bool ordered = OrderFootToEnter(pEng, pTransport);
+
+							if (boardDiag)
+							{
+								++boardDiagLines;
+								boardDiagLogged = true;
+
+								auto const& leases = OrderLeasesOf(houseIdx);
+								auto const itLease = leases.find(uid);
+								char transportGoal[32];
+								describeGoal(pTransport->Destination, pEng, transportGoal, sizeof(transportGoal));
+								auto const pTransportCell = pTransport->GetCell();
+								const FerryDoorZones doors = GetFerryDoorZones(pTransport, pEng);
+
+								Debug::Log("[NeuralAI] House %d TEMP engineer assault boarding%s: %s %u %d cells from %s %u; %s; order %s, lease %s:%d, "
+									"transport op %d; transport mission %d, moving %d, destination %s, passengers %d of %d, tethered %d, on repair "
+									"trip %d, tile water or shore %d, door zones %d / %d; frame %d.\n", houseIdx,
+									boardDiagEnd ? " at the nobody-boarded end" : "", pEng->GetTechnoType()->ID, uid,
+									static_cast<int>(pEng->GetMapCoords().DistanceFrom(pTransport->GetMapCoords())), pTransport->GetTechnoType()->ID,
+									pTransport->UniqueID, engineerBefore, !ordered ? "refused" : (wasEntering ? "skipped as already entering" : "given"),
+									itLease != leases.end() && itLease->second.File ? itLease->second.File : "none",
+									itLease != leases.end() ? itLease->second.Line : 0, IsHeldByTransportOp(pEng) ? 1 : 0,
+									static_cast<int>(pTransport->CurrentMission), pTransport->Locomotor->Is_Moving() ? 1 : 0, transportGoal,
+									pTransport->Passengers.NumPassengers, pTransport->GetTechnoType()->Passengers, pTransport->IsTether ? 1 : 0,
+									IsOnRepairTrip(pHouse, pTransport->UniqueID) ? 1 : 0,
+									pTransportCell && (pTransportCell->Tile_Is_Water() || pTransportCell->Tile_Is_Shore()) ? 1 : 0,
+									doors.Transport, doors.Boarder, boardDiagNow);
+							}
 
 							if (!pNearest || cellsApart2(pEng, pTransport) < cellsApart2(pNearest, pTransport))
 								pNearest = pEng;
 						}
 					}
+
+					if (boardDiagLogged)
+						boardDiagLast = boardDiagNow;
 
 					// The transport drives to the nearest engineer still out and stands once near it
 					// (EngineerAssaultMeetCells).
@@ -11960,8 +12152,6 @@ namespace
 					// to the pair, a wait counted from the start was over before anyone boarded.
 					if (planAboard > 0 && plan.FirstAboardFrame < 0)
 						plan.FirstAboardFrame = Unsorted::CurrentFrame;
-
-					const int boardingUntil = plan.BoardingUntil >= 0 ? plan.BoardingUntil : plan.StartFrame + EngineerAssaultBoardFrames;
 
 					if (planAboard > 0 && (waiting == 0 || Unsorted::CurrentFrame - plan.FirstAboardFrame >= EngineerAssaultCrewWaitFrames))
 					{
