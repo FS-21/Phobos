@@ -5134,6 +5134,20 @@ namespace
 	// Unload that long cannot drop them), then the plan ends and sends them home (user, 2026-12-11, «Sí,
 	// prepáralo», «Yes, unload them», «Sí, a todos»).
 	constexpr int EngineerAssaultUnloadFrames = 450;
+	// The transport is lost before the deadline (user, 2026-12-13, «Sí, las dos»: in 9 of the 38 "transport lost"
+	// ends of joint 13 an engineer of the plan stood out, alive, 1-8 cells from the target, and the plan sent it
+	// home): when the engineer of the plan nearest the target is out within EngineerAssaultOnFootCells of it, the
+	// target can be captured now and no wall stands in the way, the engineers walk in as once they are let out at
+	// the target, EngineerAssaultOnFootFrames at most (an ENGINEER walks 8 cells in about 205 frames); those
+	// farther away leave the plan and go home.
+	constexpr int EngineerAssaultOnFootCells = 8;
+	constexpr int EngineerAssaultOnFootFrames = 450;
+	// TEMP (user, 2026-12-13, «Sí, las dos»: in 4 of the 13 "nobody boarded" ends of joint 13 the engineer stood 0-2
+	// cells from its transport): what an engineer of the plan and its transport do in the boarding phase while
+	// they are within EngineerAssaultMeetCells + 3 cells of each other, a line for each engineer every
+	// EngineerAssaultBoardDiagFrames at most and at the "nobody boarded" end, EngineerAssaultBoardDiagLines a match.
+	constexpr int EngineerAssaultBoardDiagFrames = 150;
+	constexpr int EngineerAssaultBoardDiagLines = 40;
 	// TEMP (user, 2026-12-11, «Sí, que lo prepare»): why a ready Engineer Assault does not start, a line per
 	// house every EngineerAssaultWhyNotFrames at most, EngineerAssaultWhyNotLines a match.
 	constexpr int EngineerAssaultWhyNotFrames = 1800;
