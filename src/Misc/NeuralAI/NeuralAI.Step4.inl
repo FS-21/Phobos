@@ -54,7 +54,15 @@ namespace
 	// this list (spec 26 §7.2). The recent-pick columns (spec 24 §18) are built from the stored picks that these stamps
 	// already write, so they remove no stamp; a DLL that changes when or which picks are stored, or their final type or
 	// frame, must remove stamps too.
-	const char* const Step4DataStamps[] = { "5ddf7c692" };
+	// They are STAMPS_THIRD of the school (design 30 §6.1, test a), oldest first; each is an ancestor of the next, and
+	// dff6d2165 is this DLL's base. A school set carries the newest stamp of its matches, so a round-3 model carries
+	// dff6d2165. Along the chain NeuralAI.ShadowRecord.inl is unchanged. The only recorder call that changes is the
+	// AllySite step of the building queue (a09f86e5d), which step 4 does not use. The situation inputs change once:
+	// 78c673316 reads IsSpectatorHouse in place of IsObserver, which differs only when a house is a spectator. The
+	// candidate inputs hold no rule score, so the scoring changes that test b found (d378eb670) change the label, not
+	// an input. A DLL cannot list its own commit: a later install adds the stamps that the school admits.
+	const char* const Step4DataStamps[] = { "5ddf7c692", "1810ffe12", "407c2a9d3", "e6e8fd9f8", "0452e341b", "78c673316",
+		"3fcb2a0c3", "a09f86e5d", "d378eb670", "0f6942102", "954ad7761", "7c94f7c19", "dff6d2165" };
 
 	constexpr const char* Step4RefusalNames[] = { "none", "no path", "file unreadable or over 4 MiB", "file hash",
 		"magic or version", "stamp not accepted", "rules signature", "index space", "feature hash", "queue, variant or shape",
