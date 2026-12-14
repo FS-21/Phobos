@@ -430,6 +430,11 @@ namespace
 		std::shared_ptr<ShadowPick> Published;
 		int PublishedType { -1 };
 		int PublishedFrame { 0 };
+		// The final type and frame of the last stored picks of the queue, oldest first: E(P) of spec 24 §18.1, which
+		// step 4 reads at the fix of the next pick (§18.6). Only ScanShadowStarts adds to it, where it marks a pick
+		// written, so the list holds exactly the picks of the file, each once and in PickId order.
+		std::array<Step4Core::RecentPick, Step4Core::RecentPicks> Recent {};
+		int RecentCount { 0 };
 	};
 
 	struct ShadowHouse
@@ -964,6 +969,18 @@ namespace
 		return limited;
 	}
 
+	// A pick of the queue is stored: it joins the queue's recent picks, and past five the oldest leaves.
+	void AddShadowRecentPick(ShadowQueueState& state, const ShadowPickRecord& record)
+	{
+		if (state.RecentCount == Step4Core::RecentPicks)
+		{
+			std::move(state.Recent.begin() + 1, state.Recent.end(), state.Recent.begin());
+			--state.RecentCount;
+		}
+
+		state.Recent[static_cast<size_t>(state.RecentCount++)] = { record.FinalType, record.Frame };
+	}
+
 	// Looks for productions that began since the last look, before anything new is published. Each one belongs to
 	// the pick that its queue had published.
 	void ScanShadowStarts(const HouseClass* pHouse)
@@ -1064,6 +1081,7 @@ namespace
 			if (!pickBytes.empty())
 			{
 				pPick->Written = true;
+				AddShadowRecentPick(published, pPick->Record);
 				AppendShadowAll(Shadow->PendingPicks, pickBytes);
 				Shadow->PendingPickCount++;
 				totals.Picks++;

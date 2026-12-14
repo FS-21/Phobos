@@ -170,6 +170,7 @@ namespace
 		uint8_t Error;
 		std::array<int64_t, StaticWidth> Raw;
 		std::array<int32_t, StaticWidth> Rows;
+		uint64_t Key;
 	};
 
 	struct ModelGold
@@ -191,6 +192,7 @@ namespace
 		uint32_t Match, Pick;
 		PickView View;
 		std::vector<Candidate> Candidates;
+		std::vector<RecentPick> Recent;
 		uint8_t Error;
 		int32_t Index, ConfidenceQ16;
 		std::vector<int64_t> RawSituation, RawDynamic;
@@ -299,6 +301,26 @@ namespace
 
 		pick.View.Candidates = pick.Candidates.data();
 		pick.View.Count = static_cast<int>(count);
+
+		// The recent picks, oldest first: as the trainer computed them from the stored file, not from a DLL's list. A
+		// count above the core's limit is kept, so that the core refuses it.
+		const uint32_t recentCount = reader.U32();
+		if (recentCount > 16)
+		{
+			reader.Bad = true;
+			return;
+		}
+
+		pick.Recent.resize(recentCount);
+		for (auto& recent : pick.Recent)
+		{
+			recent.FinalType = reader.I16();
+			reader.Skip(2);
+			recent.Frame = reader.U32();
+		}
+
+		pick.View.Recent = pick.Recent.empty() ? nullptr : pick.Recent.data();
+		pick.View.RecentCount = static_cast<int>(recentCount);
 	}
 
 	void ReadPick(GoldenReader& reader, PickGold& pick)
@@ -427,7 +449,7 @@ int main(int argc, char** argv)
 
 	Report report(pOut);
 	char line[512];
-	report.Line("step4 harness 1");
+	report.Line("step4 harness 2");
 
 	std::vector<uint8_t> types;
 	std::vector<uint8_t> golden;
@@ -440,9 +462,9 @@ int main(int argc, char** argv)
 
 	GoldenReader reader(golden);
 	const uint8_t* pMagic = reader.Take(8);
-	if (!pMagic || std::memcmp(pMagic, "STP4GOLD", 8) != 0 || reader.U32() != 1)
+	if (!pMagic || std::memcmp(pMagic, "STP4GOLD", 8) != 0 || reader.U32() != 2)
 	{
-		std::printf("golden.bin is not a golden file of version 1\n");
+		std::printf("golden.bin is not a golden file of version 2\n");
 		std::fclose(pOut);
 		return 2;
 	}
@@ -493,6 +515,8 @@ int main(int argc, char** argv)
 
 			for (auto& value : statics.Rows)
 				value = reader.I32();
+
+			statics.Key = reader.U64();
 		}
 
 		const bool fileRead = ReadWholeFile(folder + "\\" + model.Name, model.File);
@@ -516,9 +540,16 @@ int main(int argc, char** argv)
 			static_cast<long long>(model.Statics.size()));
 
 		long long before = report.Differences;
+		const int kind = model.Queue == QueueInfantry ? KindInfantry : KindUnit;
 		for (size_t type = 0; type < model.Statics.size(); ++type)
 		{
 			const StaticGold& statics = model.Statics[type];
+			uint64_t key = 0;
+			char keyWhat[96];
+			std::snprintf(keyWhat, sizeof(keyWhat), "q%u trait key of type %zu", model.Queue, type);
+			report.Same(keyWhat, 1, table.KeyOfKind(kind, static_cast<int>(type), key) ? 1 : 0);
+			report.Same(keyWhat, static_cast<long long>(statics.Key), static_cast<long long>(key));
+
 			Candidate candidate { static_cast<int16_t>(type), 0, 0 };
 			PickView view = EmptyView(model.Queue);
 			view.Candidates = &candidate;
