@@ -1,8 +1,9 @@
 // NeuralAI.Step4Core.inl: The school's candidate network, answered with integers only (step 4, spec 26 §7).
 // Part of NeuralAI.cpp, and of the standalone harness in Step4Harness, which includes nothing else of the game.
 //
-// It reads the school's model file (SHSCHOOL version 1) and the shadow record's type table (TYPE, spec 21 §3) as they
-// are, and answers one pick from the inputs of the school's WITHOUT encoding. There is no floating point here: f32
+// It reads the school's model file (SHSCHOOL version 2: input set 2, spec 24 §18) and the shadow record's type table
+// (TYPE, spec 21 §3) as they are, and answers one pick from the inputs of the school's WITHOUT encoding, the house's
+// recent picks of the queue included (spec 24 §18.6). There is no floating point here: f32
 // values are decoded from their bits, every sum is an int64 in a fixed order, and every rounding is the one of spec 26
 // §7.5. The same inputs give the same bits on every PC and in every build. The trainer's step4_core.rs mirrors this
 // file bit for bit: a change here goes there too, and the golden picks are made and checked again.
@@ -10,9 +11,18 @@ namespace Step4Core
 {
 	constexpr int SituationWidth = 274;
 	constexpr int StaticWidth = 227;
-	constexpr int DynamicWidth = 8;
+	// The dynamic part: 8 values of the pick (spec 26 §7.4), then prev, prevwin and hist5 (spec 24 §18.1).
+	constexpr int PickDynamicWidth = 8;
+	constexpr int RecentWidth = 3;
+	constexpr int DynamicWidth = PickDynamicWidth + RecentWidth;
 	constexpr int CandidateWidth = StaticWidth + DynamicWidth;
 	constexpr int MaxCandidates = 96;
+
+	// The model file's version is its input set (spec 24 §18.3); this core reads input set 2 only.
+	constexpr uint32_t ModelVersion = 2;
+	// The recent picks of a house and queue (spec 24 §18.1): the last 5, and the frame windows of prevwin.
+	constexpr int RecentPicks = 5;
+	constexpr uint32_t RecentWindowFrames = 450;
 
 	// The network of spec 24 §5.1 (the school's model.rs). Only the two situation layers, the candidate layer and the
 	// two choice layers are used; the rule head is in the file and is never read.
@@ -41,7 +51,7 @@ namespace Step4Core
 	// Above this, damage × burst × 100 × 65536 does not fit in an int64.
 	constexpr int64_t RateProductLimit = INT64_MAX / (100 * One);
 
-	// Kinds of the type table and the queues of version 1.
+	// Kinds of the type table, and the queues that step 4 answers (its version 1: infantry and vehicles).
 	constexpr int KindBuilding = 0;
 	constexpr int KindInfantry = 1;
 	constexpr int KindUnit = 2;
@@ -246,8 +256,21 @@ namespace Step4Core
 		"elite_weapon2_damage_rate", "deploys_into", "deploys_into_construction_yard", "deploys_into_refinery",
 		"deploys_into_base_defense", "deploys_into_more_power", "deploys_into_factory", "undeploys_into", "free_unit",
 		"free_unit_harvester", "owned_log", "owned_not_known", "in_production", "yard_builds", "deployer_only",
-		"cost_against_money", "cost_rank", "candidates_log"
+		"cost_against_money", "cost_rank", "candidates_log", "prev", "prevwin", "hist5"
 	};
+
+	// A missing name would be a null entry, read as a Factory column: only the seven Factory entries are null.
+	constexpr int NullFeatureNames()
+	{
+		int count = 0;
+		for (const char* pName : FeatureNames)
+			count += pName == nullptr ? 1 : 0;
+
+		return count;
+	}
+
+	static_assert(NullFeatureNames() == FactoryColumns && FeatureNames[FactoryNameAt] == nullptr
+		&& FeatureNames[FactoryNameAt + FactoryColumns - 1] == nullptr && FeatureNames[FeatureCount - 1] != nullptr);
 
 	// Hashes and the draw (spec 26 §4).
 
@@ -675,6 +698,40 @@ namespace Step4Core
 				pAt += WarheadSize;
 			}
 
+			// The trait key of every type (the school's types.rs trait_keys, spec 24 §18.6): FNV-1a 64 of the type record
+			// with its ID as zeros, then for each of its weapon slots in order that holds a weapon, that weapon's record
+			// with its ID as zeros and, if the weapon has a warhead, the warhead's record with its ID as zeros. A type
+			// renamed, or another type with the same traits, has the same key.
+			const uint8_t zeroId[IdSize] {};
+			const uint8_t* pTypeRecords = payload + TableHeaderSize;
+			const uint8_t* pWeaponRecords = pTypeRecords + static_cast<size_t>(typeCount) * TypeSize;
+			const uint8_t* pWarheadRecords = pWeaponRecords + static_cast<size_t>(weaponCount) * WeaponSize;
+			std::vector<uint64_t> keys(static_cast<size_t>(typeCount));
+			for (size_t index = 0; index < keys.size(); ++index)
+			{
+				const uint8_t* pType = pTypeRecords + index * TypeSize;
+				uint64_t key = Fnv1a64(zeroId, IdSize);
+				key = Fnv1a64(pType + IdSize, TypeSize - IdSize, key);
+				for (const int16_t weapon : types[index].Weapons)
+				{
+					if (weapon < 0)
+						continue;
+
+					const uint8_t* pWeapon = pWeaponRecords + static_cast<size_t>(weapon) * WeaponSize;
+					key = Fnv1a64(zeroId, IdSize, key);
+					key = Fnv1a64(pWeapon + IdSize, WeaponSize - IdSize, key);
+					const int16_t warhead = weapons[static_cast<size_t>(weapon)].Warhead;
+					if (warhead >= 0)
+					{
+						const uint8_t* pWarhead = pWarheadRecords + static_cast<size_t>(warhead) * WarheadSize;
+						key = Fnv1a64(zeroId, IdSize, key);
+						key = Fnv1a64(pWarhead + IdSize, WarheadSize - IdSize, key);
+					}
+				}
+
+				keys[index] = key;
+			}
+
 			// The index space: the four counts, the weapon and warhead counts, then every 24-byte ID in order.
 			uint64_t hash = Fnv1a64(payload + 4, 16);
 			hash = Fnv1a64(payload + 28, 8, hash);
@@ -697,6 +754,7 @@ namespace Step4Core
 			}
 
 			this->Types = std::move(types);
+			this->Keys = std::move(keys);
 			this->Weapons = std::move(weapons);
 			this->Warheads = std::move(warheads);
 			this->Space = hash;
@@ -733,6 +791,16 @@ namespace Step4Core
 			return &this->Types[static_cast<size_t>(this->Offsets[kind] + index)];
 		}
 
+		// The trait key of a queue's index in its kind. False outside the kind: such a type has no key.
+		bool KeyOfKind(int kind, int index, uint64_t& key) const
+		{
+			if (index < 0 || index >= this->CountOfKind(kind))
+				return false;
+
+			key = this->Keys[static_cast<size_t>(this->Offsets[kind] + index)];
+			return true;
+		}
+
 		const WeaponRecord* Weapon(int index) const
 		{
 			return index >= 0 && static_cast<size_t>(index) < this->Weapons.size() ? &this->Weapons[static_cast<size_t>(index)] : nullptr;
@@ -755,6 +823,7 @@ namespace Step4Core
 			}
 
 			this->Types.clear();
+			this->Keys.clear();
 			this->Weapons.clear();
 			this->Warheads.clear();
 		}
@@ -826,6 +895,8 @@ namespace Step4Core
 		int Counts[Kinds] {};
 		int Offsets[Kinds] {};
 		std::vector<TypeRecord> Types;
+		// The trait key of each type, in the order of Types.
+		std::vector<uint64_t> Keys;
 		std::vector<WeaponRecord> Weapons;
 		std::vector<WarheadRecord> Warheads;
 	};
@@ -985,9 +1056,9 @@ namespace Step4Core
 	class Model
 	{
 	public:
-		// Reads a model file of the school and checks it, in this order: queue of version 1, size, magic and version,
-		// stamp, rules signature, index space, feature hash, queue, variant and shape, parameter count, the end of the
-		// file, weights and biases, calibration. A file that is cut where a check needs its bytes is refused as cut.
+		// Reads a model file of the school and checks it, in this order: a queue that step 4 answers, size, magic and
+		// version, stamp, rules signature, index space, feature hash, queue, variant and shape, parameter count, the end
+		// of the file, weights and biases, calibration. A file that is cut where a check needs its bytes is refused as cut.
 		// On a refusal nothing is loaded.
 		Refusal Load(const uint8_t* bytes, size_t size, uint8_t queue, const char* const* stamps, size_t stampCount,
 			uint64_t rulesSignature, const TypeTable& table)
@@ -1008,7 +1079,8 @@ namespace Step4Core
 			if (!pFixed)
 				return RefusalCut;
 
-			if (ReadU32(pFixed + 8) != 1)
+			// A file of input set 1 (version 1) has no recent-pick columns: refused as magic or version (spec 24 §18.6).
+			if (ReadU32(pFixed + 8) != ModelVersion)
 				return RefusalMagic;
 
 			// Stamp to the number of factory values: 92 bytes.
@@ -1245,7 +1317,16 @@ namespace Step4Core
 		uint16_t Owned;
 	};
 
+	// One earlier stored pick of the house in the queue: its final type index in the queue's kind and its record frame.
+	struct RecentPick
+	{
+		int16_t FinalType;
+		uint32_t Frame;
+	};
+
 	// What the WITHOUT encoding of a pick may read (the school's WithoutPick). Inputs 208 to 229 are never read.
+	// Recent holds E(P) of spec 24 §18.1 cut to its last RecentPicks entries, oldest first: the house's earlier stored
+	// picks of the queue, never the pick itself or a later one.
 	struct PickView
 	{
 		uint8_t Queue;
@@ -1256,10 +1337,12 @@ namespace Step4Core
 		uint32_t Frame;
 		const Candidate* Candidates;
 		int Count;
+		const RecentPick* Recent;
+		int RecentCount;
 	};
 
 	// Every value of one answer, for the golden picks: raw values in Q16 before standardizing, standardized values,
-	// candidate rows of 227 static then 8 dynamic values, and the scores.
+	// candidate rows of 227 static then 11 dynamic values, and the scores.
 	struct Trace
 	{
 		std::vector<int64_t> RawSituation, RawCandidates;
@@ -1300,7 +1383,9 @@ namespace Step4Core
 
 			const int kind = pick.Queue == QueueInfantry ? KindInfantry : KindUnit;
 			const int count = pick.Count;
-			if (!pick.Candidates || count < 1 || count > MaxCandidates)
+			// A recent list that the recorder cannot make is an error of the pick's inputs, as a bad candidate list is.
+			if (!pick.Candidates || count < 1 || count > MaxCandidates || pick.RecentCount < 0 || pick.RecentCount > RecentPicks
+				|| (pick.RecentCount > 0 && !pick.Recent))
 			{
 				answer.Error = ErrorCandidates;
 				return answer;
@@ -1405,6 +1490,16 @@ namespace Step4Core
 
 			const int64_t moneyTerm = Ln16((money > 0 ? money : 0) + 1);
 			const int64_t countLog = Ln16(count);
+
+			// The keys of the earlier finals (spec 24 §18.6), once per call. A final outside the queue's kind has no key:
+			// it never matches, and it still takes its place among the last five.
+			uint64_t recentKeys[RecentPicks] {};
+			bool recentKeyed[RecentPicks] {};
+			for (int r = 0; r < pick.RecentCount; ++r)
+				recentKeyed[r] = table.KeyOfKind(kind, pick.Recent[r].FinalType, recentKeys[r]);
+
+			const int last = pick.RecentCount - 1;
+			const bool sameWindow = last >= 0 && pick.Recent[last].Frame / RecentWindowFrames == pick.Frame / RecentWindowFrames;
 			if (pTrace)
 			{
 				pTrace->RawSituation.assign(pRaw, pRaw + SituationWidth);
@@ -1419,7 +1514,7 @@ namespace Step4Core
 				const Candidate& candidate = pick.Candidates[i];
 				const StaticPart& part = this->Parts[static_cast<size_t>(this->Slots[static_cast<size_t>(candidate.TypeIndex)])];
 
-				// The dynamic part (8 values).
+				// The dynamic part: 8 values of the pick, then the 3 of its recent picks.
 				const bool unknown = candidate.Owned == OwnedUnknown;
 				int64_t dynamicRaw[DynamicWidth];
 				dynamicRaw[0] = unknown ? 0 : Ln16(static_cast<int64_t>(candidate.Owned) + 1);
@@ -1434,6 +1529,18 @@ namespace Step4Core
 
 				dynamicRaw[6] = count > 1 ? RoundDivide(cheaper * One, count - 1) : 0;
 				dynamicRaw[7] = countLog;
+
+				// prev, prevwin and hist5 (spec 24 §18.6), by the trait key of the candidate's type, which is in the table.
+				uint64_t own = 0;
+				table.KeyOfKind(kind, candidate.TypeIndex, own);
+				const bool previous = last >= 0 && recentKeyed[last] && recentKeys[last] == own;
+				int64_t shared = 0;
+				for (int r = 0; r < pick.RecentCount; ++r)
+					shared += recentKeyed[r] && recentKeys[r] == own ? 1 : 0;
+
+				dynamicRaw[PickDynamicWidth] = previous ? One : 0;
+				dynamicRaw[PickDynamicWidth + 1] = previous && sameWindow ? One : 0;
+				dynamicRaw[PickDynamicWidth + 2] = RoundDivide(shared * One, RecentPicks);
 				int32_t dynamicRow[DynamicWidth];
 				for (int c = 0; c < DynamicWidth; ++c)
 					dynamicRow[c] = Standardize(dynamicRaw[c], model.DynamicColumns[static_cast<size_t>(c)]);

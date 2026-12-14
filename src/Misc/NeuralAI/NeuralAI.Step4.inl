@@ -51,7 +51,9 @@ namespace
 
 	// The stamps of the DLLs whose recorded inputs, candidate notes, condition bits and type table mean the same as
 	// this DLL's: a model trained on their records may answer here. Any change to one of those must take stamps out of
-	// this list (spec 26 §7.2).
+	// this list (spec 26 §7.2). The recent-pick columns (spec 24 §18) are built from the stored picks that these stamps
+	// already write, so they remove no stamp; a DLL that changes when or which picks are stored, or their final type or
+	// frame, must remove stamps too.
 	const char* const Step4DataStamps[] = { "5ddf7c692" };
 
 	constexpr const char* Step4RefusalNames[] = { "none", "no path", "file unreadable or over 4 MiB", "file hash",
@@ -215,6 +217,8 @@ namespace
 		// The vehicle candidates of the pass in progress: type, restores the income, answers a ferry demand.
 		bool NoteTraits { false };
 		std::vector<std::tuple<int, bool, bool>> Traits;
+		// A test match (PHOBOS_SHADOW_TEST=1) logs the recent picks that each answer read.
+		bool LogRecent { false };
 	};
 
 	// Kept after the end of the match, for the last telemetry. A new scenario replaces it.
@@ -535,6 +539,11 @@ namespace
 		view.Frame = record.Frame;
 		view.Candidates = list.data();
 		view.Count = static_cast<int>(candidates.size());
+		// The house's earlier stored picks of the queue (spec 24 §18.6). This pick is not stored yet, and no earlier pick
+		// can still be stored: it is no longer published.
+		auto const& recent = Shadow->Houses[house].Queues[queue];
+		view.Recent = recent.Recent.data();
+		view.RecentCount = recent.RecentCount;
 
 		LARGE_INTEGER frequency {};
 		LARGE_INTEGER before {};
@@ -550,6 +559,23 @@ namespace
 		{
 			StopStep4(result.Error != Step4Core::ErrorNone ? result.Error : static_cast<uint8_t>(Step4Core::ErrorCandidates));
 			return;
+		}
+
+		// For the LAN test of spec 24 §18.6: the list read at each answer, to compare on both clients with E(p) computed from
+		// the stored file.
+		if (run.LogRecent)
+		{
+			char list[160] {};
+			int length = 0;
+
+			for (int r = 0; r < view.RecentCount && length >= 0 && length < static_cast<int>(sizeof(list)); ++r)
+			{
+				length += std::snprintf(list + length, sizeof(list) - static_cast<size_t>(length), " %d@%u", view.Recent[r].FinalType,
+					view.Recent[r].Frame);
+			}
+
+			Debug::Log("[NeuralAI] Step 4 recent: house %d queue %d pick %u frame %u list %d:%s\n", house, queue, record.Id,
+				record.Frame, view.RecentCount, list);
 		}
 
 		const int type = candidates[result.Index].TypeIndex;
@@ -929,6 +955,8 @@ namespace
 		}
 
 		run->Seed = Shadow->Head.Seed;
+		char testText[4] {};
+		run->LogRecent = GetEnvironmentVariableA("PHOBOS_SHADOW_TEST", testText, sizeof(testText)) == 1 && testText[0] == '1';
 
 		for (size_t house = 0; house < ShadowHouses; ++house)
 		{
