@@ -1070,6 +1070,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		UpdateRepairTrips(pHouse);
 		// Seated fighting vehicles fill before the wave dispatch reads who is free.
 		UpdatePassengerFill(pHouse);
+		// Where our vehicles stand disproves places the path finder was said not to reach.
+		NotePathReachedSquares(pHouse);
 		TraceParkedFerries(pHouse->ArrayIndex, "army ledger, repair trips and passenger fill");
 		NeuralAI::ExecuteTacticalAndSpecOpsMicro(pHouse, scores);
 		TraceParkedFerries(pHouse->ArrayIndex, "tactical micro");

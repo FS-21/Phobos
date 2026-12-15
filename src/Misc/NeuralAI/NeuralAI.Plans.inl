@@ -2161,9 +2161,12 @@ namespace
 				IssueMoveOrder(pUnit, pRally, 6.0);
 		};
 
-		auto const isNearHome = [&home](UnitClass* pUnit)
+		// How far home reaches for the group at hand: farther for a big ground group (CapitalHomeGrowCells).
+		double homeCells = CapitalHomeCells;
+
+		auto const isNearHome = [&home, &homeCells](UnitClass* pUnit)
 		{
-			return pUnit->GetMapCoords().DistanceFrom(home) <= CapitalHomeCells;
+			return pUnit->GetMapCoords().DistanceFrom(home) <= homeCells;
 		};
 
 		auto const isReady = [&isNearHome](UnitClass* pUnit)
@@ -2217,6 +2220,68 @@ namespace
 			auto& units = pool[static_cast<size_t>(domain)];
 			std::sort(units.begin(), units.end(), [](UnitClass* a, UnitClass* b) { return a->UniqueID < b->UniqueID; });
 			std::erase_if(group.Few, [&group](DWORD uid) { return !group.Members.contains(uid); });
+			homeCells = domain == 0 ? CapitalHomeCells + CapitalHomeGrowCells * std::sqrt(static_cast<double>(units.size())) : CapitalHomeCells;
+
+			// The free cells the ground group gathers on (CapitalGather*), found ring by ring as they are
+			// taken: legal land of the rally point's ground with no building, unit or war factory door on it,
+			// off bridges, passage mouths and narrow passages, within home.
+			std::vector<CellStruct> gatherCells;
+			size_t gatherNext = 0;
+			int gatherRing = CapitalGatherMinRing - CapitalGatherStepCells;
+			const int gatherZone = MapClass::Instance.GetMovementZoneType(home, MovementZone::Normal, false);
+
+			auto const nextGatherCell = [&]() -> CellClass*
+			{
+				const double edge = homeCells - CapitalGatherEdgeCells;
+
+				while (gatherNext >= gatherCells.size() && gatherRing + CapitalGatherStepCells <= static_cast<int>(edge))
+				{
+					gatherRing += CapitalGatherStepCells;
+					NeuralWaitAsker asker {};
+					asker.Zone = gatherZone;
+					uint32_t rules = WaitLegal | WaitLand | WaitNoBuilding | WaitClearOfUnits | WaitOffDeck | WaitOffMouth | WaitOffNarrow;
+
+					if (IsGroundZone(gatherZone))
+						rules |= WaitZone;
+
+					for (int dy = -gatherRing; dy <= gatherRing; dy += CapitalGatherStepCells)
+					{
+						for (int dx = -gatherRing; dx <= gatherRing; dx += CapitalGatherStepCells)
+						{
+							if (std::max(std::abs(dx), std::abs(dy)) != gatherRing)
+								continue;
+
+							const CellStruct cell { static_cast<short>(home.X + dx), static_cast<short>(home.Y + dy) };
+
+							if (cell.DistanceFrom(home) <= edge && IsWaitCellAllowed(cell, asker, rules))
+								gatherCells.push_back(cell);
+						}
+					}
+				}
+
+				return gatherNext < gatherCells.size() ? MapClass::Instance.TryGetCellAt(gatherCells[gatherNext++]) : nullptr;
+			};
+
+			// A held ground unit doing nothing goes to a gather cell unless it already stands within home off
+			// a war factory door; with no gather cell left, as before.
+			auto const gatherOnGround = [&](UnitClass* pUnit)
+			{
+				macro.CapitalHeld.insert(pUnit->UniqueID);
+
+				if (!isIdle(pUnit))
+					return;
+
+				const CellStruct at = pUnit->GetMapCoords();
+				const double fromHome = at.DistanceFrom(home);
+
+				if (fromHome <= homeCells - CapitalGatherEdgeCells && !IsFactoryDoorCell(at))
+					return;
+
+				if (auto const pCell = nextGatherCell())
+					IssueMoveOrder(pUnit, pCell, 1.5);
+				else if (fromHome > 8.0)
+					IssueMoveOrder(pUnit, pRally, 6.0);
+			};
 
 			// The list of those let go outlives a plan, a transport or a repair trip that takes one of them
 			// meanwhile: only the dead leave it.
@@ -2330,6 +2395,7 @@ namespace
 			if (!group.Members.empty() && (attackers.empty() || value * 100 < group.StartValue * 40))
 			{
 				group.Members.clear();
+				group.LaunchFrame = -1;
 				group.Few.clear();
 				CountDecision(NeuralDecision::CapitalGroupRetreat, pHouse->ArrayIndex);
 
@@ -2672,7 +2738,10 @@ namespace
 				group.StartValue = static_cast<int>(static_cast<long long>(group.StartValue) * valueLeft / value);
 
 			if (attackers.empty())
+			{
 				group.Members.clear();
+				group.LaunchFrame = -1;
+			}
 
 			// Fewer than the least number out with a building to go for hold no other group back, nor do
 			// those that set out with too few, however many. Airships do, even a single one, as before.
@@ -2682,13 +2751,16 @@ namespace
 					return group.Members[pUnit->UniqueID] != 0 && !group.Few.contains(pUnit->UniqueID);
 				}));
 			const bool isOut = unitsOut >= (domain == 1 ? 1 : need);
+			// A ground group out holds no new one back once it set out CapitalOutHoldFrames ago.
+			const int outFrames = group.LaunchFrame >= 0 && now >= group.LaunchFrame ? now - group.LaunchFrame : 0;
+			const bool outHolds = isOut && (domain != 0 || group.LaunchFrame < 0 || outFrames < CapitalOutHoldFrames);
 			int heldAgain = 0;
 
 			for (auto const pUnit : rest)
 			{
 				if (group.LetGo.contains(pUnit->UniqueID))
 				{
-					if (isOut || !isReady(pUnit) || outlookOf(pUnit) != CapitalOutlook::SetsOut)
+					if (outHolds || !isReady(pUnit) || outlookOf(pUnit) != CapitalOutlook::SetsOut)
 						continue;
 
 					group.LetGo.erase(pUnit->UniqueID);
@@ -2699,12 +2771,14 @@ namespace
 				others.push_back(pUnit);
 			}
 
-			// Launch a new group from the units gathered at the rally point.
-			if (!isOut)
-			{
-				std::vector<UnitClass*> ready;
-				std::copy_if(others.begin(), others.end(), std::back_inserter(ready), isReady);
+			// Launch a new group from the units gathered at the rally point. On the ground it sets out with one
+			// out too when CapitalManyReadyNeeds times the least number are ready.
+			std::vector<UnitClass*> ready;
+			std::copy_if(others.begin(), others.end(), std::back_inserter(ready), isReady);
+			const bool manyReady = domain == 0 && ready.size() >= CapitalManyReadyNeeds * need;
 
+			if (!outHolds || manyReady)
+			{
 				if (ready.size() >= need)
 				{
 					const bool waitOver = group.ShoreWaitSince >= 0 && now - group.ShoreWaitSince >= CapitalShoreWaitFrames;
@@ -2733,6 +2807,16 @@ namespace
 						for (auto const pUnit : attackers)
 							group.StartValue += kindFor(pUnit).Value;
 
+						// TEMP diagnostic: a ground group that sets out while another is out.
+						if (isOut && MayLogShoreFire())
+						{
+							Debug::Log("[NeuralAI] House %d capital units (TEMP): ground group sets out with %d of %d ready while %d are out, "
+								"the last group %d frames ago, home %.1f cells, frame %d.\n", pHouse->ArrayIndex,
+								static_cast<int>(ready.size() - staying.size()), static_cast<int>(ready.size()), static_cast<int>(unitsOut),
+								outFrames, homeCells, now);
+						}
+
+						group.LaunchFrame = now;
 						CountDecision(NeuralDecision::CapitalGroupLaunched, pHouse->ArrayIndex);
 					}
 				}
@@ -2832,6 +2916,9 @@ namespace
 						std::erase(others, pUnit);
 					}
 
+					if (group.LaunchFrame < 0)
+						group.LaunchFrame = now;
+
 					CountDecision(NeuralDecision::CapitalGroupLaunched, pHouse->ArrayIndex);
 				}
 			}
@@ -2866,7 +2953,10 @@ namespace
 				}
 				else
 				{
-					gather(pUnit);
+					if (domain == 0)
+						gatherOnGround(pUnit);
+					else
+						gather(pUnit);
 				}
 			}
 

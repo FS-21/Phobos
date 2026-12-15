@@ -5348,19 +5348,61 @@ namespace
 	constexpr int PathDeadGoalFails = 60;
 	constexpr int PathDeadGoalWindowFrames = 900;
 	constexpr int PathDeadGoalFrames = 2700;
+	// A square is no place the path finder does not reach while a ground vehicle of the house that came
+	// on its own wheels stood within PathDeadReachCells of it in the last PathDeadGoalFrames, unless the
+	// search over the zones failed to it in that time (a fallen bridge): failed cell searches of a big
+	// wave sent from afar marked squares its units stood in (user, 2026-12-15: «A2+B1+C1+C2», match
+	// #45804 on Tetrad Bloodshed, where the whole army then waited for a ride on its own ground).
+	// PathDeadReachLogLines: the TEMP lines a match of the marks so refused.
+	constexpr int PathDeadReachCells = 4;
+	constexpr int PathDeadReachLogLines = 200;
 
 	struct NeuralPathDeadGoal
 	{
 		int Fails { 0 };
 		int WindowStart { 0 };
 		int DeadUntil { -1 };
+		// The last failure of the search over the zones counted here, and the window whose refused mark was
+		// written (PathDeadReachLogLines).
+		int LastHierarchical { -100000 };
+		int ReachLogWindow { -1 };
 	};
 
 	std::unordered_map<int, NeuralPathDeadGoal> PathDeadGoals;
 
+	// Where a ground vehicle of ours that came on its own wheels last stood (NotePathReachedSquares): the
+	// frame, per square within PathDeadReachCells of it, and its type.
+	struct NeuralPathReach
+	{
+		int Frame { -100000 };
+		const TechnoTypeClass* Type { nullptr };
+	};
+
+	std::unordered_map<int, NeuralPathReach> PathReachedSquares;
+	// Vehicles of ours that rode a transport or a carryall this match, and the last frame each one was a
+	// member of a transport operation: where they stand proves no path.
+	std::unordered_set<DWORD> PathCarriedUnits;
+	std::unordered_map<DWORD, int> PathOpMemberFrames;
+
 	int PathDeadGoalKey(int houseIndex, const CellStruct& cell)
 	{
 		return (houseIndex << 20) | ((cell.X / PathDeadGoalGridCells) << 10) | (cell.Y / PathDeadGoalGridCells);
+	}
+
+	// The vehicle of ours that disproves the mark of this square (PathDeadReachCells), null when none.
+	const NeuralPathReach* PathDeadGoalReach(int key, const NeuralPathDeadGoal& goal)
+	{
+		const int now = Unsorted::CurrentFrame;
+
+		if (now >= goal.LastHierarchical && now - goal.LastHierarchical < PathDeadGoalFrames)
+			return nullptr;
+
+		auto const it = PathReachedSquares.find(key);
+
+		if (it == PathReachedSquares.end() || now < it->second.Frame || now - it->second.Frame >= PathDeadGoalFrames)
+			return nullptr;
+
+		return &it->second;
 	}
 
 	void ResetPathBackoffsForMatch()
@@ -5371,6 +5413,9 @@ namespace
 		PathBackoffSerial = NeuralMatchSerial;
 		PathBackoffs.clear();
 		PathDeadGoals.clear();
+		PathReachedSquares.clear();
+		PathCarriedUnits.clear();
+		PathOpMemberFrames.clear();
 		BuildingPathFails.clear();
 		PocketFails.clear();
 	}
@@ -5423,13 +5468,17 @@ namespace
 		}
 	}
 
-	void NotePathDeadGoal(int houseIndex, const CellStruct& from, const CellStruct& to)
+	void NotePathDeadGoal(int houseIndex, const CellStruct& from, const CellStruct& to, bool hierarchical)
 	{
 		if (houseIndex < 0 || from.DistanceFrom(to) < PathDeadGoalFarCells)
 			return;
 
 		const int now = Unsorted::CurrentFrame;
-		auto& goal = PathDeadGoals[PathDeadGoalKey(houseIndex, to)];
+		const int key = PathDeadGoalKey(houseIndex, to);
+		auto& goal = PathDeadGoals[key];
+
+		if (hierarchical)
+			goal.LastHierarchical = now;
 
 		if (now - goal.WindowStart > PathDeadGoalWindowFrames)
 		{
@@ -5440,6 +5489,30 @@ namespace
 		if (++goal.Fails < PathDeadGoalFails)
 			return;
 
+		// A vehicle of ours stood there lately: the square is not marked.
+		if (auto const pReach = PathDeadGoalReach(key, goal))
+		{
+			static int logSerial = -1;
+			static int logLines = 0;
+
+			if (logSerial != NeuralMatchSerial)
+			{
+				logSerial = NeuralMatchSerial;
+				logLines = 0;
+			}
+
+			if (goal.ReachLogWindow != goal.WindowStart && logLines < PathDeadReachLogLines)
+			{
+				++logLines;
+				goal.ReachLogWindow = goal.WindowStart;
+				Debug::Log("[NeuralAI] House %d path dead goal refused (TEMP): %d searches from afar failed to the square of (%d,%d) in %d frames, "
+					"but our %s stood within %d cells of it %d frames ago, frame %d.\n", houseIndex, goal.Fails, to.X, to.Y,
+					now - goal.WindowStart, pReach->Type ? pReach->Type->ID : "?", PathDeadReachCells, now - pReach->Frame, now);
+			}
+
+			return;
+		}
+
 		if (now >= goal.DeadUntil)
 		{
 			Debug::Log("[NeuralAI] House %d path dead goal: %d searches from afar failed to the square of (%d,%d) in %d frames, frame %d.\n",
@@ -5449,7 +5522,8 @@ namespace
 		goal.DeadUntil = now + PathDeadGoalFrames;
 	}
 
-	// Is this cell in or next to a square the house's units do not find a path to?
+	// Is this cell in or next to a square the house's units do not find a path to? A mark a vehicle of ours
+	// disproved since (PathDeadGoalReach) counts no more.
 	bool IsPathDeadGoal(const HouseClass* pHouse, const CellStruct& cell)
 	{
 		if (!pHouse || PathDeadGoals.empty() || PathBackoffSerial != NeuralMatchSerial)
@@ -5464,9 +5538,10 @@ namespace
 				if (beside.X < 0 || beside.Y < 0)
 					continue;
 
-				auto const it = PathDeadGoals.find(PathDeadGoalKey(pHouse->ArrayIndex, beside));
+				const int key = PathDeadGoalKey(pHouse->ArrayIndex, beside);
+				auto const it = PathDeadGoals.find(key);
 
-				if (it != PathDeadGoals.end() && Unsorted::CurrentFrame < it->second.DeadUntil)
+				if (it != PathDeadGoals.end() && Unsorted::CurrentFrame < it->second.DeadUntil && !PathDeadGoalReach(key, it->second))
 					return true;
 			}
 		}
@@ -5488,11 +5563,104 @@ namespace
 			const CellStruct centre { static_cast<short>(((key >> 10) & 0x3FF) * PathDeadGoalGridCells + PathDeadGoalGridCells / 2),
 				static_cast<short>((key & 0x3FF) * PathDeadGoalGridCells + PathDeadGoalGridCells / 2) };
 
-			if (centre.DistanceFrom(cell) <= cells)
+			if (centre.DistanceFrom(cell) <= cells && !PathDeadGoalReach(key, goal))
 				return true;
 		}
 
 		return false;
+	}
+
+	// Ground vehicles that move on land only and on their own wheels: no ship, hovercraft, amphibian,
+	// digger, jumpjet or teleporter, whose way there is no way for the rest.
+	bool ProvesGroundReach(const UnitTypeClass* pType)
+	{
+		if (!pType || pType->Naval || pType->JumpJet || pType->Teleporter || pType->BalloonHover)
+			return false;
+
+		switch (pType->MovementZone)
+		{
+		case MovementZone::Normal:
+		case MovementZone::Crusher:
+		case MovementZone::Destroyer:
+		case MovementZone::CrusherAll:
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	// Every 90 frames, the squares where ground vehicles of the house stand that came there on their own
+	// wheels (PathDeadReachCells): none that rode a transport or a carryall this match, nor one that was a
+	// member of a transport operation in the last PathDeadGoalFrames.
+	void NotePathReachedSquares(HouseClass* pHouse)
+	{
+		if (!pHouse || !IsAITickWindow(90, 15))
+			return;
+
+		ResetPathBackoffsForMatch();
+		const int now = Unsorted::CurrentFrame;
+		const int houseIndex = pHouse->ArrayIndex;
+
+		if (PathOpMemberFrames.size() > 4096)
+		{
+			std::erase_if(PathOpMemberFrames, [now](const auto& entry)
+				{ return now < entry.second || now - entry.second >= PathDeadGoalFrames; });
+		}
+
+		if (PathReachedSquares.size() > 16384)
+		{
+			std::erase_if(PathReachedSquares, [now](const auto& entry)
+				{ return now < entry.second.Frame || now - entry.second.Frame >= PathDeadGoalFrames; });
+		}
+
+		for (auto const pUnit : UnitClass::Array)
+		{
+			if (!pUnit || pUnit->Owner != pHouse || !pUnit->IsAlive || !pUnit->Type)
+				continue;
+
+			const DWORD uid = pUnit->UniqueID;
+
+			if (pUnit->Transporter || (!pUnit->InLimbo && pUnit->IsInAir()))
+			{
+				PathCarriedUnits.insert(uid);
+				continue;
+			}
+
+			if (pUnit->InLimbo || !ProvesGroundReach(pUnit->Type))
+				continue;
+
+			if (IsInTransportOp(pHouse, uid))
+			{
+				PathOpMemberFrames[uid] = now;
+				continue;
+			}
+
+			if (PathCarriedUnits.contains(uid))
+				continue;
+
+			if (auto const it = PathOpMemberFrames.find(uid); it != PathOpMemberFrames.end() && now >= it->second
+				&& now - it->second < PathDeadGoalFrames)
+			{
+				continue;
+			}
+
+			const CellStruct at = pUnit->GetMapCoords();
+
+			for (int dy = -PathDeadReachCells; dy <= PathDeadReachCells; dy += PathDeadReachCells)
+			{
+				for (int dx = -PathDeadReachCells; dx <= PathDeadReachCells; dx += PathDeadReachCells)
+				{
+					const CellStruct nearCell { static_cast<short>(at.X + dx), static_cast<short>(at.Y + dy) };
+
+					if (nearCell.X < 0 || nearCell.Y < 0)
+						continue;
+
+					auto& reach = PathReachedSquares[PathDeadGoalKey(houseIndex, nearCell)];
+					reach.Frame = now;
+					reach.Type = pUnit->Type;
+				}
+			}
+		}
 	}
 }
 
@@ -5539,7 +5707,7 @@ void NeuralAI::OnHierarchicalPathFailure(FootClass* pFoot, const CellStruct& fro
 		return;
 
 	last = now;
-	NotePathDeadGoal(pFoot->Owner->ArrayIndex, from, to);
+	NotePathDeadGoal(pFoot->Owner->ArrayIndex, from, to, true);
 }
 
 void NeuralAI::OnPathFailure(FootClass* pFoot, const CellStruct& from, const CellStruct& to)
@@ -5575,7 +5743,7 @@ void NeuralAI::OnPathFailure(FootClass* pFoot, const CellStruct& from, const Cel
 			backoff.Fails++;
 			backoff.LastFailFrame = now;
 			backoff.Goal = to;
-			NotePathDeadGoal(pFoot->Owner->ArrayIndex, from, to);
+			NotePathDeadGoal(pFoot->Owner->ArrayIndex, from, to, false);
 
 			if (backoff.Fails >= PathBackoffFails)
 			{
