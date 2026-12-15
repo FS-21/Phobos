@@ -12391,6 +12391,25 @@ namespace
 				}
 				else if (plan.AuxBaseline == 1)
 				{
+					// TEMP (user, 2026-12-15, «Sí, los dos»): the first time a transport told to unload at the door (AtDoor) stands
+					// more than 3 cells from the target again with engineers aboard, what the engine left it doing and what it does
+					// now, once a plan.
+					auto const logDoorPush = [&](double cells, const char* action)
+					{
+						if (!plan.AtDoor || plan.DoorPushLogged || cells <= 3.0)
+							return;
+
+						plan.DoorPushLogged = true;
+
+						if (canLogEngineerAssault())
+						{
+							Debug::Log("[NeuralAI] House %d TEMP engineer assault off the door: %s %d cells from %s at (%d,%d), mission %d, queued %d, "
+								"%d of %d engineers aboard, it %s, frame %d.\n", houseIdx, pTransport->GetTechnoType()->ID, static_cast<int>(cells),
+								pTarget->Type->ID, pTarget->GetMapCoords().X, pTarget->GetMapCoords().Y, static_cast<int>(pTransport->CurrentMission),
+								static_cast<int>(pTransport->QueuedMission), planAboard, static_cast<int>(engineers.size()), action, Unsorted::CurrentFrame);
+						}
+					};
+
 					if (pTransport->Passengers.NumPassengers == 0)
 					{
 						plan.AuxBaseline = 2;
@@ -12408,9 +12427,16 @@ namespace
 						if (auto const pWaitCell = MapClass::Instance.TryGetCellAt(backFree ? back : approach))
 							IssueMoveOrder(pTransport, pWaitCell, 1.5);
 					}
-					else if (pTransport->GetMapCoords().DistanceFrom(pTarget->GetMapCoords()) <= 3.0
-						|| pTransport->GetHealthPercentage() < 0.3)
+					// Once told to unload at the door (AtDoor), the transport unloads where it stands within
+					// EngineerAssaultCommitCells of the target: a move back to the target cancelled the unload.
+					else if (const double doorCells = pTransport->GetMapCoords().DistanceFrom(pTarget->GetMapCoords());
+						doorCells <= 3.0 || pTransport->GetHealthPercentage() < 0.3 || (plan.AtDoor && doorCells <= EngineerAssaultCommitCells))
 					{
+						if (doorCells <= 3.0)
+							plan.AtDoor = true;
+
+						logDoorPush(doorCells, "unloads where it stands");
+
 						if (pTransport->CurrentMission != Mission::Unload)
 							pTransport->QueueMission(Mission::Unload, true);
 
@@ -12433,16 +12459,16 @@ namespace
 					}
 					else
 					{
-						// Still more than EngineerAssaultCommitCells away, the transport looks again at what guards the
-						// target, defenses first seen on the way included, and turns back home with the engineers when
-						// the target is guarded (EngineerAssaultGuardCells, EngineerAssaultDefenseMarginCells) or more
-						// than 2 known defenses stand within 8 cells of it (the start's test).
+						// Still more than EngineerAssaultCommitCells away and never at the door (AtDoor), the transport looks
+						// again at what guards the target, defenses first seen on the way included, and turns back home with
+						// the engineers when the target is guarded (EngineerAssaultGuardCells, EngineerAssaultDefenseMarginCells)
+						// or more than 2 known defenses stand within 8 cells of it (the start's test).
 						const double targetCells = pTransport->GetMapCoords().DistanceFrom(pTarget->GetMapCoords());
 						EngineerAssaultGuardReading guard {};
 						int defenses = 0;
 						bool turnBack = false;
 
-						if (targetCells > EngineerAssaultCommitCells)
+						if (targetCells > EngineerAssaultCommitCells && !plan.AtDoor)
 						{
 							guard = ReadEngineerAssaultGuard(pHouse, pTarget, pTransport, homeZone);
 							defenses = CountKnownEnemyDefensesNear(pHouse, pTarget->GetMapCoords(), 8.0, false);
@@ -12471,9 +12497,15 @@ namespace
 									homeCells, until, Unsorted::CurrentFrame);
 							}
 						}
+						// One pushed off the door drives back to the target only when it is not unloading.
+						else if (!plan.AtDoor || (pTransport->CurrentMission != Mission::Unload && pTransport->QueuedMission != Mission::Unload))
+						{
+							logDoorPush(targetCells, "drives back to the target");
+							IssueMoveOrder(pTransport, pTarget->GetCell(), 1.5);
+						}
 						else
 						{
-							IssueMoveOrder(pTransport, pTarget->GetCell(), 1.5);
+							logDoorPush(targetCells, "keeps unloading");
 						}
 					}
 				}
@@ -12513,8 +12545,14 @@ namespace
 					}
 					else if (auto const pInf = abstract_cast<InfantryClass*>(pFoot))
 					{
-						if (pInf->Type && pInf->Type->Engineer && isFreeForPlan(pInf) && ObjectZone(pInf, MovementZone::Normal) == homeZone)
+						// Not one a SpecOps capture holds (IsSpecOpsEngineerBusy; user, 2026-12-15, «Yes, prepare both fixes»: up to
+						// 31 of the 104 assaults of joint 13 and 26 of the 119 of joint 15 took an engineer SpecOps had sent, most
+						// still on guard in that tick, and the escorts of the capture went on alone).
+						if (pInf->Type && pInf->Type->Engineer && isFreeForPlan(pInf) && !IsSpecOpsEngineerBusy(pHouse, pInf->UniqueID)
+							&& ObjectZone(pInf, MovementZone::Normal) == homeZone)
+						{
 							freeEngineers.push_back(pInf);
+						}
 					}
 				}
 
