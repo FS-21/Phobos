@@ -9,6 +9,7 @@ namespace
 	bool AdvancePlanSpyInfiltration(HouseClass* pHouse, InfantryClass* pSpy, BuildingClass* pTarget);
 	bool PlanSafeGroundRoute(HouseClass* pHouse, FootClass* pLead, const CellStruct& goal, std::vector<CellStruct>& waypoints,
 		int& danger, int& straightDanger);
+	int OwnArmedValueNear(HouseClass* pHouse, const CellStruct& cell, int radius);
 
 	bool IsPlanMember(HouseClass* pHouse, DWORD uid)
 	{
@@ -556,6 +557,82 @@ namespace
 		}
 
 		return count;
+	}
+
+	// What guards an Engineer Assault target (EngineerAssaultGuardCells, EngineerAssaultDefenseMarginCells): the armed
+	// enemy units this house knows around it against our armed units there (the plan's own transport does not cover
+	// itself), and the cells next to it, legal and on the given land, out of the range of every known enemy defense.
+	struct EngineerAssaultGuardReading
+	{
+		int Guard { 0 };
+		int Cover { 0 };
+		int Sides { 0 };
+		int OutOfReach { 0 };
+		bool ByUnits { false };
+		bool ByDefenses { false };
+	};
+
+	EngineerAssaultGuardReading ReadEngineerAssaultGuard(HouseClass* pHouse, BuildingClass* pTarget, FootClass* pTransport, int zone)
+	{
+		EngineerAssaultGuardReading reading {};
+		const CellStruct corner = pTarget->GetMapCoords();
+		reading.Guard = VisibleEnemyThreatNear(pHouse, corner, EngineerAssaultGuardCells);
+		reading.Cover = OwnArmedValueNear(pHouse, corner, EngineerAssaultGuardCells);
+
+		if (pTransport)
+		{
+			const CellStruct at = pTransport->GetMapCoords();
+			auto const pType = pTransport->GetTechnoType();
+
+			if (std::max(std::abs(at.X - corner.X), std::abs(at.Y - corner.Y)) <= EngineerAssaultGuardCells && GroundRangeOf(pType) > 0)
+				reading.Cover -= GetCombatValueOfType(pType, false);
+		}
+
+		reading.ByUnits = reading.Guard > 0 && reading.Guard > reading.Cover;
+
+		const int width = pTarget->Type->GetFoundationWidth();
+		const int height = pTarget->Type->GetFoundationHeight(false);
+		const int margin = EngineerAssaultDefenseMarginCells * Unsorted::LeptonsPerCell;
+
+		// The known defenses that may reach a cell next to the target, with their range.
+		std::vector<std::pair<CellStruct, int>> defenses;
+
+		for (auto const& info : GetKnownEnemyBuildingCache(pHouse).Entries)
+		{
+			if (!info.IsDefense)
+				continue;
+
+			const int range = GroundRangeOf(info.Building->Type);
+
+			if (range > 0 && info.Coords.DistanceFrom(corner) * Unsorted::LeptonsPerCell <= range + margin + (width + height + 2) * Unsorted::LeptonsPerCell)
+				defenses.emplace_back(info.Coords, range);
+		}
+
+		for (int dy = -1; dy <= height; ++dy)
+		{
+			for (int dx = -1; dx <= width; ++dx)
+			{
+				if (dx >= 0 && dx < width && dy >= 0 && dy < height)
+					continue;
+
+				const CellStruct cell { static_cast<short>(corner.X + dx), static_cast<short>(corner.Y + dy) };
+
+				if (!MapClass::Instance.CoordinatesLegal(cell) || MapClass::Instance.GetMovementZoneType(cell, MovementZone::Normal, false) != zone)
+					continue;
+
+				reading.Sides++;
+
+				const bool reached = std::any_of(defenses.begin(), defenses.end(), [&cell, margin](auto const& defense)
+					{ return defense.first.DistanceFrom(cell) * Unsorted::LeptonsPerCell <= defense.second + margin; });
+
+				if (!reached)
+					reading.OutOfReach++;
+			}
+		}
+
+		reading.ByDefenses = reading.Sides > 0 && reading.OutOfReach == 0;
+
+		return reading;
 	}
 
 	// Should a loaded carrier on its way to pDrop turn back home? Yes when it is badly damaged
@@ -11728,7 +11805,8 @@ namespace
 		// ---------------------------------------------------------------- Plan 24: Engineer Assault
 		// An armored ground transport carries engineers to a capturable valuable enemy building
 		// (one-engineer capture, or already damaged down to the capture level) and unloads them
-		// next to it. Members[0] = transport. AuxBaseline = phase (0 boarding, 1 driving, 2 out).
+		// next to it. Members[0] = transport. AuxBaseline = phase (0 boarding, 1 driving, 2 out, 3 letting them out
+		// after a failed end, 4 back home from a guarded target).
 		// The transport and the engineer are the free ones nearest each other, however far apart, with the free
 		// engineers near that one (EngineerAssaultCrewCells); it drives off once the engineers of the plan are
 		// aboard (EngineerAssaultCrewWaitFrames after the first at most), and no other soldier boards it.
@@ -11762,6 +11840,31 @@ namespace
 				const int dy = a->GetMapCoords().Y - b->GetMapCoords().Y;
 
 				return dx * dx + dy * dy;
+			};
+
+			// A target turned back from, and the targets around it, are not chosen for a while
+			// (EngineerAssaultTurnBack*): the frame until which.
+			auto const blockAssaultTarget = [&](BuildingClass* pBld) -> int
+			{
+				auto& blocks = macro.EngineerAssaultBlocks;
+				auto it = std::find_if(blocks.begin(), blocks.end(), [pBld](auto const& block) { return block.TargetID == pBld->UniqueID; });
+
+				if (it == blocks.end())
+				{
+					blocks.push_back({ pBld->UniqueID, pBld->GetMapCoords(), 0, 0 });
+					it = blocks.end() - 1;
+				}
+
+				it->Turns++;
+				it->Until = Unsorted::CurrentFrame + EngineerAssaultTurnBackBlockFrames * std::min(it->Turns, 3);
+
+				return it->Until;
+			};
+
+			auto const assaultTargetBlocked = [&](const CellStruct& cell)
+			{
+				return std::any_of(macro.EngineerAssaultBlocks.begin(), macro.EngineerAssaultBlocks.end(), [&cell](auto const& block)
+					{ return Unsorted::CurrentFrame < block.Until && block.Cell.DistanceFrom(cell) <= EngineerAssaultBlockNeighbourCells; });
 			};
 
 			if (plan.Active)
@@ -11909,7 +12012,7 @@ namespace
 					return true;
 				};
 
-				if (pTarget && pTarget->Owner != pHouse && plan.Cells.size() >= 2 && plan.AuxBaseline != 3)
+				if (pTarget && pTarget->Owner != pHouse && plan.Cells.size() >= 2 && plan.AuxBaseline < 3)
 				{
 					// The piece is down: a fresh reading says whether the way is open or the next piece.
 					if (!IsWallPieceAt(plan.Cells[0]))
@@ -11985,6 +12088,23 @@ namespace
 					{
 						plan.Neutral = plan.Neutral && lostNobody();
 						finishPlan(NeuralPlanId::EngineerAssault, false, true, plan.UnloadEndRule);
+					}
+				}
+				else if (plan.AuxBaseline == 4)
+				{
+					// Back home from a guarded target with the engineers aboard: within EngineerAssaultHomeCells of home, or
+					// when the time is up, they get out (failAssault) and the plan ends, with no fault while it lost nobody.
+					// Nothing at the target interrupts the way back.
+					if (pTransport && planAboard > 0 && Unsorted::CurrentFrame < plan.Deadline
+						&& pTransport->GetMapCoords().DistanceFrom(homeCell) > EngineerAssaultHomeCells)
+					{
+						if (auto const pHome = MapClass::Instance.TryGetCellAt(homeCell))
+							IssueMoveOrder(pTransport, pHome, 4.0);
+					}
+					else
+					{
+						plan.Neutral = lostNobody();
+						failAssault("turned back", plan.UnloadEndRule);
 					}
 				}
 				else if (!pTarget)
@@ -12203,10 +12323,68 @@ namespace
 					{
 						if (pTransport->CurrentMission != Mission::Unload)
 							pTransport->QueueMission(Mission::Unload, true);
+
+						// TEMP (user, 2026-12-15, «G con G4»): what guards the target as the engineers get out, once a plan.
+						if (!plan.UnloadLogged)
+						{
+							plan.UnloadLogged = true;
+
+							if (canLogEngineerAssault())
+							{
+								const EngineerAssaultGuardReading guard = ReadEngineerAssaultGuard(pHouse, pTarget, pTransport, homeZone);
+								Debug::Log("[NeuralAI] House %d TEMP engineer assault unloads: %s %d cells from %s at (%d,%d), health %d%%, guard %d "
+									"against cover %d, %d of %d cells next to it out of defense reach, %d known defenses within 8, frame %d.\n", houseIdx,
+									pTransport->GetTechnoType()->ID, static_cast<int>(pTransport->GetMapCoords().DistanceFrom(pTarget->GetMapCoords())),
+									pTarget->Type->ID, pTarget->GetMapCoords().X, pTarget->GetMapCoords().Y,
+									static_cast<int>(pTransport->GetHealthPercentage() * 100.0), guard.Guard, guard.Cover, guard.OutOfReach, guard.Sides,
+									CountKnownEnemyDefensesNear(pHouse, pTarget->GetMapCoords(), 8.0, false), Unsorted::CurrentFrame);
+							}
+						}
 					}
 					else
 					{
-						IssueMoveOrder(pTransport, pTarget->GetCell(), 1.5);
+						// Still more than EngineerAssaultCommitCells away, the transport looks again at what guards the
+						// target, defenses first seen on the way included, and turns back home with the engineers when
+						// the target is guarded (EngineerAssaultGuardCells, EngineerAssaultDefenseMarginCells) or more
+						// than 2 known defenses stand within 8 cells of it (the start's test).
+						const double targetCells = pTransport->GetMapCoords().DistanceFrom(pTarget->GetMapCoords());
+						EngineerAssaultGuardReading guard {};
+						int defenses = 0;
+						bool turnBack = false;
+
+						if (targetCells > EngineerAssaultCommitCells)
+						{
+							guard = ReadEngineerAssaultGuard(pHouse, pTarget, pTransport, homeZone);
+							defenses = CountKnownEnemyDefensesNear(pHouse, pTarget->GetMapCoords(), 8.0, false);
+							turnBack = guard.ByUnits || guard.ByDefenses || defenses > 2;
+						}
+
+						if (turnBack)
+						{
+							const int until = blockAssaultTarget(pTarget);
+							const int homeCells = static_cast<int>(pTransport->GetMapCoords().DistanceFrom(homeCell));
+							plan.AuxBaseline = 4;
+							plan.UnloadEndRule = __builtin_LINE();
+							plan.Deadline = Unsorted::CurrentFrame + homeCells * EngineerAssaultBoardFramesPerCellSpeed
+								/ std::max(1, pTransport->GetTechnoType()->Speed) + EngineerAssaultUnloadFrames;
+
+							if (auto const pHome = MapClass::Instance.TryGetCellAt(homeCell))
+								IssueMoveOrder(pTransport, pHome, 4.0);
+
+							if (canLogEngineerAssault())
+							{
+								Debug::Log("[NeuralAI] House %d TEMP engineer assault turns back: %s %d cells from %s at (%d,%d), guard %d against cover %d, "
+									"%d of %d cells next to it out of defense reach, %d known defenses within 8, %d of %d engineers aboard, %d cells "
+									"from home, blocked until frame %d, frame %d.\n", houseIdx, pTransport->GetTechnoType()->ID,
+									static_cast<int>(targetCells), pTarget->Type->ID, pTarget->GetMapCoords().X, pTarget->GetMapCoords().Y,
+									guard.Guard, guard.Cover, guard.OutOfReach, guard.Sides, defenses, planAboard, static_cast<int>(engineers.size()),
+									homeCells, until, Unsorted::CurrentFrame);
+							}
+						}
+						else
+						{
+							IssueMoveOrder(pTransport, pTarget->GetCell(), 1.5);
+						}
 					}
 				}
 				else
@@ -12300,6 +12478,9 @@ namespace
 				int notCapturableNow = 0;
 				int worthless = 0;
 				int defended = 0;
+				int guardedByUnits = 0;
+				int underDefenses = 0;
+				int turnedBack = 0;
 				int fit = 0;
 
 				BuildingClass* pTarget = nullptr;
@@ -12348,6 +12529,22 @@ namespace
 						if (!capturableNow || worth <= 0 || defenses > 2)
 						{
 							++(!capturableNow ? notCapturableNow : (worth <= 0 ? worthless : defended));
+							continue;
+						}
+
+						// Not a target turned back from lately, or one near it, nor a guarded one (EngineerAssaultTurnBack*,
+						// EngineerAssaultGuardCells, EngineerAssaultDefenseMarginCells).
+						if (assaultTargetBlocked(pBld->GetMapCoords()))
+						{
+							++turnedBack;
+							continue;
+						}
+
+						const EngineerAssaultGuardReading guard = ReadEngineerAssaultGuard(pHouse, pBld, pTransport, homeZone);
+
+						if (guard.ByUnits || guard.ByDefenses)
+						{
+							++(guard.ByUnits ? guardedByUnits : underDefenses);
 							continue;
 						}
 
@@ -12452,11 +12649,13 @@ namespace
 						lastFrame = whyNotNow;
 						Debug::Log("[NeuralAI] House %d TEMP engineer assault not started: %d free transports, %d free engineers, pair %d cells apart, "
 							"%d engineers; %d known enemy buildings: %d not capturable, %d claimed by our attack, %d off our ground, %d not "
-							"capturable now, %d worthless, %d defended, %d fit; target %s, %s, utility %d, %s, frame %d.\n", houseIdx,
+							"capturable now, %d worthless, %d defended, %d guarded by units, %d under defenses on every side, %d turned back "
+							"lately, %d fit; target %s, %s, utility %d, %s, frame %d.\n", houseIdx,
 							static_cast<int>(freeTransports.size()), static_cast<int>(freeEngineers.size()), pairCells,
 							static_cast<int>(engineers.size()), knownTargets, notCapturable, claimed, offGround, notCapturableNow, worthless, defended,
-							fit, pTarget ? pTarget->Type->ID : "none", noBreaker ? "walled in with no wall breaker" : "breaker not needed or found",
-							utility, tried ? "tried and refused" : "not tried", whyNotNow);
+							guardedByUnits, underDefenses, turnedBack, fit, pTarget ? pTarget->Type->ID : "none",
+							noBreaker ? "walled in with no wall breaker" : "breaker not needed or found", utility, tried ? "tried and refused" : "not tried",
+							whyNotNow);
 					}
 				}
 			}
