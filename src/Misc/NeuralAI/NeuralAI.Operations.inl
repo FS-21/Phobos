@@ -2378,6 +2378,9 @@ namespace
 	// PathDeadFerryTrips loads of the transports of the house that can carry it, those being built
 	// included (PathDeadFerryTrips): room, the size those loads take; cargo, the size of the members the
 	// operation holds already; carriers, those transports. A carryall takes the unit alone in a load.
+	// With no seat for the unit on any of them, it goes in only while the operation holds no member as
+	// large, so the operation asks the factories for a transport that takes it, which takes the smaller
+	// ones too (user, 2026-12-15: «Sí, deja entrar una»).
 	bool StrikeFerryHasRoom(HouseClass* pHouse, FootClass* pFoot, const CellStruct& landing, int& cargo, int& room, int& carriers)
 	{
 		cargo = 0;
@@ -2458,6 +2461,7 @@ namespace
 
 		room *= PathDeadFerryTrips;
 		const int footZone = OpFootGroundZone(pFoot);
+		int largestMember = 0;
 
 		for (auto const& op : GetMacroState(pHouse).TransportOps)
 		{
@@ -2465,8 +2469,14 @@ namespace
 				continue;
 
 			for (auto const& member : op.Members)
+			{
 				cargo += member.Size;
+				largestMember = std::max(largestMember, member.Size);
+			}
 		}
+
+		if (room == 0)
+			return largestMember < size;
 
 		return cargo + size <= room;
 	}
