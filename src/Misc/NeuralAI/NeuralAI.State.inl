@@ -120,6 +120,16 @@ namespace
 		int Frame { 0 };
 	};
 
+	// An Engineer Assault target turned back from (EngineerAssaultTurnBack*): how many times, and the frame until
+	// which it and the targets around it are not chosen.
+	struct NeuralEngineerAssaultBlock
+	{
+		DWORD TargetID { 0 };
+		CellStruct Cell { CellStruct::Empty };
+		int Turns { 0 };
+		int Until { 0 };
+	};
+
 	// A unit of ours lost to a killer we could not see (DetectionNeedOf): where, when, and of what kind
 	// (0 the killer stood in the dark, 1 it was cloaked or disguised, 2 a naval one under water or a ship
 	// of ours lost so).
@@ -218,8 +228,12 @@ namespace
 		int BoardingUntil { -1 };
 		int FirstAboardFrame { -1 };
 		// Engineer Assault: the rule (source line) of the failed end that waits while its transport lets the engineers
-		// of the plan out (AuxBaseline 3, EngineerAssaultUnloadFrames; -1 none).
+		// of the plan out (AuxBaseline 3, EngineerAssaultUnloadFrames; -1 none), or of the turn back from a guarded
+		// target that takes them home first (AuxBaseline 4).
 		int UnloadEndRule { -1 };
+		// Engineer Assault: the TEMP line of what guards the target as its transport lets the engineers out there was
+		// written (once a plan).
+		bool UnloadLogged { false };
 		// Rotating Raids: the frame its outgunned group began to fall back to the other one (-1 none).
 		int RegroupFrame { -1 };
 		// Rotating Raids: it ends with no target left after others destroyed its targets while it
@@ -1867,6 +1881,8 @@ namespace
 		std::unordered_map<DWORD, NeuralPlanMemberTrace> PlanMemberTraces;
 		// Targets by UniqueID where a plan's group failed (finishPlan); key access only.
 		std::unordered_map<DWORD, NeuralPlanTargetLesson> PlanTargetLessons;
+		// Engineer Assault targets turned back from (EngineerAssaultTurnBack*), in the order of the first turn back.
+		std::vector<NeuralEngineerAssaultBlock> EngineerAssaultBlocks {};
 		// The same per enemy house: the value of the last raid group that was beaten on its way to
 		// one of its buildings (raid gate of startPlan).
 		std::array<NeuralPlanTargetLesson, 32> PlanHouseLessons {};
@@ -2697,6 +2713,7 @@ namespace
 			this->DetectionLogFrame = -100000;
 			this->PlanMemberTraces.clear();
 			this->PlanTargetLessons.clear();
+			this->EngineerAssaultBlocks.clear();
 			this->PlanHouseLessons.fill(NeuralPlanTargetLesson {});
 			this->RaidLessonSteps.fill(0);
 			this->RaidLessonFrame.fill(-100000);
@@ -5142,6 +5159,22 @@ namespace
 	// farther away leave the plan and go home.
 	constexpr int EngineerAssaultOnFootCells = 8;
 	constexpr int EngineerAssaultOnFootFrames = 450;
+	// A target its owner guards (user, 2026-12-15, «G con G4»: in joint 15 a quarter of the assaults lost every engineer
+	// at the target, to the units and the defenses around it; the SpecOps capture's test and numbers). The armed enemy
+	// units this house knows within EngineerAssaultGuardCells of the target guard it when they outweigh our armed units
+	// there, and so does every cell next to it lying within a known enemy defense's range plus
+	// EngineerAssaultDefenseMarginCells. No assault starts for a guarded target. A transport that finds its target
+	// guarded, or more than 2 known defenses within 8 cells of it (the start's test), while still more than
+	// EngineerAssaultCommitCells from it turns back with the engineers aboard and lets them out within
+	// EngineerAssaultHomeCells of home; nearer, it unloads as before. A target turned back from and the
+	// targets within EngineerAssaultBlockNeighbourCells of it are not chosen for EngineerAssaultTurnBackBlockFrames times
+	// the turn backs from it (3 at most).
+	constexpr int EngineerAssaultGuardCells = 7;
+	constexpr int EngineerAssaultDefenseMarginCells = 1;
+	constexpr int EngineerAssaultCommitCells = 5;
+	constexpr int EngineerAssaultHomeCells = 10;
+	constexpr int EngineerAssaultTurnBackBlockFrames = 1800;
+	constexpr int EngineerAssaultBlockNeighbourCells = 6;
 	// TEMP (user, 2026-12-13, «Sí, las dos»: in 4 of the 13 "nobody boarded" ends of joint 13 the engineer stood 0-2
 	// cells from its transport): what an engineer of the plan and its transport do in the boarding phase while
 	// they are within EngineerAssaultMeetCells + 3 cells of each other, a line for each engineer every
