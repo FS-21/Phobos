@@ -2374,6 +2374,134 @@ namespace
 		return true;
 	}
 
+	// Whether the strike operation to this landing from the unit's own ground has room for it in
+	// PathDeadFerryTrips loads of the transports of the house that can carry it, those being built
+	// included (PathDeadFerryTrips): room, the size those loads take; cargo, the size of the members the
+	// operation holds already; carriers, those transports. A carryall takes the unit alone in a load.
+	bool StrikeFerryHasRoom(HouseClass* pHouse, FootClass* pFoot, const CellStruct& landing, int& cargo, int& room, int& carriers)
+	{
+		cargo = 0;
+		room = 0;
+		carriers = 0;
+
+		if (!pHouse || !pFoot || !pFoot->GetTechnoType())
+			return false;
+
+		// The transports of the house, read once a frame: live ones and those a factory of ours builds.
+		struct FerryCarrier
+		{
+			FootClass* Foot { nullptr };
+			OpCarrier Kind { OpCarrier::None };
+			int SizeLimit { 0 };
+			int Passengers { 0 };
+			bool Built { true };
+		};
+
+		static std::vector<FerryCarrier> fleet;
+		static int fleetFrame = -1;
+		static int fleetHouse = -1;
+		static int fleetSerial = -1;
+
+		if (fleetFrame != Unsorted::CurrentFrame || fleetHouse != pHouse->ArrayIndex || fleetSerial != NeuralMatchSerial)
+		{
+			fleetFrame = Unsorted::CurrentFrame;
+			fleetHouse = pHouse->ArrayIndex;
+			fleetSerial = NeuralMatchSerial;
+			fleet.clear();
+
+			auto const add = [](FootClass* pCarrier, bool built)
+			{
+				const OpCarrier kind = GetOpCarrier(pCarrier);
+
+				if (kind == OpCarrier::None)
+					return;
+
+				auto const pType = pCarrier->GetTechnoType();
+				fleet.push_back({ pCarrier, kind, static_cast<int>(pType->SizeLimit), pType->Passengers, built });
+			};
+
+			for (auto const pCarrier : FootClass::Array)
+			{
+				if (pCarrier && pCarrier->Owner == pHouse && pCarrier->IsAlive && !pCarrier->InLimbo)
+					add(pCarrier, true);
+			}
+
+			for (auto const pFactory : FactoryClass::Array)
+			{
+				if (pFactory && pFactory->Owner == pHouse)
+				{
+					if (auto const pMade = abstract_cast<FootClass*>(pFactory->Object))
+						add(pMade, false);
+				}
+			}
+		}
+
+		const int size = std::max(1, static_cast<int>(pFoot->GetTechnoType()->Size));
+		auto const pVehicle = abstract_cast<UnitClass*>(pFoot);
+
+		for (auto const& carrier : fleet)
+		{
+			if (carrier.Kind == OpCarrier::Carryall)
+			{
+				if (pVehicle && (!carrier.Built || OpCarrierTakes(carrier.Foot, carrier.Kind, pFoot)))
+				{
+					room += size;
+					++carriers;
+				}
+			}
+			else if (size <= carrier.SizeLimit && size <= carrier.Passengers)
+			{
+				room += carrier.Passengers;
+				++carriers;
+			}
+		}
+
+		room *= PathDeadFerryTrips;
+		const int footZone = OpFootGroundZone(pFoot);
+
+		for (auto const& op : GetMacroState(pHouse).TransportOps)
+		{
+			if (op.Over || op.Client != NeuralOpClient::Strike || op.OriginZone != footZone || op.Landing != landing)
+				continue;
+
+			for (auto const& member : op.Members)
+				cargo += member.Size;
+		}
+
+		return cargo + size <= room;
+	}
+
+	// TEMP diagnostic: the wave units a strike operation on their own ground had no room for
+	// (StrikeFerryHasRoom), one line per house every 900 frames.
+	void NoteStrikeFerryRoomRefused(HouseClass* pHouse, FootClass* pFoot, const CellStruct& landing, int cargo, int room, int carriers)
+	{
+		struct RefusedLog
+		{
+			int Serial { -1 };
+			int Frame { -100000 };
+			int Count { 0 };
+		};
+
+		static std::array<RefusedLog, 32> logs {};
+		auto& entry = logs[static_cast<size_t>(std::clamp(pHouse->ArrayIndex, 0, 31))];
+		const int now = Unsorted::CurrentFrame;
+
+		if (entry.Serial != NeuralMatchSerial || now < entry.Frame)
+			entry = { NeuralMatchSerial, -100000, 0 };
+
+		++entry.Count;
+
+		if (now - entry.Frame < 900)
+			return;
+
+		Debug::Log("[NeuralAI] House %d strike ferry room (TEMP): %d times a wave unit went on over its own ground with no room on the "
+			"transports for the landing (%d,%d), last %s %u, cargo %d of room %d (%d transports, %d loads each), frame %d.\n",
+			pHouse->ArrayIndex, entry.Count, landing.X, landing.Y, pFoot->GetTechnoType()->ID, pFoot->UniqueID, cargo, room, carriers,
+			PathDeadFerryTrips, now);
+		entry.Frame = now;
+		entry.Count = 0;
+	}
+
 	// Gives a member back to its own client (NeuralOpMember::Client): a wave's unit goes on to its
 	// address over its own ground now (an attack-move, its goal kept as the wave's), the others wait
 	// where they stand for their client's next order.

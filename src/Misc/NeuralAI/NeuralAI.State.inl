@@ -168,6 +168,8 @@ namespace
 		// trip). Those back home keep their place in Waited, but one that then leaves to fight does not
 		// get that order.
 		std::unordered_set<DWORD> Returning {};
+		// When the last group set out (CapitalOutHoldFrames), -1 never.
+		int LaunchFrame { -1 };
 	};
 
 	// The value the next group of a plan against an enemy house must set out with after a group of it was
@@ -5005,6 +5007,19 @@ namespace
 	// home.
 	constexpr int CapitalNoTargetFrames = 1800;
 	constexpr double CapitalHomeCells = 12.0;
+	// The ground group: home reaches CapitalHomeGrowCells farther for each square root of its units, and
+	// those it gathers go to free cells CapitalGatherStepCells apart in rings around the rally point, off the
+	// war factory doors, from CapitalGatherMinRing out to CapitalGatherEdgeCells short of the edge of home.
+	// A group out holds no new one back once it set out CapitalOutHoldFrames ago, nor when
+	// CapitalManyReadyNeeds times the least number are ready at home (user, 2026-12-15: «A2+B1+C1+C2»,
+	// match #45804, where some 70 heavy tanks stood beyond 12 cells of the yard while groups of 2 and 3
+	// went out).
+	constexpr double CapitalHomeGrowCells = 1.5;
+	constexpr int CapitalGatherStepCells = 2;
+	constexpr int CapitalGatherMinRing = 3;
+	constexpr double CapitalGatherEdgeCells = 1.0;
+	constexpr int CapitalOutHoldFrames = 3600;
+	constexpr size_t CapitalManyReadyNeeds = 4;
 	constexpr int CapitalStillFrames = 450;
 	// What each percent of the group's strength that cannot attack a building takes off its score: with
 	// half of it left out, as much as a superweapon is worth over the plainest building. A building that
@@ -5965,7 +5980,10 @@ namespace
 	// keeps from an earlier wave) are the same target: they share its landing and its try, so the
 	// wave rides one operation (match #10793: 7 operations, one per landing, in 900 frames). A
 	// fallen bridge within BridgeDeadGoalCells of such a place is repaired whatever the zone map
-	// says of its banks.
+	// says of its banks. The operation takes from the wave only what PathDeadFerryTrips loads of the
+	// transports of the house that can carry each unit take, those being built included (StrikeFerryHasRoom):
+	// the rest goes on over its own ground (user, 2026-12-15: «A2+B1+C1+C2», match #45804, where 158 units
+	// waited 5000 frames for 9 hovercraft at the staging beach).
 	// Fighting soldiers with Sensors that take the detector patrol and sweep in one tick; the others
 	// join the waves.
 	constexpr int DetectorPatrolCombatMost = 3;
@@ -5977,6 +5995,7 @@ namespace
 	constexpr int PathDeadFerryRestFrames = 9000;
 	constexpr double PathDeadFerryGoalCells = 24.0;
 	constexpr double PathDeadFerryNearCells = 24.0;
+	constexpr int PathDeadFerryTrips = 2;
 	constexpr double BridgeDeadGoalCells = 30.0;
 	constexpr int PocketShutFrames = 1800;
 	constexpr int PocketShutFails = 30;

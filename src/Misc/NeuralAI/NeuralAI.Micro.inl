@@ -14595,7 +14595,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		size_t handedInf = 0;
 		// A unit far from a goal on its own ground that the path finder does not reach rides a
 		// transport operation to the landing by it (PathDeadFerry*). True when the wave dispatch is
-		// done with the unit: handed over, or left where it is with no transport for it.
+		// done with the unit: handed over, or left where it is with no transport for it. One the
+		// operation has no room for (StrikeFerryHasRoom) goes on with the wave over its own ground.
 		auto const ridesToPathDeadGoal = [&](FootClass* pFoot, const CellStruct& goal, bool& handed)
 		{
 			handed = false;
@@ -14604,6 +14605,20 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				return false;
 
 			const CellStruct landing = pathDeadFerryLanding(goal);
+
+			if (landing != CellStruct::Empty && !GetMacroState(pHouse).TransportOpOf.contains(pFoot->UniqueID))
+			{
+				int cargo = 0;
+				int room = 0;
+				int carriers = 0;
+
+				if (!StrikeFerryHasRoom(pHouse, pFoot, landing, cargo, room, carriers))
+				{
+					NoteStrikeFerryRoomRefused(pHouse, pFoot, landing, cargo, room, carriers);
+
+					return false;
+				}
+			}
 
 			if (landing != CellStruct::Empty && RequestStrikeTransport(pHouse, pFoot, landing, goal))
 			{
