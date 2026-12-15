@@ -850,6 +850,9 @@ void NeuralAI::OnTechnoDestroyed(TechnoClass* pVictim, TechnoClass* pKiller)
 	if (!pVictim)
 		return;
 
+	// Step 4 (NeuralAI.Step4.inl): what each started object of a recorded match achieved (FATE). Only the record reads it.
+	NoteStep4Destroyed(pVictim, pKiller);
+
 	auto const pVictimOwner = pVictim->Owner;
 
 	// TEMP diagnostic (tank census): the main battle tanks we lose.

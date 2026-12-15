@@ -8,12 +8,32 @@
 // for the network; the whole chain of rules then runs on it. The draw reads no game random number and the answer uses
 // integers only (NeuralAI.Step4Core.inl), so a match plays the same on every PC. Every eligible pass is written in the
 // record (version 2). Nothing else in the game reads what this file keeps.
+//
+// Version 1.1 (spec 26 §15): with PHOBOS_STEP4_SOURCE=2 no model is read, and the option of a drawn window is the
+// rules' own runner-up of the same pass, drawn only when it is a near tie. In every recorded step-4 match, the FATE
+// chunk tells what each started object achieved: destroyed or alive at the end, and the enemy objects it destroyed.
 namespace
 {
 	constexpr int Step4WindowFrames = 900;
 	constexpr int Step4SnapshotFrames = 900;
 	// A larger gap between the scored total and the answer's total is a forced score, never the network's to take.
 	constexpr int Step4GapLimit = 1000;
+	// With source 2 only near ties are drawn: the runner-up at most this far below the scored pick (spec 26 §15.2).
+	constexpr int Step4RunnerGapLimit = 280;
+
+	// Where the option of a drawn window comes from (PHOBOS_STEP4_SOURCE, spec 26 §15.2).
+	constexpr uint8_t Step4SourceNetwork = 1;
+	constexpr uint8_t Step4SourceRunnerUp = 2;
+
+	// FATE (spec 26 §15.3): the fate of a started object, and the cap on its entries.
+	constexpr uint8_t Step4FateGone = 0;
+	constexpr uint8_t Step4FateDestroyed = 1;
+	constexpr uint8_t Step4FateAlive = 2;
+	constexpr uint8_t Step4FateAliveOtherOwner = 3;
+	// Not decided yet; never written.
+	constexpr uint8_t Step4FateOpen = 255;
+	constexpr uint8_t Step4NoHouse = 255;
+	constexpr size_t Step4MaxFates = 65535;
 	constexpr size_t Step4MinCandidates = 2;
 	// The trajectory's picks have this many output slots.
 	constexpr int Step4TrajectorySlots = 40;
@@ -94,9 +114,34 @@ namespace
 		uint32_t WindowFrames;
 		uint8_t Share;
 		uint8_t Kind;
-		uint16_t Zero2;
+		// Block version 2: where the option comes from (1 network, 2 runner-up).
+		uint8_t Source;
+		uint8_t Zero2;
 		uint32_t Seed;
 		Step4QueueRecord Queues[ShadowQueues];
+	};
+
+	struct Step4FateHeader
+	{
+		uint32_t Entries;
+		uint32_t NotKept;
+	};
+
+	// What a started object achieved (spec 26 §15.3).
+	struct Step4FateRecord
+	{
+		uint32_t Object;
+		uint32_t Pick;
+		uint32_t StartFrame;
+		uint32_t EndFrame;
+		uint8_t House;
+		uint8_t Queue;
+		int16_t Type;
+		uint8_t Fate;
+		uint8_t KillerHouse;
+		uint16_t Kills;
+		int32_t ValueDestroyed;
+		uint32_t Zero;
 	};
 
 	struct Step4DrawHeader
@@ -142,6 +187,8 @@ namespace
 
 	static_assert(sizeof(Step4QueueRecord) == 64 && sizeof(Step4SettingsRecord) == 336 && sizeof(Step4DrawHeader) == 16);
 	static_assert(sizeof(Step4DrawRecord) == 32 && sizeof(Step4SnapshotRecord) == 24);
+	static_assert(sizeof(Step4FateHeader) == 8 && sizeof(Step4FateRecord) == 32 && offsetof(Step4FateRecord, Fate) == 20
+		&& offsetof(Step4FateRecord, ValueDestroyed) == 24 && offsetof(Step4SettingsRecord, Source) == 10);
 	static_assert(sizeof(ShadowPickRecord) + sizeof(ShadowStep4Block) == 336 && NeuralAI::InputVectorSize == Step4Core::InputCount);
 	static_assert(ShadowMaxCandidates == static_cast<size_t>(Step4Core::MaxCandidates));
 
@@ -207,6 +254,7 @@ namespace
 	struct Step4Match
 	{
 		uint8_t Kind { 0 };
+		uint8_t Source { Step4SourceNetwork };
 		int Share { 0 };
 		int Every { 1 };
 		uint32_t Seed { 0 };
@@ -227,6 +275,11 @@ namespace
 		std::vector<std::tuple<int, bool, bool>> Traits;
 		// A test match (PHOBOS_SHADOW_TEST=1) logs the recent picks that each answer read.
 		bool LogRecent { false };
+		// FATE: one entry per written matched start, in their order, and where each object's entry is.
+		std::vector<Step4FateRecord> Fates;
+		std::unordered_map<DWORD, uint32_t> FateOf;
+		uint32_t FatesNotKept { 0 };
+		bool FatesClosed { false };
 	};
 
 	// Kept after the end of the match, for the last telemetry. A new scenario replaces it.
@@ -357,13 +410,21 @@ namespace
 
 		auto const& answer = state.Answers[queue];
 		const uint32_t age = state.Passes - answer.Pass;
+		const bool runnerUp = run.Source == Step4SourceRunnerUp;
 
-		if (!run.Running || !answer.Valid || answer.Code == Step4AnswerNotAsked || age < 1 || age > static_cast<uint32_t>(run.Every))
+		if (!run.Running)
 			return;
 
-		block.ConsideredType = static_cast<int16_t>(answer.Type);
-		block.ConsideredConfidence = answer.Confidence;
-		block.ConsideredPick = answer.PickId;
+		// The network's option is the answer of the last pass; the runner-up is chosen below, from this pass.
+		if (!runnerUp)
+		{
+			if (!answer.Valid || answer.Code == Step4AnswerNotAsked || age < 1 || age > static_cast<uint32_t>(run.Every))
+				return;
+
+			block.ConsideredType = static_cast<int16_t>(answer.Type);
+			block.ConsideredConfidence = answer.Confidence;
+			block.ConsideredPick = answer.PickId;
+		}
 
 		auto const& macro = GetMacroState(pHouse);
 		const uint32_t conditions = (pHouse->HasLowPower() ? ShadowLowPower : 0u)
@@ -377,41 +438,80 @@ namespace
 
 		const int scored = bestIdx;
 		auto const pScored = FindStep4Candidate(work.Candidates, scored);
-		auto const pAnswer = FindStep4Candidate(work.Candidates, answer.Type);
-		const std::tuple<int, bool, bool>* pTraits = nullptr;
 
-		if (queue == ShadowVehicles)
+		// What the vehicle rules read about a candidate, as noted in this pass.
+		auto const traitsOf = [&run](int type) -> const std::tuple<int, bool, bool>*
 		{
 			auto const it = std::find_if(run.Traits.begin(), run.Traits.end(),
-				[&answer](const std::tuple<int, bool, bool>& traits) { return std::get<0>(traits) == answer.Type; });
-			pTraits = it != run.Traits.end() ? &*it : nullptr;
-		}
+				[type](const std::tuple<int, bool, bool>& traits) { return std::get<0>(traits) == type; });
+			return it != run.Traits.end() ? &*it : nullptr;
+		};
 
 		auto const isFree = [](const ShadowCandidateRecord* pCandidate)
 		{
 			return (pCandidate->Flags & ShadowFree) != 0 && pCandidate->Slot >= 0;
 		};
 
+		const bool countGood = work.Candidates.size() >= Step4MinCandidates && work.Candidates.size() <= ShadowMaxCandidates;
+		const ShadowCandidateRecord* pOption = nullptr;
 		uint8_t reason = 0;
 
-		if (conditions != 0)
-			reason = Step4ReasonCondition;
-		else if (scored < 0 || scored != answer.ScoredType || !pScored)
-			reason = Step4ReasonScoredMoved;
-		else if (!pAnswer || (queue == ShadowVehicles && !pTraits))
-			reason = Step4ReasonNotCandidate;
-		else if (IsStep4Protected(queue, scored) || IsStep4Protected(queue, answer.Type))
-			reason = Step4ReasonProtected;
-		else if (!isFree(pScored) || !isFree(pAnswer))
-			reason = Step4ReasonNotFree;
-		else if (pScored->Total - pAnswer->Total > Step4GapLimit)
-			reason = Step4ReasonGap;
-		else if (work.Candidates.size() < Step4MinCandidates || work.Candidates.size() > ShadowMaxCandidates)
-			reason = Step4ReasonCandidateCount;
-		else if (answer.Code == Step4AnswerNotSure)
-			reason = Step4ReasonNotSure;
-		else if (answer.Type == scored)
-			reason = Step4ReasonSame;
+		if (runnerUp)
+		{
+			// R: the highest total among the other candidates that are free, have a slot and are not protected (vehicles:
+			// whose traits were noted), the first one on a tie (spec 26 §15.2).
+			for (auto const& candidate : work.Candidates)
+			{
+				if (candidate.TypeIndex == scored || !isFree(&candidate) || IsStep4Protected(queue, candidate.TypeIndex)
+					|| (queue == ShadowVehicles && !traitsOf(candidate.TypeIndex)))
+				{
+					continue;
+				}
+
+				if (!pOption || candidate.Total > pOption->Total)
+					pOption = &candidate;
+			}
+
+			block.ConsideredType = static_cast<int16_t>(pOption ? pOption->TypeIndex : -1);
+
+			if (conditions != 0)
+				reason = Step4ReasonCondition;
+			else if (scored < 0 || !pScored)
+				reason = Step4ReasonScoredMoved;
+			else if (!pOption)
+				reason = Step4ReasonNotCandidate;
+			else if (IsStep4Protected(queue, scored))
+				reason = Step4ReasonProtected;
+			else if (!isFree(pScored))
+				reason = Step4ReasonNotFree;
+			else if (pScored->Total - pOption->Total > Step4RunnerGapLimit)
+				reason = Step4ReasonGap;
+			else if (!countGood)
+				reason = Step4ReasonCandidateCount;
+		}
+		else
+		{
+			pOption = FindStep4Candidate(work.Candidates, answer.Type);
+
+			if (conditions != 0)
+				reason = Step4ReasonCondition;
+			else if (scored < 0 || scored != answer.ScoredType || !pScored)
+				reason = Step4ReasonScoredMoved;
+			else if (!pOption || (queue == ShadowVehicles && !traitsOf(answer.Type)))
+				reason = Step4ReasonNotCandidate;
+			else if (IsStep4Protected(queue, scored) || IsStep4Protected(queue, answer.Type))
+				reason = Step4ReasonProtected;
+			else if (!isFree(pScored) || !isFree(pOption))
+				reason = Step4ReasonNotFree;
+			else if (pScored->Total - pOption->Total > Step4GapLimit)
+				reason = Step4ReasonGap;
+			else if (!countGood)
+				reason = Step4ReasonCandidateCount;
+			else if (answer.Code == Step4AnswerNotSure)
+				reason = Step4ReasonNotSure;
+			else if (answer.Type == scored)
+				reason = Step4ReasonSame;
+		}
 
 		if (reason != 0)
 		{
@@ -424,7 +524,7 @@ namespace
 		const bool network = Step4Core::GoesToNetwork(draw, run.Share);
 		block.State = network ? Step4StateNetwork : Step4StateRules;
 		block.Draw = draw;
-		block.Margin = network ? pAnswer->Total - pScored->Total : pScored->Total - pAnswer->Total;
+		block.Margin = network ? pOption->Total - pScored->Total : pScored->Total - pOption->Total;
 
 		auto [it, isNew] = run.Draws.try_emplace(std::make_tuple(window, house, queue));
 		auto& entry = it->second;
@@ -439,7 +539,7 @@ namespace
 			entry.FirstFrame = static_cast<uint32_t>(frame);
 			entry.Draw = draw;
 			Debug::Log("[NeuralAI] Step 4: house %d queue %d window %u goes to the %s (draw %u, limit %u, share %d%%)\n",
-				house, queue, window, network ? "network" : "rules", static_cast<unsigned int>(draw),
+				house, queue, window, network ? (runnerUp ? "runner-up" : "network") : "rules", static_cast<unsigned int>(draw),
 				static_cast<unsigned int>(run.Share * 65536 / 100), run.Share);
 		}
 
@@ -459,9 +559,11 @@ namespace
 		AddStep4(entry.Substituted);
 		counts.Substituted++;
 		counts.QueueSubstituted[queueSlot]++;
-		NoteShadowStep(queue, ShadowRule::Network, answer.Type);
-		bestIdx = answer.Type;
-		bestScore = pAnswer->Total;
+		const int option = pOption->TypeIndex;
+		NoteShadowStep(queue, ShadowRule::Network, option);
+		bestIdx = option;
+		bestScore = pOption->Total;
+		auto const pTraits = queue == ShadowVehicles ? traitsOf(option) : nullptr;
 
 		if (pTraits && pRestoresIncome)
 			*pRestoresIncome = std::get<1>(*pTraits);
@@ -514,6 +616,13 @@ namespace
 
 		if (!run.Running)
 			return;
+
+		// With source 2 nothing is answered at the fix: the runner-up is chosen at the scored point (spec 26 §15.2).
+		if (run.Source == Step4SourceRunnerUp)
+		{
+			stored = Step4Answer {};
+			return;
+		}
 
 		auto const& candidates = pick.Candidates;
 		const bool normal = record.Rule == static_cast<uint8_t>(ShadowRule::Scored) || record.Rule == static_cast<uint8_t>(ShadowRule::Network);
@@ -679,6 +788,130 @@ namespace
 		return it != starts.end() ? &*it : nullptr;
 	}
 
+	// A matched start was written: its object gets a FATE entry (spec 26 §15.3), unless it has one or the cap is reached.
+	void NoteStep4Fate(const ShadowStartRecord& start)
+	{
+		if (!Step4Run || Step4Run->FatesClosed || start.Object == 0)
+			return;
+
+		auto& run = *Step4Run;
+
+		if (run.FateOf.count(start.Object) != 0)
+			return;
+
+		if (run.Fates.size() >= Step4MaxFates)
+		{
+			run.FatesNotKept++;
+			return;
+		}
+
+		run.FateOf.emplace(start.Object, static_cast<uint32_t>(run.Fates.size()));
+		Step4FateRecord fate {};
+		fate.Object = start.Object;
+		fate.Pick = start.Pick;
+		fate.StartFrame = start.Frame;
+		fate.House = start.House;
+		fate.Queue = start.Queue;
+		fate.Type = start.StartedType;
+		fate.Fate = Step4FateOpen;
+		fate.KillerHouse = Step4NoHouse;
+		run.Fates.push_back(fate);
+	}
+
+	// A techno is destroyed (TechnoClass::RegisterDestruction, the same on every client): its own entry, and the credit
+	// of its killer's entry for an enemy object (spec 26 §15.3). Only the record reads it.
+	void NoteStep4Destroyed(TechnoClass* pVictim, TechnoClass* pKiller)
+	{
+		if (!Step4Run || Step4Run->FatesClosed || Step4Run->Fates.empty() || !pVictim)
+			return;
+
+		auto& run = *Step4Run;
+		auto const victim = run.FateOf.find(pVictim->UniqueID);
+
+		if (victim != run.FateOf.end())
+		{
+			auto& fate = run.Fates[victim->second];
+
+			if (fate.Fate == Step4FateOpen)
+			{
+				fate.Fate = Step4FateDestroyed;
+				fate.EndFrame = static_cast<uint32_t>(std::max(Unsorted::CurrentFrame, 0));
+				auto const pKillerOwner = pKiller ? pKiller->Owner : nullptr;
+				fate.KillerHouse = pKillerOwner && pKillerOwner->ArrayIndex >= 0 && pKillerOwner->ArrayIndex < Step4NoHouse
+					? static_cast<uint8_t>(pKillerOwner->ArrayIndex)
+					: Step4NoHouse;
+			}
+		}
+
+		if (!pKiller)
+			return;
+
+		auto const killer = run.FateOf.find(pKiller->UniqueID);
+
+		if (killer == run.FateOf.end())
+			return;
+
+		auto& credit = run.Fates[killer->second];
+		auto const pKillerOwner = pKiller->Owner;
+		auto const pVictimOwner = pVictim->Owner;
+
+		if (!pKillerOwner || !pVictimOwner || pKillerOwner->ArrayIndex != credit.House || pVictimOwner == pKillerOwner
+			|| pKillerOwner->IsAlliedWith(pVictimOwner))
+		{
+			return;
+		}
+
+		if (credit.Kills < 65535)
+			credit.Kills++;
+
+		if (auto const pType = pVictim->GetTechnoType())
+			credit.ValueDestroyed += pType->Cost;
+	}
+
+	// The match ends: every entry gets its fate, and FATE takes no more (spec 26 §15.3).
+	void CloseStep4Fates()
+	{
+		if (!Step4Run || Step4Run->FatesClosed)
+			return;
+
+		auto& run = *Step4Run;
+
+		if (!run.Fates.empty())
+		{
+			for (auto const pTechno : TechnoClass::Array)
+			{
+				if (!pTechno)
+					continue;
+
+				auto const it = run.FateOf.find(pTechno->UniqueID);
+
+				if (it == run.FateOf.end())
+					continue;
+
+				auto& fate = run.Fates[it->second];
+
+				if (fate.Fate == Step4FateOpen)
+				{
+					fate.Fate = pTechno->Owner && pTechno->Owner->ArrayIndex == fate.House ? Step4FateAlive
+						: Step4FateAliveOtherOwner;
+				}
+			}
+		}
+
+		const uint32_t frame = static_cast<uint32_t>(std::max(Unsorted::CurrentFrame, 0));
+
+		for (auto& fate : run.Fates)
+		{
+			if (fate.Fate == Step4FateOpen)
+				fate.Fate = Step4FateGone;
+
+			if (fate.Fate != Step4FateDestroyed)
+				fate.EndFrame = frame;
+		}
+
+		run.FatesClosed = true;
+	}
+
 	// Money, score, kills and losses of every house with a policy, for the short-term measure (spec 26 §5.6). Only the
 	// record reads them.
 	void TakeStep4Snapshot()
@@ -727,13 +960,16 @@ namespace
 	void BuildStep4Settings(std::vector<uint8_t>& payload)
 	{
 		Step4SettingsRecord settings {};
-		settings.Version = 1;
+		// Block version 2 has the source (spec 26 §15.2).
+		settings.Version = 2;
 		settings.WindowFrames = Step4WindowFrames;
+		settings.Source = Step4SourceNetwork;
 
 		if (Step4Run)
 		{
 			settings.Share = static_cast<uint8_t>(Step4Run->Share);
 			settings.Kind = Step4Run->Kind;
+			settings.Source = Step4Run->Source;
 			settings.Seed = Step4Run->Seed;
 
 			for (size_t queue = 0; queue < ShadowQueues; ++queue)
@@ -743,23 +979,29 @@ namespace
 		AppendShadow(payload, settings);
 	}
 
-	// Room that the DRAW and HSNP chunks need now.
-	size_t Step4EndBytes()
+	// Room that the DRAW, HSNP and FATE chunks need now, with room for moreFates FATE entries to come.
+	size_t Step4EndBytes(size_t moreFates)
 	{
 		if (!Step4Run || !Shadow || Shadow->Head.Version < 2)
 			return 0;
 
-		return 2 * sizeof(ShadowChunkHeader) + sizeof(Step4DrawHeader) + Step4Run->Draws.size() * sizeof(Step4DrawRecord)
-			+ sizeof(uint32_t) + (Step4Run->Snapshots.size() + ShadowHouses) * sizeof(Step4SnapshotRecord);
+		auto const& run = *Step4Run;
+		const size_t fates = run.FatesClosed ? run.Fates.size() : std::min(run.Fates.size() + moreFates, Step4MaxFates);
+		return 3 * sizeof(ShadowChunkHeader) + sizeof(Step4DrawHeader) + run.Draws.size() * sizeof(Step4DrawRecord)
+			+ sizeof(uint32_t) + (run.Snapshots.size() + ShadowHouses) * sizeof(Step4SnapshotRecord)
+			+ sizeof(Step4FateHeader) + fates * sizeof(Step4FateRecord);
 	}
 
-	// The match ends: the last snapshot, then DRAW and HSNP, right before TAIL. False if the record was stopped.
+	// The match ends: the last snapshot, then DRAW, HSNP and FATE, right before TAIL. False if the record was stopped.
 	bool WriteStep4End(ShadowTailRecord& totals)
 	{
 		TakeStep4Snapshot();
+		CloseStep4Fates();
 		std::vector<uint8_t> draws;
 		std::vector<uint8_t> snapshots;
+		std::vector<uint8_t> fates;
 		Step4DrawHeader header {};
+		Step4FateHeader fateHeader {};
 
 		if (Step4Run)
 		{
@@ -767,10 +1009,13 @@ namespace
 			header.ErrorFrame = Step4Run->ErrorFrame;
 			header.ErrorCode = Step4Run->ErrorCode;
 			header.WindowsWithPasses = Step4Run->WindowsWithPasses;
+			fateHeader.Entries = static_cast<uint32_t>(Step4Run->Fates.size());
+			fateHeader.NotKept = Step4Run->FatesNotKept;
 		}
 
 		AppendShadow(draws, header);
 		AppendShadow(snapshots, static_cast<uint32_t>(Step4Run ? Step4Run->Snapshots.size() : 0));
+		AppendShadow(fates, fateHeader);
 
 		if (Step4Run)
 		{
@@ -778,15 +1023,17 @@ namespace
 				AppendShadow(draws, entry);
 
 			AppendShadowAll(snapshots, Step4Run->Snapshots);
+			AppendShadowAll(fates, Step4Run->Fates);
 			Step4Run->Running = false;
 			Step4Run->NoteTraits = false;
 		}
 
-		if (!WriteShadowChunk("DRAW", draws) || !WriteShadowChunk("HSNP", snapshots))
+		if (!WriteShadowChunk("DRAW", draws) || !WriteShadowChunk("HSNP", snapshots) || !WriteShadowChunk("FATE", fates))
 			return false;
 
 		totals.DrawEntries = header.Entries;
 		totals.SnapshotEntries = Step4Run ? static_cast<uint32_t>(Step4Run->Snapshots.size()) : 0;
+		totals.FateEntries = fateHeader.Entries;
 		return true;
 	}
 
@@ -938,13 +1185,29 @@ namespace
 				pWhyNot = "PHOBOS_STEP4_EVERY is not 1, 2 or 4";
 		}
 
-		// The models of the queues that version 1 has: path and hash. A queue without its variable has no path.
+		if (!pWhyNot)
+		{
+			char source[4] {};
+			const DWORD sourceLength = GetEnvironmentVariableA("PHOBOS_STEP4_SOURCE", source, sizeof(source));
+
+			if (sourceLength == 0)
+				run->Source = Step4SourceNetwork;
+			else if (sourceLength == 1 && (source[0] == '1' || source[0] == '2'))
+				run->Source = static_cast<uint8_t>(source[0] - '0');
+			else
+				pWhyNot = "PHOBOS_STEP4_SOURCE is not 1 or 2";
+		}
+
+		const bool runnerUp = run->Source == Step4SourceRunnerUp;
+
+		// The models of the queues that version 1 has: path and hash. A queue without its variable has no path. The
+		// runner-up needs no model, so its variables are not read.
 		std::array<std::string, ShadowQueues> paths {};
 		std::array<uint64_t, ShadowQueues> hashes {};
 
 		for (int queue = 0; queue < ShadowQueues && !pWhyNot; ++queue)
 		{
-			if (!run->Queues[queue].Asked || (queue != ShadowInfantry && queue != ShadowVehicles))
+			if (runnerUp || !run->Queues[queue].Asked || (queue != ShadowInfantry && queue != ShadowVehicles))
 				continue;
 
 			char name[32] {};
@@ -984,6 +1247,23 @@ namespace
 
 			auto& record = settings.Record;
 			record.State = 2;
+
+			// Source 2: queues 1 and 2 are on with no model; the others are refused as with a model (spec 26 §15.2).
+			if (runnerUp)
+			{
+				if (queue != ShadowInfantry && queue != ShadowVehicles)
+				{
+					record.Refusal = Step4Core::RefusalQueue;
+					Debug::Log("[NeuralAI] Step 4: queue %d refused (%s).\n", queue, Step4RefusalNames[record.Refusal]);
+					continue;
+				}
+
+				record.State = 1;
+				run->Running = true;
+				Debug::Log("[NeuralAI] Step 4 on: queue %d, side mask %d, share %d%%, kind %d, the rules' runner-up within %d "
+					"points.\n", queue, record.Sides, run->Share, run->Kind, Step4RunnerGapLimit);
+				continue;
+			}
 
 			if (queue != ShadowInfantry && queue != ShadowVehicles)
 				record.Refusal = Step4Core::RefusalQueue;

@@ -51,7 +51,8 @@ namespace
 		McvHold,
 		Garrison,
 		Unknown,
-		// Step 4 put the network's pick in place of the scored one. Only version 2 of the record has it.
+		// Step 4 put its option in place of the scored one: the network's answer, or with source 2 the rules' runner-up.
+		// Only version 2 of the record has it.
 		Network,
 		Count
 	};
@@ -329,11 +330,13 @@ namespace
 		uint64_t BytesBefore;
 		uint32_t MostSeen;
 		uint32_t PicksOverLimit;
-		// Version 2 only: the DRAW and HSNP entries, and the stored picks of step-4 state 4. Zero in version 1.
+		// Version 2 only: the DRAW and HSNP entries, the stored picks of step-4 state 4, and the FATE entries. Zero in
+		// version 1.
 		uint32_t DrawEntries;
 		uint32_t SnapshotEntries;
 		uint32_t PicksSubstituted;
-		uint8_t Zero2[12];
+		uint32_t FateEntries;
+		uint8_t Zero2[8];
 	};
 
 	// What step 4 did in the pass of a pick. Version 2 writes it right after the fixed part of the pick.
@@ -367,7 +370,7 @@ namespace
 	static_assert(sizeof(ShadowLossRecord) == 16 && sizeof(ShadowTailRecord) == 160 && sizeof(ShadowStep4Block) == 32);
 	static_assert(offsetof(ShadowHeadRecord, Token) == 32 && offsetof(ShadowHeadRecord, RulesSignature) == 128
 		&& offsetof(ShadowHeadRecord, HousePolicy) == 200 && offsetof(ShadowPickRecord, Inputs) == 48
-		&& offsetof(ShadowTailRecord, StartsLost) == 112 && offsetof(ShadowTailRecord, DrawEntries) == 136
+		&& offsetof(ShadowTailRecord, StartsLost) == 112 && offsetof(ShadowTailRecord, DrawEntries) == 136 && offsetof(ShadowTailRecord, FateEntries) == 148
 		&& offsetof(ShadowStep4Block, Margin) == 20 && ShadowRulesVersion1 == 27 && ShadowRuleCount == 28);
 
 	// What one policy of the match reads: a base and a policy, as they were loaded.
@@ -497,7 +500,8 @@ namespace
 	void NoteStep4Start(const HouseClass* pHouse, int queue, const ShadowPick& pick, DWORD object);
 	void BuildStep4Settings(std::vector<uint8_t>& payload);
 	bool WriteStep4End(ShadowTailRecord& totals);
-	size_t Step4EndBytes();
+	size_t Step4EndBytes(size_t moreFates = 0);
+	void NoteStep4Fate(const ShadowStartRecord& start);
 
 	constexpr std::array<uint32_t, 256> ShadowCrcTable = []()
 	{
@@ -1069,7 +1073,7 @@ namespace
 
 			const size_t pending = Shadow->PendingPicks.size() + Shadow->PendingStarts.size() + pickBytes.size() + sizeof(start);
 
-			if (pending > ShadowMaxBuffer || Shadow->Bytes + pending + ShadowFileReserve + Step4EndBytes() > ShadowMaxFile)
+			if (pending > ShadowMaxBuffer || Shadow->Bytes + pending + ShadowFileReserve + Step4EndBytes(pPick ? 1 : 0) > ShadowMaxFile)
 			{
 				NoteShadowLoss(pHouse->ArrayIndex, queue,
 					pending > ShadowMaxBuffer ? ShadowLossReason::Buffer : ShadowLossReason::FileLimit);
@@ -1098,6 +1102,10 @@ namespace
 			totals.StartsByState[start.State]++;
 			totals.StartsByQueue[queue]++;
 			AppendShadow(Shadow->PendingStarts, start);
+
+			// A matched start that is written: step 4 follows what its object achieves (FATE, spec 26 §15.3).
+			if (pPick)
+				NoteStep4Fate(start);
 
 			if (Shadow->PendingStartCount++ == 0)
 				Shadow->PendingFirstFrame = start.Frame;
