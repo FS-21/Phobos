@@ -236,6 +236,11 @@ namespace
 		// Engineer Assault: the TEMP line of what guards the target as its transport lets the engineers out there was
 		// written (once a plan).
 		bool UnloadLogged { false };
+		// Engineer Assault: its transport came within 3 cells of the target and was told to unload there; it no longer
+		// turns back from a guarded target (EngineerAssaultCommitCells).
+		bool AtDoor { false };
+		// Engineer Assault: the TEMP line of its transport found off the door again was written (once a plan).
+		bool DoorPushLogged { false };
 		// Rotating Raids: the frame its outgunned group began to fall back to the other one (-1 none).
 		int RegroupFrame { -1 };
 		// Rotating Raids: it ends with no target left after others destroyed its targets while it
@@ -5181,7 +5186,12 @@ namespace
 	// EngineerAssaultDefenseMarginCells. No assault starts for a guarded target. A transport that finds its target
 	// guarded, or more than 2 known defenses within 8 cells of it (the start's test), while still more than
 	// EngineerAssaultCommitCells from it turns back with the engineers aboard and lets them out within
-	// EngineerAssaultHomeCells of home; nearer, it unloads as before. A target turned back from and the
+	// EngineerAssaultHomeCells of home; nearer, it unloads as before. Once it was told to unload within 3 cells of the
+	// target it is committed (user, 2026-12-15, «Yes, prepare both fixes»: in match 46650 the engine moved an FV
+	// unloading 2 cells from the target off its spot, the plan's move back to the target cancelled the unload three
+	// times, and the FV turned back home 5 cells from the target with its engineer): it never turns back, unloads where it
+	// stands within EngineerAssaultCommitCells of the target, and is sent back to the target only from farther away and
+	// when not unloading. A target turned back from and the
 	// targets within EngineerAssaultBlockNeighbourCells of it are not chosen for EngineerAssaultTurnBackBlockFrames times
 	// the turn backs from it (3 at most).
 	constexpr int EngineerAssaultGuardCells = 7;
