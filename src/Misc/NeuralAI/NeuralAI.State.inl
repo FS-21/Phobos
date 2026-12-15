@@ -5983,7 +5983,9 @@ namespace
 	// says of its banks. The operation takes from the wave only what PathDeadFerryTrips loads of the
 	// transports of the house that can carry each unit take, those being built included (StrikeFerryHasRoom):
 	// the rest goes on over its own ground (user, 2026-12-15: «A2+B1+C1+C2», match #45804, where 158 units
-	// waited 5000 frames for 9 hovercraft at the staging beach).
+	// waited 5000 frames for 9 hovercraft at the staging beach). A unit no transport of ours has a seat
+	// for goes in while the operation holds none as large, so the factories build one that takes it
+	// (user, 2026-12-15: «Sí, deja entrar una»).
 	// Fighting soldiers with Sensors that take the detector patrol and sweep in one tick; the others
 	// join the waves.
 	constexpr int DetectorPatrolCombatMost = 3;
