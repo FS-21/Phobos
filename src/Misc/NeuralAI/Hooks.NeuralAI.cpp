@@ -680,12 +680,24 @@ DEFINE_HOOK(0x444F39, BuildingClass_ExitObject_PlaceBuilding_NeuralAI, 0x6)
 		// cancel/refund
 		pHouse->ProducingBuildingTypeIndex = -1;
 
+		if (NeuralAIv2::UseV2Commander(pHouse))
+		{
+			if (auto* const pExt = HouseExt::TryFetch(pHouse))
+				pExt->NeuralAI_NextBuildingTarget = -1;
+		}
+
 		R->EAX(0);
 
 		return reinterpret_cast<intptr_t>(&BuildingClass_Exit_Object_Seek_Building_Position_Epilogue_NeuralAI);
 	}
 
 	pHouse->ProducingBuildingTypeIndex = -1;
+
+	if (NeuralAIv2::UseV2Commander(pHouse))
+	{
+		if (auto* const pExt = HouseExt::TryFetch(pHouse))
+			pExt->NeuralAI_NextBuildingTarget = -1;
+	}
 
 	const int coordX = (static_cast<int>(bestCell.X) << 8) + 128;
 	const int coordY = (static_cast<int>(bestCell.Y) << 8) + 128;

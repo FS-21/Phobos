@@ -1,4 +1,5 @@
 #include "V2Production.h"
+#include "V2Bridge.h"
 #include "V2TaskManager.h"
 
 #include <Misc/NeuralAI/NeuralAI.h>
@@ -412,7 +413,7 @@ namespace NeuralAIv2
 			{
 				q0.Open = false;
 				q0.LayerALocked = true;
-				q0.LayerAForcedTypeIdx = activeBldInProg;
+				q0.LayerAForcedTypeIdx = -1;
 				outPool.LayerAMask |= (1u << 0);
 			}
 			else
@@ -467,11 +468,21 @@ namespace NeuralAIv2
 					// Power-Plant Overflow Hard Shield: block redundant pure power plants when power is ample
 					if (!outPool.InBlackout && isPurePowerPlant && !isInProg)
 					{
-						if ((ownedRefineries == 0 && hasLegalRefinery && ownedPowerPlants >= 1 && netPower >= 100)
+						if ((ownedRefineries == 0 && hasLegalRefinery && ownedPowerPlants >= 1 && netPower >= 50)
 							|| (netPower >= 500 && pHouse->PowerOutput >= pHouse->PowerDrain * 2 + 400))
 						{
 							continue;
 						}
+					}
+
+					// Pre-refinery anti-softlock: block base defenses and duplicate factories until first refinery exists
+					if (!outPool.InBlackout && !hasActiveIncome && ownedRefineries == 0 && hasLegalRefinery && !isInProg)
+					{
+						if (pBld->IsBaseDefense || pBld->BuildCat == BuildCat::Combat)
+							continue;
+
+						if (cat >= 0 && facCatCounts[static_cast<size_t>(cat)] >= 1)
+							continue;
 					}
 
 					// Zero-Income Credit Reserve Shield: never spend below minimum recovery reserve
@@ -515,7 +526,7 @@ namespace NeuralAIv2
 				{
 					q0.Open = false;
 					q0.LayerALocked = true;
-					q0.LayerAForcedTypeIdx = activeBldInProg;
+					q0.LayerAForcedTypeIdx = -1;
 					outPool.LayerAMask |= (1u << 0);
 				}
 				else if (!outPool.InBlackout && !hasActiveIncome && ownedRefineries == 0
@@ -554,7 +565,7 @@ namespace NeuralAIv2
 			{
 				q1.Open = false;
 				q1.LayerALocked = true;
-				q1.LayerAForcedTypeIdx = inProg[1];
+				q1.LayerAForcedTypeIdx = -1;
 				outPool.LayerAMask |= (1u << 1);
 			}
 			else
@@ -694,7 +705,7 @@ namespace NeuralAIv2
 				{
 					q2.Open = false;
 					q2.LayerALocked = true;
-					q2.LayerAForcedTypeIdx = inProg[2];
+					q2.LayerAForcedTypeIdx = -1;
 					outPool.LayerAMask |= (1u << 2);
 				}
 				else
@@ -734,7 +745,7 @@ namespace NeuralAIv2
 				{
 					q3.Open = false;
 					q3.LayerALocked = true;
-					q3.LayerAForcedTypeIdx = inProg[3];
+					q3.LayerAForcedTypeIdx = -1;
 					outPool.LayerAMask |= (1u << 3);
 				}
 				else if (!shipLegal.empty())
@@ -770,7 +781,7 @@ namespace NeuralAIv2
 			{
 				q4.Open = false;
 				q4.LayerALocked = true;
-				q4.LayerAForcedTypeIdx = inProg[4];
+				q4.LayerAForcedTypeIdx = -1;
 				outPool.LayerAMask |= (1u << 4);
 			}
 			else
@@ -895,8 +906,69 @@ namespace NeuralAIv2
 
 	void NotifyProductionTechnoProduced(HouseClass* pHouse, TechnoClass* pTechno) noexcept
 	{
-		(void)pHouse;
-		(void)pTechno;
+		if (!pHouse || !pTechno || !UseV2Commander(pHouse))
+			return;
+
+		auto* const pExt = HouseExt::TryFetch(pHouse);
+		auto const pType = pTechno->GetTechnoType();
+
+		if (!pExt || !pType)
+			return;
+
+		const int idx = pType->GetArrayIndex();
+
+		switch (pTechno->WhatAmI())
+		{
+		case AbstractType::Building:
+			if (pExt->NeuralAI_NextBuildingTarget == idx)
+				pExt->NeuralAI_NextBuildingTarget = -1;
+
+			if (pHouse->ProducingBuildingTypeIndex == idx)
+				pHouse->ProducingBuildingTypeIndex = -1;
+
+			break;
+
+		case AbstractType::Infantry:
+			if (pExt->NeuralAI_NextInfantryTarget == idx)
+				pExt->NeuralAI_NextInfantryTarget = -1;
+
+			if (pHouse->ProducingInfantryTypeIndex == idx)
+				pHouse->ProducingInfantryTypeIndex = -1;
+
+			break;
+
+		case AbstractType::Unit:
+			if (static_cast<const UnitTypeClass*>(pType)->Naval)
+			{
+				if (pExt->NeuralAI_NextNavalTarget == idx)
+					pExt->NeuralAI_NextNavalTarget = -1;
+
+				if (pExt->ProducingNavalUnitTypeIndex == idx)
+					pExt->ProducingNavalUnitTypeIndex = -1;
+			}
+			else
+			{
+				if (pExt->NeuralAI_NextUnitTarget == idx)
+					pExt->NeuralAI_NextUnitTarget = -1;
+
+				if (pHouse->ProducingUnitTypeIndex == idx)
+					pHouse->ProducingUnitTypeIndex = -1;
+			}
+
+			break;
+
+		case AbstractType::Aircraft:
+			if (pExt->NeuralAI_NextAircraftTarget == idx)
+				pExt->NeuralAI_NextAircraftTarget = -1;
+
+			if (pHouse->ProducingAircraftTypeIndex == idx)
+				pHouse->ProducingAircraftTypeIndex = -1;
+
+			break;
+
+		default:
+			break;
+		}
 	}
 
 	void NotifyProductionHarvestIncome(HouseClass* pHouse, TechnoClass* pGatherer, TechnoClass* pDock, int money) noexcept
