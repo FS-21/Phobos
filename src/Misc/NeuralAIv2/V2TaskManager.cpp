@@ -184,12 +184,10 @@ namespace NeuralAIv2
 		if (!pHouse || !IsValidHouseIndex(pHouse->ArrayIndex))
 			return 0u;
 
-		const int lifeSlot = GetHousePolicySlot(pHouse);
+		if (IsHouseAssignedToV2(pHouse))
+			return (GetHouseSideKind(pHouse) == V2SideKind::V2PolicySlot1 && HasLoadedBrainForSlot(1)) ? 1u : 0u;
 
-		if (lifeSlot == 0 || lifeSlot == 1)
-			return static_cast<uint8_t>(lifeSlot);
-
-		return HouseStates[static_cast<size_t>(pHouse->ArrayIndex)].PolicySlot;
+		return HouseStates[static_cast<size_t>(pHouse->ArrayIndex)].PolicySlot & 1u;
 	}
 
 	V2HouseRuntimeState* GetHouseTaskState(const HouseClass* pHouse) noexcept
