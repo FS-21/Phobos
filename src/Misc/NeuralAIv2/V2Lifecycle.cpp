@@ -18,16 +18,22 @@
 #include <BuildingClass.h>
 #include <BuildingTypeClass.h>
 #include <Ext/House/Body.h>
+#include <Ext/TechnoType/Body.h>
+#include <Ext/Unit/Body.h>
 #include <FactoryClass.h>
+#include <FootClass.h>
 #include <HouseClass.h>
 #include <InfantryClass.h>
 #include <InfantryTypeClass.h>
+#include <LocomotionClass.h>
 #include <MapClass.h>
 #include <RulesClass.h>
 #include <ScenarioClass.h>
 #include <SessionClass.h>
 #include <SideClass.h>
 #include <TechnoClass.h>
+#include <TerrainClass.h>
+#include <TerrainTypeClass.h>
 #include <UnitClass.h>
 #include <UnitTypeClass.h>
 #include <Unsorted.h>
@@ -52,9 +58,21 @@ namespace NeuralAIv2
 		constexpr uint32_t DefaultProductionCadence = 30u;
 		constexpr uint32_t DefaultFullStalemateFrames = 9000u;
 		constexpr size_t LatencyRingCapacity = 128u;
-		constexpr size_t TelemetryJsonBufBytes = 65536u;
-		constexpr int TelemetryRadarSide = 128;
-		constexpr size_t TelemetryRadarBytes = static_cast<size_t>(TelemetryRadarSide * TelemetryRadarSide);
+		constexpr size_t TelemetryJsonBufBytes = 260000u;
+		constexpr int TelemetrySightGridSide = 128;
+		constexpr size_t TelemetrySightGridBytes = static_cast<size_t>(TelemetrySightGridSide * TelemetrySightGridSide) / 8u;
+		constexpr int TelemetryVisionSide = 256;
+		constexpr size_t TelemetryVisionCells = static_cast<size_t>(TelemetryVisionSide * TelemetryVisionSide);
+		constexpr int TelemetryProductionSteps = 54;
+		constexpr int RadarNavalFlag = 16;
+
+		struct TelemetryOreField
+		{
+			CellStruct Cell { CellStruct::Empty };
+			CellStruct TreeCell { CellStruct::Empty };
+			int32_t OreCells { 0 };
+			bool HasSpawnerTree { false };
+		};
 
 		struct HouseMatchCounters
 		{
@@ -123,9 +141,15 @@ namespace NeuralAIv2
 			uint32_t MeasuredFps { 0u };
 			std::array<uint32_t, LatencyRingCapacity> LatencyRing {};
 			uint32_t LatencyWriteCount { 0u };
-			bool TelemetryTerrainCached { false };
-			std::array<uint8_t, TelemetryRadarBytes> TelemetryTerrainRadar {};
-			std::array<uint8_t, TelemetryRadarBytes> TelemetryFrameRadar {};
+			int32_t OreCacheMatchSerial { -1 };
+			int32_t OreCacheFrame { -100000 };
+			std::vector<TelemetryOreField> CachedOreFields;
+			std::vector<uint8_t> TelemetrySightBits;
+			std::vector<uint8_t> TelemetryGapBits;
+			std::vector<uint8_t> TelemetryExploredBits;
+			std::array<int, 8> TelemetryViewerHouseIdx {};
+			std::array<uint8_t, TelemetrySightGridBytes> SightBitScratch {};
+			std::array<uint8_t, TelemetrySightGridBytes> ExploredBitScratch {};
 			std::string TelemetryJsonScratch;
 		};
 
@@ -687,171 +711,768 @@ namespace NeuralAIv2
 			}
 		}
 
-		void ProjectCellToRadar(CellStruct cell, int mapW, int localX, int localY, int localW, int localH,
-			int& outRx, int& outRy) noexcept
+		struct RadarProjection
 		{
-			if (mapW > 0 && localW > 0 && localH > 0)
-			{
-				const int isoX = (static_cast<int>(cell.X) - static_cast<int>(cell.Y) + mapW - 1) - (2 * localX);
-				const int isoY = (static_cast<int>(cell.X) + static_cast<int>(cell.Y) - mapW - 1) - (2 * localY);
-				outRx = std::clamp(3 + ((isoX * 121) / std::max(1, 2 * localW)), 2, 125);
-				outRy = std::clamp(3 + ((isoY * 121) / std::max(1, 2 * localH)), 2, 125);
-			}
-			else
-			{
-				outRx = std::clamp(static_cast<int>(cell.X) / 2, 0, TelemetryRadarSide - 1);
-				outRy = std::clamp(static_cast<int>(cell.Y) / 2, 0, TelemetryRadarSide - 1);
-			}
-		}
+			int MapW { 0 };
+			int MapH { 0 };
+			int LocalX { 0 };
+			int LocalY { 0 };
+			int LocalW { 0 };
+			int LocalH { 0 };
+			bool HasIsoBounds { false };
+			int MinMapX { 0 };
+			int MinMapY { 0 };
+			int SpanX { 256 };
+			int SpanY { 256 };
 
-		void RefreshTelemetryTerrainRadar(int mapW, int localX, int localY, int localW, int localH) noexcept
-		{
-			const bool hasIsoBounds = (mapW > 0 && localW > 0 && localH > 0);
-			int nonVoidPixels = 0;
-
-			for (int py = 0; py < TelemetryRadarSide; ++py)
+			static int64_t DivRoundNearest(int64_t num, int64_t den) noexcept
 			{
-				for (int px = 0; px < TelemetryRadarSide; ++px)
+				if (den <= 0LL)
+					return 0LL;
+
+				return (num >= 0LL) ? ((num + (den / 2LL)) / den) : ((num - (den / 2LL)) / den);
+			}
+
+			void ProjectTenths(CellStruct c, int& outRx10, int& outRy10) const noexcept
+			{
+				if (HasIsoBounds)
 				{
-					CellStruct cell {};
-
-					if (hasIsoBounds)
-					{
-						const int diff = ((((2 * px + 1) - 6) * (2 * localW)) / 242) + (2 * localX);
-						const int sum = ((((2 * py + 1) - 6) * (2 * localH)) / 242) + (2 * localY);
-						cell.X = static_cast<short>((diff + sum + 2) / 2);
-						cell.Y = static_cast<short>((sum - diff + (2 * mapW)) / 2);
-					}
-					else
-					{
-						cell.X = static_cast<short>(px * 2);
-						cell.Y = static_cast<short>(py * 2);
-					}
-
-					uint8_t code = 0u;
-
-					if (MapClass::Instance.IsWithinUsableArea(cell, true))
-					{
-						if (auto const pCell = MapClass::Instance.TryGetCellAt(cell))
-						{
-							if (pCell->ContainsBridge() || pCell->ContainsBridgeEx())
-								code = 4u;
-							else if (pCell->LandType == LandType::Water)
-								code = 2u;
-							else if (pCell->GetContainedTiberiumValue() > 0 || pCell->LandType == LandType::Tiberium)
-								code = 3u;
-							else if (pCell->LandType == LandType::Rock || pCell->LandType == LandType::Road
-								|| pCell->LandType == LandType::Railroad)
-							{
-								code = 4u;
-							}
-							else
-							{
-								code = 1u;
-							}
-
-							nonVoidPixels++;
-						}
-					}
-
-					State.TelemetryTerrainRadar[static_cast<size_t>(py * TelemetryRadarSide + px)] = code;
+					const int64_t isoX = static_cast<int64_t>(c.X) - static_cast<int64_t>(c.Y) + MapW - 1 - (2LL * LocalX);
+					const int64_t isoY = static_cast<int64_t>(c.X) + static_cast<int64_t>(c.Y) - MapW - 1 - (2LL * LocalY);
+					const int64_t denomW = std::max<int64_t>(1LL, 2LL * LocalW);
+					const int64_t denomH = std::max<int64_t>(1LL, 2LL * LocalH);
+					outRx10 = static_cast<int>(std::clamp<int64_t>(30LL + (isoX * 1210LL) / denomW, 20LL, 1250LL));
+					outRy10 = static_cast<int>(std::clamp<int64_t>(30LL + (isoY * 1210LL) / denomH, 20LL, 1250LL));
+				}
+				else
+				{
+					const int64_t dx = static_cast<int64_t>(c.X) - MinMapX;
+					const int64_t dy = static_cast<int64_t>(c.Y) - MinMapY;
+					outRx10 = static_cast<int>(std::clamp<int64_t>(60LL + (dx * 1150LL) / std::max<int64_t>(1LL, SpanX), 40LL, 1230LL));
+					outRy10 = static_cast<int>(std::clamp<int64_t>(60LL + (dy * 1150LL) / std::max<int64_t>(1LL, SpanY), 40LL, 1230LL));
 				}
 			}
 
-			State.TelemetryTerrainCached = (nonVoidPixels > 0);
+			void AppendPair(std::string& out, CellStruct c) const noexcept
+			{
+				int rx10 = 0;
+				int ry10 = 0;
+				ProjectTenths(c, rx10, ry10);
+				char buf[32] {};
+				const int n = std::snprintf(buf, sizeof(buf), "%d.%d,%d.%d", rx10 / 10, rx10 % 10, ry10 / 10, ry10 % 10);
+
+				if (n > 0)
+					out.append(buf, static_cast<size_t>(n));
+			}
+
+			void AppendWithCell(std::string& out, CellStruct c) const noexcept
+			{
+				int rx10 = 0;
+				int ry10 = 0;
+				ProjectTenths(c, rx10, ry10);
+				char buf[48] {};
+				const int n = std::snprintf(buf, sizeof(buf), "%d.%d,%d.%d,%d,%d",
+					rx10 / 10, rx10 % 10, ry10 / 10, ry10 % 10, static_cast<int>(c.X), static_cast<int>(c.Y));
+
+				if (n > 0)
+					out.append(buf, static_cast<size_t>(n));
+			}
+
+			CellStruct UnprojectPixelCenter(int px, int py) const noexcept
+			{
+				if (HasIsoBounds)
+				{
+					const int64_t diff = DivRoundNearest((2LL * px - 5LL) * (2LL * LocalW), 242LL) + (2LL * LocalX);
+					const int64_t sum = DivRoundNearest((2LL * py - 5LL) * (2LL * LocalH), 242LL) + (2LL * LocalY);
+					return CellStruct {
+						static_cast<short>(DivRoundNearest(diff + sum + 2LL, 2LL)),
+						static_cast<short>(DivRoundNearest(sum - diff + (2LL * MapW), 2LL))
+					};
+				}
+
+				return CellStruct {
+					static_cast<short>(MinMapX + DivRoundNearest((2LL * px - 11LL) * SpanX, 230LL)),
+					static_cast<short>(MinMapY + DivRoundNearest((2LL * py - 11LL) * SpanY, 230LL))
+				};
+			}
+		};
+
+		int ComputeTechnoHealthPctInt(const TechnoClass* pTechno) noexcept
+		{
+			if (!pTechno)
+				return -1;
+
+			auto const pType = pTechno->GetTechnoType();
+
+			if (!pType || pType->Strength <= 0)
+				return 100;
+
+			const int64_t num = static_cast<int64_t>(pTechno->Health) * 100LL + (static_cast<int64_t>(pType->Strength) / 2LL);
+			return std::clamp<int>(static_cast<int>(num / static_cast<int64_t>(pType->Strength)), 0, 100);
 		}
 
-		void BuildTelemetryRadarFrame(const std::array<int8_t, MAX_HOUSES>& houseRadarSlot, uint32_t frame) noexcept
+		RadarProjection BuildRadarProjection() noexcept
 		{
-			const int mapW = MapClass::Instance.MapRect.Width;
-			const int localX = MapClass::Instance.VisibleRect.X;
-			const int localY = MapClass::Instance.VisibleRect.Y;
-			const int localW = MapClass::Instance.VisibleRect.Width;
-			const int localH = MapClass::Instance.VisibleRect.Height;
+			RadarProjection proj {};
+			int minX = 99999;
+			int maxX = -99999;
+			int minY = 99999;
+			int maxY = -99999;
 
-			if (!State.TelemetryTerrainCached || (frame > 0u && (frame % 300u) == 0u))
-				RefreshTelemetryTerrainRadar(mapW, localX, localY, localW, localH);
+			auto track = [&](CellStruct c)
+			{
+				if (c.X > 0 && c.Y > 0)
+				{
+					if (c.X < minX)
+						minX = c.X;
 
-			State.TelemetryFrameRadar = State.TelemetryTerrainRadar;
+					if (c.X > maxX)
+						maxX = c.X;
+
+					if (c.Y < minY)
+						minY = c.Y;
+
+					if (c.Y > maxY)
+						maxY = c.Y;
+				}
+			};
 
 			for (auto const pBld : BuildingClass::Array)
 			{
-				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type || pBld->Type->InvisibleInGame)
-					continue;
-
-				const CellStruct cell = pBld->GetMapCoords();
-
-				if (cell.X <= 1 && cell.Y <= 1)
-					continue;
-
-				int rx = 0;
-				int ry = 0;
-				ProjectCellToRadar(cell, mapW, localX, localY, localW, localH, rx, ry);
-
-				if (!pBld->Owner || pBld->Owner->IsNeutral())
+				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Owner || !pBld->Type
+					|| pBld->Type->InvisibleInGame || pBld->Owner->IsNeutral())
 				{
-					if (pBld->Type->Capturable || pBld->Type->CanBeOccupied)
-						State.TelemetryFrameRadar[static_cast<size_t>(ry * TelemetryRadarSide + rx)] = 5u;
-
 					continue;
 				}
 
-				const int hIdx = pBld->Owner->ArrayIndex;
+				const CellStruct c = pBld->GetMapCoords();
 
-				if (hIdx < 0 || hIdx >= static_cast<int>(MAX_HOUSES))
-					continue;
+				if (c.X > 1 || c.Y > 1)
+					track(c);
+			}
 
-				const int8_t rSlot = houseRadarSlot[static_cast<size_t>(hIdx)];
+			for (auto const pUnit : UnitClass::Array)
+			{
+				if (pUnit && !pUnit->InLimbo && pUnit->IsAlive && pUnit->Owner && !pUnit->Owner->IsNeutral())
+					track(pUnit->GetMapCoords());
+			}
 
-				if (rSlot < 0 || rSlot >= 8)
-					continue;
+			for (auto const pInf : InfantryClass::Array)
+			{
+				if (pInf && !pInf->InLimbo && pInf->IsAlive && pInf->Owner && !pInf->Owner->IsNeutral())
+					track(pInf->GetMapCoords());
+			}
 
-				const uint8_t bldByte = static_cast<uint8_t>(32 + rSlot);
+			if (minX > maxX)
+			{
+				proj.MinMapX = 0;
+				proj.MinMapY = 0;
+				proj.SpanX = 256;
+				proj.SpanY = 256;
+			}
+			else
+			{
+				proj.MinMapX = std::max(0, minX - 10);
+				proj.MinMapY = std::max(0, minY - 10);
+				proj.SpanX = std::max(32, (maxX + 10) - proj.MinMapX);
+				proj.SpanY = std::max(32, (maxY + 10) - proj.MinMapY);
+			}
 
-				for (int dy = 0; dy <= 1; ++dy)
+			proj.MapW = MapClass::Instance.MapRect.Width;
+			proj.MapH = MapClass::Instance.MapRect.Height;
+			proj.LocalX = MapClass::Instance.VisibleRect.X;
+			proj.LocalY = MapClass::Instance.VisibleRect.Y;
+			proj.LocalW = MapClass::Instance.VisibleRect.Width;
+			proj.LocalH = MapClass::Instance.VisibleRect.Height;
+			proj.HasIsoBounds = (proj.MapW > 0 && proj.LocalW > 0 && proj.LocalH > 0);
+			return proj;
+		}
+
+		void RefreshCachedOreFields(int nowFrame) noexcept
+		{
+			if (nowFrame <= 0)
+				return;
+
+			if (State.OreCacheMatchSerial == State.MatchSerial && nowFrame >= State.OreCacheFrame
+				&& (nowFrame - State.OreCacheFrame) < 900)
+			{
+				return;
+			}
+
+			State.OreCacheMatchSerial = State.MatchSerial;
+			State.OreCacheFrame = nowFrame;
+			State.CachedOreFields.clear();
+
+			const int maxIso = MapClass::Instance.MapRect.Width + MapClass::Instance.MapRect.Height;
+			const int right = std::clamp<int>((maxIso > 0) ? (maxIso + 8) : 255, 0, 255);
+			const int bottom = right;
+
+			for (int by = 0; by <= bottom; by += 12)
+			{
+				for (int bx = 0; bx <= right; bx += 12)
 				{
-					const int py = std::clamp(ry + dy, 0, TelemetryRadarSide - 1);
+					int oreCells = 0;
+					int sumX = 0;
+					int sumY = 0;
+					bool hasTree = false;
+					CellStruct treeCell { CellStruct::Empty };
 
-					for (int dx = 0; dx <= 1; ++dx)
+					for (int y = by; y < by + 12 && y <= bottom; ++y)
 					{
-						const int px = std::clamp(rx + dx, 0, TelemetryRadarSide - 1);
-						State.TelemetryFrameRadar[static_cast<size_t>(py * TelemetryRadarSide + px)] = bldByte;
+						for (int x = bx; x < bx + 12 && x <= right; ++x)
+						{
+							const CellStruct c { static_cast<short>(x), static_cast<short>(y) };
+							auto const pCell = MapClass::Instance.TryGetCellAt(c);
+
+							if (!pCell)
+								continue;
+
+							if (pCell->GetContainedTiberiumValue() > 0)
+							{
+								oreCells++;
+								sumX += x;
+								sumY += y;
+							}
+
+							if (!hasTree)
+							{
+								if (auto const pTerr = pCell->GetTerrain(false))
+								{
+									if (pTerr->IsAlive && pTerr->Type && pTerr->Type->SpawnsTiberium)
+									{
+										hasTree = true;
+										treeCell = c;
+									}
+								}
+							}
+						}
 					}
+
+					if (oreCells < 4 && !hasTree)
+						continue;
+
+					TelemetryOreField field {};
+					field.Cell = (oreCells > 0)
+						? CellStruct { static_cast<short>(sumX / oreCells), static_cast<short>(sumY / oreCells) }
+						: treeCell;
+					field.TreeCell = treeCell;
+					field.OreCells = oreCells;
+					field.HasSpawnerTree = hasTree;
+					State.CachedOreFields.push_back(field);
+
+					if (State.CachedOreFields.size() >= 120u)
+						return;
+				}
+			}
+		}
+
+		void StampTelemetryBitCircle(std::vector<uint8_t>& grid, CellStruct center, int radius, uint8_t bitMask) noexcept
+		{
+			if (bitMask == 0u || radius <= 0 || grid.size() != TelemetryVisionCells)
+				return;
+
+			const int r = std::clamp(radius, 1, 24);
+			const int r2 = r * r;
+			const int cy = static_cast<int>(center.Y);
+			const int cx = static_cast<int>(center.X);
+			const int y0 = std::max(0, cy - r);
+			const int y1 = std::min(TelemetryVisionSide - 1, cy + r);
+
+			for (int y = y0; y <= y1; ++y)
+			{
+				const int dy = y - cy;
+				const int rem = r2 - (dy * dy);
+				int dxMax = 0;
+
+				while ((dxMax + 1) * (dxMax + 1) <= rem)
+					dxMax++;
+
+				const int x0 = std::max(0, cx - dxMax);
+				const int x1 = std::min(TelemetryVisionSide - 1, cx + dxMax);
+				uint8_t* pRow = grid.data() + (static_cast<size_t>(y) * TelemetryVisionSide);
+
+				for (int x = x0; x <= x1; ++x)
+					pRow[x] |= bitMask;
+			}
+		}
+
+		void UpdateTelemetryVisionGrids(const std::vector<const HouseClass*>& viewers, bool rebuildSightAndGap) noexcept
+		{
+			if (State.TelemetryExploredBits.size() != TelemetryVisionCells)
+				State.TelemetryExploredBits.assign(TelemetryVisionCells, 0u);
+
+			State.TelemetryViewerHouseIdx.fill(-1);
+
+			for (size_t v = 0u; v < viewers.size() && v < 8u; ++v)
+				State.TelemetryViewerHouseIdx[v] = viewers[v]->ArrayIndex;
+
+			if (rebuildSightAndGap)
+			{
+				State.TelemetrySightBits.assign(TelemetryVisionCells, 0u);
+				State.TelemetryGapBits.assign(TelemetryVisionCells, 0u);
+			}
+
+			uint8_t clearAllMask = 0u;
+
+			for (size_t v = 0u; v < viewers.size() && v < 8u; ++v)
+			{
+				if (viewers[v]->MapIsClear)
+					clearAllMask |= static_cast<uint8_t>(1u << v);
+			}
+
+			if (clearAllMask != 0u)
+			{
+				for (size_t i = 0u; i < TelemetryVisionCells; ++i)
+					State.TelemetryExploredBits[i] |= clearAllMask;
+			}
+
+			for (auto const pTechno : TechnoClass::Array)
+			{
+				if (!pTechno || !pTechno->IsAlive || pTechno->InLimbo || !pTechno->Owner || pTechno->Owner->IsNeutral())
+					continue;
+
+				auto const pType = pTechno->GetTechnoType();
+
+				if (!pType)
+					continue;
+
+				const int sight = std::clamp(pType->Sight, 0, 20);
+
+				if (sight <= 0)
+					continue;
+
+				uint8_t mask = 0u;
+
+				for (size_t v = 0u; v < viewers.size() && v < 8u; ++v)
+				{
+					if (pTechno->Owner == viewers[v] || viewers[v]->IsAlliedWith(pTechno->Owner))
+						mask |= static_cast<uint8_t>(1u << v);
+				}
+
+				if (mask == 0u)
+					continue;
+
+				const CellStruct c = pTechno->GetMapCoords();
+				StampTelemetryBitCircle(State.TelemetryExploredBits, c, sight, mask);
+
+				if (rebuildSightAndGap)
+					StampTelemetryBitCircle(State.TelemetrySightBits, c, sight, mask);
+			}
+
+			if (rebuildSightAndGap)
+			{
+				for (auto const pBld : BuildingClass::Array)
+				{
+					if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Owner || !pBld->Type
+						|| !pBld->Type->GapGenerator || !pBld->HasPower || pBld->IsUnderEMP())
+					{
+						continue;
+					}
+
+					const int gapRadius = std::clamp<int>(static_cast<int>(pBld->Type->GapRadiusInCells), 0, 24);
+
+					if (gapRadius <= 0)
+						continue;
+
+					uint8_t enemyMask = 0u;
+
+					for (size_t v = 0u; v < viewers.size() && v < 8u; ++v)
+					{
+						if (pBld->Owner != viewers[v] && !viewers[v]->IsAlliedWith(pBld->Owner))
+							enemyMask |= static_cast<uint8_t>(1u << v);
+					}
+
+					if (enemyMask != 0u)
+						StampTelemetryBitCircle(State.TelemetryGapBits, pBld->GetMapCoords(), gapRadius, enemyMask);
+				}
+			}
+		}
+
+		void ClearTelemetryExploredForHouse(const HouseClass* pHouse) noexcept
+		{
+			if (State.TelemetryExploredBits.size() != TelemetryVisionCells)
+				return;
+
+			if (!pHouse)
+			{
+				std::memset(State.TelemetryExploredBits.data(), 0, State.TelemetryExploredBits.size());
+				return;
+			}
+
+			for (size_t v = 0u; v < 8u; ++v)
+			{
+				if (State.TelemetryViewerHouseIdx[v] == pHouse->ArrayIndex)
+				{
+					const uint8_t keepMask = static_cast<uint8_t>(~(1u << v));
+
+					for (uint8_t& cellBits : State.TelemetryExploredBits)
+						cellBits &= keepMask;
+
+					break;
+				}
+			}
+		}
+
+		void RevealTelemetryExploredForHouse(const HouseClass* pHouse, const CoordStruct& coords, int radius) noexcept
+		{
+			if (!pHouse || radius == 0 || State.TelemetryExploredBits.size() != TelemetryVisionCells)
+				return;
+
+			uint8_t bit = 0u;
+
+			for (size_t v = 0u; v < 8u; ++v)
+			{
+				if (State.TelemetryViewerHouseIdx[v] == pHouse->ArrayIndex)
+				{
+					bit = static_cast<uint8_t>(1u << v);
+					break;
 				}
 			}
 
-			auto paintMobile = [&](const TechnoClass* pTechno)
+			if (bit == 0u)
+				return;
+
+			if (radius < 0)
 			{
-				if (!pTechno || pTechno->InLimbo || !pTechno->IsAlive || !pTechno->Owner || pTechno->Owner->IsNeutral())
-					return;
+				for (uint8_t& cellBits : State.TelemetryExploredBits)
+					cellBits |= bit;
 
-				const int hIdx = pTechno->Owner->ArrayIndex;
+				return;
+			}
 
-				if (hIdx < 0 || hIdx >= static_cast<int>(MAX_HOUSES))
-					return;
-
-				const int8_t rSlot = houseRadarSlot[static_cast<size_t>(hIdx)];
-
-				if (rSlot < 0 || rSlot >= 8)
-					return;
-
-				int rx = 0;
-				int ry = 0;
-				ProjectCellToRadar(pTechno->GetMapCoords(), mapW, localX, localY, localW, localH, rx, ry);
-				State.TelemetryFrameRadar[static_cast<size_t>(ry * TelemetryRadarSide + rx)] = static_cast<uint8_t>(16 + rSlot);
-			};
-
-			for (auto const pUnit : UnitClass::Array)
-				paintMobile(pUnit);
-
-			for (auto const pInf : InfantryClass::Array)
-				paintMobile(pInf);
-
-			for (auto const pAir : AircraftClass::Array)
-				paintMobile(pAir);
+			StampTelemetryBitCircle(State.TelemetryExploredBits, CellClass::Coord2Cell(coords), radius, bit);
 		}
 
-		void PublishTelemetryNow(bool finished, V2EndReason endReason, uint8_t winnerPolicySlot) noexcept
+		uint32_t ComputeTelemetrySeenMask(CellStruct cell, const HouseClass* pOwner,
+			const std::vector<const HouseClass*>& viewers, bool fogMatch) noexcept
+		{
+			uint32_t mask = 0u;
+			const bool validCell = (cell.X >= 0 && cell.X < TelemetryVisionSide && cell.Y >= 0 && cell.Y < TelemetryVisionSide);
+			const size_t cellIdx = validCell
+				? (static_cast<size_t>(cell.Y) * TelemetryVisionSide + static_cast<size_t>(cell.X))
+				: 0u;
+			const uint8_t sightBits = (validCell && State.TelemetrySightBits.size() == TelemetryVisionCells)
+				? State.TelemetrySightBits[cellIdx]
+				: 0u;
+			const uint8_t gapBits = (validCell && State.TelemetryGapBits.size() == TelemetryVisionCells)
+				? State.TelemetryGapBits[cellIdx]
+				: 0u;
+			const uint8_t expBits = (validCell && State.TelemetryExploredBits.size() == TelemetryVisionCells)
+				? State.TelemetryExploredBits[cellIdx]
+				: 0u;
+
+			for (size_t v = 0u; v < viewers.size() && v < 8u; ++v)
+			{
+				const HouseClass* pViewer = viewers[v];
+
+				if (!pViewer || pViewer->ArrayIndex < 0 || pViewer->ArrayIndex >= 32)
+					continue;
+
+				const uint8_t vBit = static_cast<uint8_t>(1u << v);
+				const bool allied = pOwner && (pViewer == pOwner || pViewer->IsAlliedWith(pOwner));
+				const bool inSight = (sightBits & vBit) != 0u;
+				const bool underGap = (gapBits & vBit) != 0u;
+				const bool explored = (expBits & vBit) != 0u;
+
+				if (allied || inSight || (!fogMatch && !underGap && explored))
+					mask |= (1u << static_cast<uint32_t>(pViewer->ArrayIndex));
+			}
+
+			return mask;
+		}
+
+		uint32_t ComputeTelemetryKnownBuildingMask(const BuildingClass* pBld, uint32_t seenMask,
+			const std::vector<const HouseClass*>& viewers) noexcept
+		{
+			if (!pBld)
+				return 0u;
+
+			uint32_t mask = 0u;
+
+			for (size_t v = 0u; v < viewers.size() && v < 8u; ++v)
+			{
+				const HouseClass* pViewer = viewers[v];
+
+				if (!pViewer || pViewer->ArrayIndex < 0 || pViewer->ArrayIndex >= 32)
+					continue;
+
+				if (pBld->Owner && (pViewer == pBld->Owner || pViewer->IsAlliedWith(pBld->Owner)))
+					continue;
+
+				const uint32_t hBit = (1u << static_cast<uint32_t>(pViewer->ArrayIndex));
+
+				if ((seenMask & hBit) != 0u || IsEnemyBuildingKnownToV2(pViewer, pBld))
+					mask |= hBit;
+			}
+
+			return mask;
+		}
+
+		void AppendTopTypeCounts(std::string& out, const std::unordered_map<const char*, int>& counts, size_t maxEntries) noexcept
+		{
+			std::vector<std::pair<const char*, int>> items;
+			items.reserve(counts.size());
+
+			for (const auto& kv : counts)
+			{
+				if (kv.first && kv.first[0] && kv.second > 0)
+					items.emplace_back(kv.first, kv.second);
+			}
+
+			std::sort(items.begin(), items.end(), [](const auto& a, const auto& b)
+			{
+				if (a.second != b.second)
+					return a.second > b.second;
+
+				return std::strcmp(a.first, b.first) < 0;
+			});
+
+			if (items.size() > maxEntries)
+				items.resize(maxEntries);
+
+			std::string joined;
+
+			for (size_t i = 0u; i < items.size(); ++i)
+			{
+				if (i > 0u)
+					joined.push_back(';');
+
+				joined.append(items[i].first);
+				char numBuf[16] {};
+				const int n = std::snprintf(numBuf, sizeof(numBuf), ":%d", items[i].second);
+
+				if (n > 0)
+					joined.append(numBuf, static_cast<size_t>(n));
+			}
+
+			AppendJsonEscaped(out, joined.c_str());
+		}
+
+		void AppendRadarPointDetails(std::string& out, const TechnoClass* pTechno, const RadarProjection& proj,
+			bool withWaypoints) noexcept
+		{
+			const int hp = ComputeTechnoHealthPctInt(pTechno);
+			auto const pFoot = abstract_cast<const FootClass*>(pTechno);
+			const int mega = pFoot ? static_cast<int>(pFoot->MegaMission) : -1;
+
+			char headBuf[64] {};
+			const int nHead = std::snprintf(headBuf, sizeof(headBuf), ",%u,%d,%d,%d,",
+				static_cast<unsigned>(pTechno->UniqueID), hp, static_cast<int>(pTechno->CurrentMission), mega);
+
+			if (nHead > 0)
+				out.append(headBuf, static_cast<size_t>(nHead));
+
+			if (AbstractClass* const pTarget = pTechno->Target)
+			{
+				const CellStruct targetCell = CellClass::Coord2Cell(pTarget->GetCoords());
+				auto const pTargetTechno = abstract_cast<const TechnoClass*>(pTarget);
+				const int targetHp = pTargetTechno ? ComputeTechnoHealthPctInt(pTargetTechno) : -1;
+				out.push_back('[');
+				proj.AppendPair(out, targetCell);
+				char tBuf[64] {};
+				const int tn = std::snprintf(tBuf, sizeof(tBuf), ",%d,%u,%d,%d]",
+					targetHp,
+					pTargetTechno ? static_cast<unsigned>(pTargetTechno->UniqueID) : 0u,
+					static_cast<int>(targetCell.X),
+					static_cast<int>(targetCell.Y));
+
+				if (tn > 0)
+					out.append(tBuf, static_cast<size_t>(tn));
+			}
+			else
+			{
+				out.push_back('0');
+			}
+
+			out.push_back(',');
+
+			if (pFoot)
+			{
+				AbstractClass* const pDest = pFoot->Destination ? pFoot->Destination : pFoot->MegaDestination;
+				const CellStruct immCell = pDest ? CellClass::Coord2Cell(pDest->GetCoords()) : CellStruct::Empty;
+
+				if (!withWaypoints)
+				{
+					if (pDest)
+					{
+						out.push_back('[');
+						proj.AppendWithCell(out, immCell);
+						out.push_back(']');
+					}
+					else
+					{
+						out.push_back('0');
+					}
+				}
+				else
+				{
+					std::vector<CellStruct> wps;
+					wps.reserve(12);
+
+					auto pushWp = [&](CellStruct c)
+					{
+						if (c == CellStruct::Empty || wps.size() >= 12u)
+							return;
+
+						if (!wps.empty() && wps.back() == c)
+							return;
+
+						wps.push_back(c);
+					};
+
+					if (pDest)
+						pushWp(immCell);
+
+					for (int k = 0; k < pFoot->NavQueue.Count && k < 12; ++k)
+					{
+						if (auto const pNav = pFoot->NavQueue.GetItem(k))
+							pushWp(CellClass::Coord2Cell(pNav->GetCoords()));
+					}
+
+					if (pFoot->Owner)
+					{
+						if (auto const pTaskState = GetHouseTaskStateConst(pFoot->Owner))
+						{
+							auto const itLease = pTaskState->Leases.UnitLeases.find(pFoot->UniqueID);
+
+							if (itLease != pTaskState->Leases.UnitLeases.end())
+							{
+								const V2TaskLease& lease = itLease->second;
+
+								if (lease.GoalCell != CellStruct::Empty)
+									pushWp(lease.GoalCell);
+
+								if (auto const pTask = FindActiveTaskConst(*pTaskState, lease.TaskId))
+								{
+									for (size_t wi = static_cast<size_t>(pTask->WaypointCursor);
+										wi < pTask->RouteWaypoints.size() && wps.size() < 12u; ++wi)
+									{
+										pushWp(pTask->RouteWaypoints[wi]);
+									}
+
+									if (pTask->AnchorCell != CellStruct::Empty)
+										pushWp(pTask->AnchorCell);
+								}
+							}
+						}
+					}
+
+					if (!wps.empty())
+					{
+						out.push_back('[');
+
+						for (size_t wi = 0u; wi < wps.size(); ++wi)
+						{
+							if (wi > 0u)
+								out.push_back(',');
+
+							proj.AppendWithCell(out, wps[wi]);
+						}
+
+						out.push_back(']');
+					}
+					else
+					{
+						out.push_back('0');
+					}
+				}
+			}
+			else
+			{
+				out.push_back('0');
+			}
+
+			out.push_back(',');
+
+			const char* transformId = "";
+			auto const pType = pTechno->GetTechnoType();
+
+			if (auto const pUnitType = abstract_cast<const UnitTypeClass*>(pType); pUnitType && pUnitType->DeploysInto)
+				transformId = pUnitType->DeploysInto->ID;
+			else if (auto const pBldType = abstract_cast<const BuildingTypeClass*>(pType); pBldType && pBldType->UndeploysInto)
+				transformId = pBldType->UndeploysInto->ID;
+
+			AppendJsonEscaped(out, transformId);
+
+			const CellStruct ownCell = pTechno->GetMapCoords();
+			auto const pAsBld = abstract_cast<const BuildingClass*>(pTechno);
+			const int garrison = pAsBld ? pAsBld->Occupants.Count : 0;
+			const int bunkered = (pAsBld && pAsBld->BunkerLinkedItem) ? 1 : 0;
+
+			char tailBuf[64] {};
+			const int tn = std::snprintf(tailBuf, sizeof(tailBuf), ",%d,%d,%d,%d,",
+				static_cast<int>(ownCell.X), static_cast<int>(ownCell.Y), garrison, bunkered);
+
+			if (tn > 0)
+				out.append(tailBuf, static_cast<size_t>(tn));
+
+			std::vector<std::pair<const char*, int>> insideTypes;
+
+			auto addInside = [&insideTypes](const TechnoClass* pInside)
+			{
+				auto const pInsideType = pInside ? pInside->GetTechnoType() : nullptr;
+
+				if (!pInsideType || !pInsideType->ID[0])
+					return;
+
+				for (auto& entry : insideTypes)
+				{
+					if (entry.first == pInsideType->ID)
+					{
+						entry.second++;
+						return;
+					}
+				}
+
+				if (insideTypes.size() < 6u)
+					insideTypes.emplace_back(pInsideType->ID, 1);
+			};
+
+			if (pAsBld)
+			{
+				for (int i = 0; i < pAsBld->Occupants.Count; ++i)
+					addInside(pAsBld->Occupants.GetItem(i));
+
+				addInside(pAsBld->BunkerLinkedItem);
+			}
+
+			auto const pTechnoTypeExt = pType ? TechnoTypeExt::TryFetch(pType) : nullptr;
+			const bool fixedPassengers = pTechnoTypeExt && pTechnoTypeExt->NoManualUnload.Get(false);
+			int paxGuard = 0;
+
+			for (auto pPax = fixedPassengers ? nullptr : pTechno->Passengers.GetFirstPassenger();
+				pPax && paxGuard < 32;
+				pPax = abstract_cast<FootClass*>(pPax->NextObject), ++paxGuard)
+			{
+				addInside(pPax);
+			}
+
+			if (auto const pAsUnit = abstract_cast<const UnitClass*>(pTechno))
+			{
+				if (auto const pUnitExt = UnitExt::TryFetch(pAsUnit); pUnitExt && pUnitExt->CarryallCargo)
+					addInside(pUnitExt->CarryallCargo);
+			}
+
+			std::string insideStr;
+
+			for (size_t i = 0u; i < insideTypes.size(); ++i)
+			{
+				if (i > 0u)
+					insideStr.push_back(';');
+
+				insideStr.append(insideTypes[i].first);
+				char cBuf[16] {};
+				const int cn = std::snprintf(cBuf, sizeof(cBuf), ":%d", insideTypes[i].second);
+
+				if (cn > 0)
+					insideStr.append(cBuf, static_cast<size_t>(cn));
+			}
+
+			AppendJsonEscaped(out, insideStr.c_str());
+		}
+
+		void PublishTelemetryNow(bool finished, V2EndReason endReason, uint8_t winnerPolicySlot,
+			uint32_t viewRequest = 0u) noexcept
 		{
 			if (!IsTelemetryOpen())
 				return;
@@ -880,15 +1501,124 @@ namespace NeuralAIv2
 			snap.BrainFnv1a64[0] = State.BrainSlots[0].Fnv1a64;
 			snap.BrainFnv1a64[1] = State.BrainSlots[1].Fnv1a64;
 
-			const char* mapName = (ScenarioClass::Instance && ScenarioClass::Instance->FileName[0])
+			const bool withVision = (viewRequest != 0u);
+			const int viewHouse = (viewRequest >= 2u) ? static_cast<int>(viewRequest - 2u) : -1;
+			const bool fogMatch = IsFogOfWarMatchV2();
+
+			const RadarProjection proj = BuildRadarProjection();
+			RefreshCachedOreFields(static_cast<int>(snap.Frame));
+
+			std::vector<const HouseClass*> combatHouses;
+			combatHouses.reserve(8);
+
+			for (auto const pHouse : HouseClass::Array)
+			{
+				if (!pHouse || pHouse->IsNeutral() || NeuralAI::IsSpectatorHouse(pHouse))
+					continue;
+
+				if (pHouse->ArrayIndex < 0 || pHouse->ArrayIndex >= static_cast<int>(MAX_HOUSES))
+					continue;
+
+				if (combatHouses.size() >= 8u)
+					break;
+
+				combatHouses.push_back(pHouse);
+			}
+
+			UpdateTelemetryVisionGrids(combatHouses, withVision);
+
+			// Precompute per-house defense counts, building/unit compositions, and refinery hubs
+			std::array<int, MAX_HOUSES> houseDefenses {};
+			std::array<std::unordered_map<const char*, int>, MAX_HOUSES> houseBldCounts;
+			std::array<std::unordered_map<const char*, int>, MAX_HOUSES> houseUnitCounts;
+			std::vector<std::pair<CellStruct, int>> refineryHubs;
+
+			for (auto const pBld : BuildingClass::Array)
+			{
+				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Owner || !pBld->Type
+					|| pBld->Type->InvisibleInGame || pBld->Owner->IsNeutral())
+				{
+					continue;
+				}
+
+				const int hIdx = pBld->Owner->ArrayIndex;
+
+				if (hIdx < 0 || hIdx >= static_cast<int>(MAX_HOUSES))
+					continue;
+
+				if (pBld->Type->IsBaseDefense)
+					houseDefenses[static_cast<size_t>(hIdx)]++;
+
+				if (pBld->Type->Refinery || pBld->Type->ResourceDestination)
+					refineryHubs.emplace_back(pBld->GetMapCoords(), hIdx);
+
+				if (pBld->Type->ID[0])
+					houseBldCounts[static_cast<size_t>(hIdx)][pBld->Type->ID]++;
+			}
+
+			auto tallyMobile = [&](const TechnoClass* pTechno)
+			{
+				if (!pTechno || pTechno->InLimbo || !pTechno->IsAlive || !pTechno->Owner || pTechno->Owner->IsNeutral())
+					return;
+
+				const int hIdx = pTechno->Owner->ArrayIndex;
+
+				if (hIdx < 0 || hIdx >= static_cast<int>(MAX_HOUSES))
+					return;
+
+				auto const pType = pTechno->GetTechnoType();
+
+				if (pType && pType->ID[0])
+					houseUnitCounts[static_cast<size_t>(hIdx)][pType->ID]++;
+			};
+
+			for (auto const pUnit : UnitClass::Array)
+				tallyMobile(pUnit);
+
+			for (auto const pInf : InfantryClass::Array)
+				tallyMobile(pInf);
+
+			for (auto const pAir : AircraftClass::Array)
+				tallyMobile(pAir);
+
+			// Compute holder house for each cached ore field (nearest refinery within Chebyshev 14)
+			std::vector<int> oreHolders(State.CachedOreFields.size(), -1);
+
+			for (size_t fi = 0u; fi < State.CachedOreFields.size(); ++fi)
+			{
+				int holder = -1;
+				int bestDist = 15;
+				const CellStruct fc = State.CachedOreFields[fi].Cell;
+
+				for (const auto& [hubCell, hubHouse] : refineryHubs)
+				{
+					const int d = std::max(std::abs(hubCell.X - fc.X), std::abs(hubCell.Y - fc.Y));
+
+					if (d < bestDist)
+					{
+						bestDist = d;
+						holder = hubHouse;
+					}
+				}
+
+				oreHolders[fi] = holder;
+			}
+
+			const char* mapFile = (ScenarioClass::Instance && ScenarioClass::Instance->FileName[0])
 				? ScenarioClass::Instance->FileName
 				: "";
-			const int mapW = (MapClass::Instance.VisibleRect.Width > 0)
-				? MapClass::Instance.VisibleRect.Width
-				: MapClass::Instance.MapRect.Width;
-			const int mapH = (MapClass::Instance.VisibleRect.Height > 0)
-				? MapClass::Instance.VisibleRect.Height
-				: MapClass::Instance.MapRect.Height;
+			char mapNameBuf[96] {};
+
+			if (ScenarioClass::Instance && ScenarioClass::Instance->Name[0])
+			{
+				WideCharToMultiByte(CP_UTF8, 0u, ScenarioClass::Instance->Name, -1,
+					mapNameBuf, static_cast<int>(sizeof(mapNameBuf)), nullptr, nullptr);
+				mapNameBuf[sizeof(mapNameBuf) - 1u] = '\0';
+			}
+
+			const char* mapName = mapNameBuf[0]
+				? mapNameBuf
+				: ((ScenarioClass::Instance && ScenarioClass::Instance->UIName[0]) ? ScenarioClass::Instance->UIName : mapFile);
 
 			char scenarioCode[16] {};
 
@@ -904,50 +1634,48 @@ namespace NeuralAIv2
 
 			json.clear();
 
-			char tmp[512] {};
+			char tmp[640] {};
 			int n = std::snprintf(tmp, sizeof(tmp),
-				"{\"slot\":%u,\"matchId\":%u,\"mapName\":",
-				snap.SlotIndex, snap.MatchId);
+				"{\"slot\":%u,\"matchId\":%u,\"pid\":%u,\"mapFile\":",
+				snap.SlotIndex, snap.MatchId, static_cast<unsigned>(GetCurrentProcessId()));
 
 			if (n > 0)
 				json.append(tmp, static_cast<size_t>(n));
 
+			AppendJsonEscaped(json, mapFile);
+			json.append(",\"mapName\":");
 			AppendJsonEscaped(json, mapName);
 
 			n = std::snprintf(tmp, sizeof(tmp),
-				",\"mapW\":%d,\"mapH\":%d,\"scenarioId\":%u,\"scenarioCode\":\"%s\","
-				"\"frame\":%u,\"maxFrames\":%u,\"fps\":%u,\"avgInfUs\":%u,\"p99InfUs\":%u,"
-				"\"steps\":%u,\"stepsWritten\":%u,\"finished\":%s,\"endReason\":%u,\"winnerSlot\":%u,\"houses\":[",
-				mapW, mapH, static_cast<unsigned>(snap.ScenarioId), scenarioCode,
-				snap.Frame, snap.MaxFrames, snap.MeasuredFps, snap.AvgInferenceUs, snap.P99InferenceUs,
+				",\"scenarioId\":%u,\"scenarioCode\":\"%s\",\"frame\":%u,\"maxFrames\":%u,\"fps\":%u,"
+				"\"avgInfUs\":%u,\"p99InfUs\":%u,\"steps\":%u,\"stepsWritten\":%u,\"finished\":%s,"
+				"\"endReason\":%u,\"winnerSlot\":%u,"
+				"\"mapGeom\":{\"mapRect\":[%d,%d],\"visibleRect\":[%d,%d,%d,%d],\"iso\":%s,\"bounds\":[%d,%d,%d,%d]},"
+				"\"houses\":[",
+				static_cast<unsigned>(snap.ScenarioId), scenarioCode,
+				snap.Frame, snap.MaxFrames, snap.MeasuredFps,
+				snap.AvgInferenceUs, snap.P99InferenceUs,
 				snap.RolloutStepsWritten, snap.RolloutStepsWritten,
-				finished ? "true" : "false", static_cast<unsigned>(snap.EndReason),
-				static_cast<unsigned>(snap.WinnerPolicySlot));
+				finished ? "true" : "false",
+				static_cast<unsigned>(snap.EndReason),
+				static_cast<unsigned>(snap.WinnerPolicySlot),
+				proj.MapW, proj.MapH,
+				proj.LocalX, proj.LocalY, proj.LocalW, proj.LocalH,
+				proj.HasIsoBounds ? "true" : "false",
+				proj.MinMapX, proj.MinMapY, proj.SpanX, proj.SpanY);
 
 			if (n > 0)
 				json.append(tmp, static_cast<size_t>(n));
 
-			std::array<int8_t, MAX_HOUSES> houseRadarSlot {};
-			houseRadarSlot.fill(-1);
-			int nextRadarSlot = 0;
-			bool firstHouse = true;
-
-			for (auto const pHouse : HouseClass::Array)
+			for (size_t hi = 0u; hi < combatHouses.size(); ++hi)
 			{
-				if (!pHouse || pHouse->IsNeutral() || NeuralAI::IsSpectatorHouse(pHouse))
-					continue;
-
-				if (pHouse->ArrayIndex < 0 || pHouse->ArrayIndex >= static_cast<int>(MAX_HOUSES))
-					continue;
-
-				if (nextRadarSlot >= 8)
-					break;
-
+				const HouseClass* pHouse = combatHouses[hi];
 				const size_t h = static_cast<size_t>(pHouse->ArrayIndex);
-				const int rSlot = nextRadarSlot++;
-				houseRadarSlot[h] = static_cast<int8_t>(rSlot);
 
-				const char* houseName = (pHouse->Type && pHouse->Type->ID[0])
+				if (hi > 0u)
+					json.push_back(',');
+
+				const char* countryName = (pHouse->Type && pHouse->Type->ID[0])
 					? pHouse->Type->ID
 					: (pHouse->PlainName[0] ? pHouse->PlainName : "House");
 
@@ -972,45 +1700,110 @@ namespace NeuralAIv2
 					aiKind = "v1";
 
 				const int32_t nw = ComputeHouseNetWorth(pHouse);
-
-				if (!firstHouse)
-					json.push_back(',');
-
-				firstHouse = false;
-
-				n = std::snprintf(tmp, sizeof(tmp), "{\"radarSlot\":%d,\"index\":%d,\"name\":",
-					rSlot, pHouse->ArrayIndex);
-
-				if (n > 0)
-					json.append(tmp, static_cast<size_t>(n));
-
-				AppendJsonEscaped(json, houseName);
-				json.append(",\"side\":");
-				AppendJsonEscaped(json, sideName);
+				const int32_t score = ComputeHouseScore(pHouse);
+				const int totalMobile = pHouse->OwnedUnits + pHouse->OwnedInfantry + pHouse->OwnedAircraft;
+				const int policyOut = (State.HousePolicySlot[h] >= 0) ? static_cast<int>(State.HousePolicySlot[h]) : 0;
 
 				n = std::snprintf(tmp, sizeof(tmp),
-					",\"policySlot\":%d,\"aiKind\":\"%s\",\"color\":[%u,%u,%u],"
-					"\"credits\":%ld,\"buildings\":%d,\"units\":%d,\"infantry\":%d,\"aircraft\":%d,"
-					"\"killedUnits\":%d,\"killedBuildings\":%d,\"netWorth\":%d,\"objQ16\":%d,\"defeated\":%s,"
-					"\"activeTasks\":[",
-					static_cast<int>(State.HousePolicySlot[h]),
-					aiKind,
-					static_cast<unsigned>(pHouse->Color.R),
-					static_cast<unsigned>(pHouse->Color.G),
-					static_cast<unsigned>(pHouse->Color.B),
+					"{\"idx\":%d,\"side\":%d,\"country\":%d,\"credits\":%ld,\"killedUnits\":%d,\"killedBlds\":%d,"
+					"\"ownedUnits\":%d,\"ownedBlds\":%d,\"score\":%d,\"defeated\":%d,\"policy\":%d,"
+					"\"conYards\":%d,\"harvesters\":%d,\"refineries\":%d,\"warFactories\":%d,\"barracks\":%d,\"defenses\":%d,"
+					"\"aiKind\":\"%s\",\"powerOutput\":%d,\"powerDrain\":%d,\"ownedInf\":%d,\"ownedAir\":%d,"
+					"\"netWorth\":%d,\"objQ16\":%d,\"color\":[%u,%u,%u],\"sideName\":",
+					pHouse->ArrayIndex,
+					pHouse->SideIndex,
+					pHouse->Type ? pHouse->Type->ArrayIndex : -1,
 					pHouse->Available_Money(),
-					pHouse->OwnedBuildings,
-					pHouse->OwnedUnits,
-					pHouse->OwnedInfantry,
-					pHouse->OwnedAircraft,
 					pHouse->TotalKilledUnits,
 					pHouse->TotalKilledBuildings,
+					totalMobile,
+					pHouse->OwnedBuildings,
+					score,
+					pHouse->Defeated ? 1 : 0,
+					policyOut,
+					pHouse->NumConYards,
+					pHouse->CountResourceGatherers,
+					pHouse->CountResourceDestinations,
+					pHouse->NumWarFactories,
+					pHouse->NumBarracks,
+					houseDefenses[h],
+					aiKind,
+					pHouse->PowerOutput,
+					pHouse->PowerDrain,
+					pHouse->OwnedInfantry,
+					pHouse->OwnedAircraft,
 					nw,
 					GetScenarioObjectiveForHouse(pHouse->ArrayIndex),
-					pHouse->Defeated ? "true" : "false");
+					static_cast<unsigned>(pHouse->Color.R),
+					static_cast<unsigned>(pHouse->Color.G),
+					static_cast<unsigned>(pHouse->Color.B));
 
 				if (n > 0)
 					json.append(tmp, static_cast<size_t>(n));
+
+				AppendJsonEscaped(json, sideName);
+				json.append(",\"countryName\":");
+				AppendJsonEscaped(json, countryName);
+
+				json.append(",\"blds\":");
+				AppendTopTypeCounts(json, houseBldCounts[h], 10u);
+
+				json.append(",\"units\":");
+				AppendTopTypeCounts(json, houseUnitCounts[h], 12u);
+
+				json.append(",\"prod\":[");
+				int prodEntries = 0;
+
+				for (auto const pFac : FactoryClass::Array)
+				{
+					if (prodEntries >= 10)
+						break;
+
+					if (!pFac || pFac->Owner != pHouse || !pFac->Object)
+						continue;
+
+					auto const pType = pFac->Object->GetTechnoType();
+
+					if (!pType || !pType->ID[0])
+						continue;
+
+					int kind = 2;
+
+					switch (pFac->Object->WhatAmI())
+					{
+					case AbstractType::Building:
+						kind = 0;
+						break;
+					case AbstractType::Infantry:
+						kind = 1;
+						break;
+					case AbstractType::Aircraft:
+						kind = 3;
+						break;
+					default:
+						if (pType->Naval)
+							kind = 4;
+
+						break;
+					}
+
+					const int pct = std::clamp((pFac->Production.Value * 100) / TelemetryProductionSteps, 0, 100);
+
+					if (prodEntries > 0)
+						json.push_back(',');
+
+					json.push_back('[');
+					AppendJsonEscaped(json, pType->ID);
+					n = std::snprintf(tmp, sizeof(tmp), ",%d,%d]", kind, pct);
+
+					if (n > 0)
+						json.append(tmp, static_cast<size_t>(n));
+
+					prodEntries++;
+				}
+
+				json.append("],\"activeTasks\":[");
+				CellStruct expandClaimCell { CellStruct::Empty };
 
 				if (auto const pTaskState = GetHouseTaskStateConst(pHouse))
 				{
@@ -1021,8 +1814,14 @@ namespace NeuralAIv2
 						if (task.State == V2TaskState::Completed || task.State == V2TaskState::Aborted)
 							continue;
 
+						if (task.Primitive == V2PrimitiveId::ExpandOrFortifyZone
+							&& expandClaimCell == CellStruct::Empty && task.AnchorCell != CellStruct::Empty)
+						{
+							expandClaimCell = task.AnchorCell;
+						}
+
 						if (emittedTasks >= 4)
-							break;
+							continue;
 
 						if (emittedTasks > 0)
 							json.push_back(',');
@@ -1044,43 +1843,380 @@ namespace NeuralAIv2
 					}
 				}
 
-				json.append("],\"producing\":[");
+				json.append("],\"claim\":");
 
-				int emittedProd = 0;
-
-				for (auto const pFac : FactoryClass::Array)
+				if (expandClaimCell != CellStruct::Empty)
 				{
-					if (!pFac || pFac->Owner != pHouse || !pFac->Object)
-						continue;
+					json.push_back('[');
+					proj.AppendWithCell(json, expandClaimCell);
+					json.append(",1,-1,-1]");
+				}
+				else
+				{
+					const CellStruct baseCell = (pHouse->ConYards.Count > 0 && pHouse->ConYards[0])
+						? pHouse->ConYards[0]->GetMapCoords()
+						: pHouse->BaseCenter;
+					int bestOreIdx = -1;
+					int bestOreDist = 0x7FFFFFFF;
 
-					auto const pType = pFac->Object->GetTechnoType();
+					if (baseCell != CellStruct::Empty)
+					{
+						for (size_t fi = 0u; fi < State.CachedOreFields.size(); ++fi)
+						{
+							if (oreHolders[fi] != -1)
+								continue;
 
-					if (!pType || !pType->ID[0])
-						continue;
+							const CellStruct fc = State.CachedOreFields[fi].Cell;
+							const int d = std::abs(fc.X - baseCell.X) + std::abs(fc.Y - baseCell.Y);
 
-					if (emittedProd >= 5)
-						break;
+							if (d < bestOreDist)
+							{
+								bestOreDist = d;
+								bestOreIdx = static_cast<int>(fi);
+							}
+						}
+					}
 
-					if (emittedProd > 0)
-						json.push_back(',');
+					if (bestOreIdx >= 0)
+					{
+						const TelemetryOreField& f = State.CachedOreFields[static_cast<size_t>(bestOreIdx)];
+						json.push_back('[');
+						proj.AppendWithCell(json, f.Cell);
+						n = std::snprintf(tmp, sizeof(tmp), ",0,%d,%d]",
+							f.HasSpawnerTree ? static_cast<int>(f.TreeCell.X) : -1,
+							f.HasSpawnerTree ? static_cast<int>(f.TreeCell.Y) : -1);
 
-					AppendJsonEscaped(json, pType->ID);
-					emittedProd++;
+						if (n > 0)
+							json.append(tmp, static_cast<size_t>(n));
+					}
+					else
+					{
+						json.append("null");
+					}
 				}
 
-				json.append("]}");
+				json.push_back('}');
 			}
 
-			BuildTelemetryRadarFrame(houseRadarSlot, snap.Frame);
+			json.append("],\"oreFields\":[");
+			const size_t oreStartLen = json.size();
 
-			n = std::snprintf(tmp, sizeof(tmp), "],\"radarW\":%d,\"radarH\":%d,\"radarB64\":\"",
-				TelemetryRadarSide, TelemetryRadarSide);
+			for (size_t fi = 0u; fi < State.CachedOreFields.size(); ++fi)
+			{
+				if (json.size() - oreStartLen > 12000u)
+					break;
 
-			if (n > 0)
-				json.append(tmp, static_cast<size_t>(n));
+				const TelemetryOreField& f = State.CachedOreFields[fi];
 
-			AppendBase64(json, State.TelemetryFrameRadar.data(), State.TelemetryFrameRadar.size());
-			json.append("\"}");
+				if (fi > 0u)
+					json.push_back(',');
+
+				json.push_back('[');
+				proj.AppendWithCell(json, f.Cell);
+				n = std::snprintf(tmp, sizeof(tmp), ",%d,%d,%d]",
+					f.OreCells, f.HasSpawnerTree ? 1 : 0, oreHolders[fi]);
+
+				if (n > 0)
+					json.append(tmp, static_cast<size_t>(n));
+			}
+
+			json.append("],\"radar\":[");
+			bool firstPt = true;
+			int ptCount = 0;
+
+			auto emitRadarPoint = [&](const TechnoClass* pTechno, CellStruct c, int ownerIdx, int ptKind,
+				const char* pId, const char* pName, const BuildingClass* pBldForKnown)
+			{
+				if (!firstPt)
+					json.push_back(',');
+
+				firstPt = false;
+				json.push_back('[');
+				proj.AppendPair(json, c);
+				n = std::snprintf(tmp, sizeof(tmp), ",%d,%d,", ownerIdx, ptKind);
+
+				if (n > 0)
+					json.append(tmp, static_cast<size_t>(n));
+
+				AppendJsonEscaped(json, pId ? pId : "");
+				json.push_back(',');
+				AppendJsonEscaped(json, pName ? pName : "");
+				AppendRadarPointDetails(json, pTechno, proj, withVision);
+
+				if (withVision)
+				{
+					const uint32_t seenMask = ComputeTelemetrySeenMask(c, pTechno->Owner, combatHouses, fogMatch);
+					const uint32_t knownMask = pBldForKnown
+						? ComputeTelemetryKnownBuildingMask(pBldForKnown, seenMask, combatHouses)
+						: 0u;
+					n = std::snprintf(tmp, sizeof(tmp), ",%u,%u", seenMask, knownMask);
+
+					if (n > 0)
+						json.append(tmp, static_cast<size_t>(n));
+				}
+
+				json.push_back(']');
+				ptCount++;
+			};
+
+			for (auto const pBld : BuildingClass::Array)
+			{
+				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Owner || !pBld->Type
+					|| pBld->Type->InvisibleInGame || pBld->Owner->IsNeutral() || NeuralAI::IsSpectatorHouse(pBld->Owner))
+				{
+					continue;
+				}
+
+				if (pBld->Type->CanBeOccupied && !pBld->Type->BaseNormal && !pBld->Type->ConstructionYard
+					&& pBld->Type->TechLevel < 0 && pBld->Occupants.Count == 0)
+				{
+					continue;
+				}
+
+				if (ptCount >= 900 || json.size() > 185000u)
+					break;
+
+				const CellStruct c = pBld->GetMapCoords();
+
+				if (c.X <= 1 && c.Y <= 1)
+					continue;
+
+				const bool isDeployedVehicleBld = pBld->Type->ResourceGatherer
+					|| (pBld->Type->UndeploysInto != nullptr && !pBld->Type->ConstructionYard
+						&& !pBld->Type->BaseNormal && !pBld->Type->Refinery);
+				auto const pBldCell = pBld->GetCell();
+				const bool navalBld = pBld->Type->Naval || (pBldCell && pBldCell->LandType == LandType::Water);
+				const int ptKind = (isDeployedVehicleBld ? 3 : (pBld->Type->IsBaseDefense ? 2 : 1))
+					+ (navalBld ? RadarNavalFlag : 0);
+
+				emitRadarPoint(pBld, c, pBld->Owner->ArrayIndex, ptKind, pBld->Type->ID, pBld->Type->Name, pBld);
+			}
+
+			for (auto const pUnit : UnitClass::Array)
+			{
+				if (!pUnit || pUnit->InLimbo || !pUnit->IsAlive || !pUnit->Owner
+					|| pUnit->Owner->IsNeutral() || NeuralAI::IsSpectatorHouse(pUnit->Owner))
+				{
+					continue;
+				}
+
+				if (ptCount >= 1700 || json.size() > 215000u)
+					break;
+
+				auto const pUnitType = pUnit->Type;
+				const bool flies = pUnitType && (pUnitType->JumpJet || pUnitType->BalloonHover
+					|| pUnitType->ConsideredAircraft || pUnitType->MovementZone == MovementZone::Fly || pUnit->IsInAir());
+				const MovementZone unitZone = pUnitType ? pUnitType->MovementZone : MovementZone::None;
+				const bool amphibious = pUnitType && (pUnitType->SpeedType == SpeedType::Amphibious
+					|| unitZone == MovementZone::Amphibious || unitZone == MovementZone::AmphibiousCrusher
+					|| unitZone == MovementZone::AmphibiousDestroyer);
+				const bool hover = pUnitType && (pUnitType->SpeedType == SpeedType::Hover
+					|| pUnitType->Locomotor == LocomotionClass::CLSIDs::Hover);
+				auto const pUnitCell = pUnit->GetCell();
+				const bool amphibiousOnWater = amphibious && !hover && !pUnit->OnBridge
+					&& pUnitCell && pUnitCell->LandType == LandType::Water;
+				const bool naval = pUnitType && !flies && (pUnitType->Naval || amphibiousOnWater);
+				const int ptKind = (flies ? 4 : 0) + (naval ? RadarNavalFlag : 0);
+
+				emitRadarPoint(pUnit, pUnit->GetMapCoords(), pUnit->Owner->ArrayIndex, ptKind,
+					pUnitType ? pUnitType->ID : "", pUnitType ? pUnitType->Name : "", nullptr);
+			}
+
+			for (auto const pAir : AircraftClass::Array)
+			{
+				if (!pAir || pAir->InLimbo || !pAir->IsAlive || !pAir->Owner
+					|| pAir->Owner->IsNeutral() || NeuralAI::IsSpectatorHouse(pAir->Owner))
+				{
+					continue;
+				}
+
+				if (ptCount >= 1700 || json.size() > 215000u)
+					break;
+
+				emitRadarPoint(pAir, pAir->GetMapCoords(), pAir->Owner->ArrayIndex, 4,
+					pAir->Type ? pAir->Type->ID : "", pAir->Type ? pAir->Type->Name : "", nullptr);
+			}
+
+			for (auto const pInf : InfantryClass::Array)
+			{
+				if (!pInf || pInf->InLimbo || !pInf->IsAlive || !pInf->Owner
+					|| pInf->Owner->IsNeutral() || NeuralAI::IsSpectatorHouse(pInf->Owner))
+				{
+					continue;
+				}
+
+				if (ptCount >= 2400 || json.size() > 240000u)
+					break;
+
+				auto const pInfCell = pInf->GetCell();
+				const bool swimming = !pInf->SlaveOwner && !pInf->OnBridge && !pInf->IsInAir()
+					&& pInfCell && pInfCell->LandType == LandType::Water;
+				const int ptKind = pInf->SlaveOwner ? -1 : (swimming ? RadarNavalFlag : 0);
+
+				emitRadarPoint(pInf, pInf->GetMapCoords(), pInf->Owner->ArrayIndex, ptKind,
+					pInf->Type ? pInf->Type->ID : "", pInf->Type ? pInf->Type->Name : "", nullptr);
+			}
+
+			json.push_back(']');
+
+			if (withVision && viewHouse >= 0)
+			{
+				int viewPos = -1;
+
+				for (size_t v = 0u; v < combatHouses.size() && v < 8u; ++v)
+				{
+					if (combatHouses[v]->ArrayIndex == viewHouse)
+					{
+						viewPos = static_cast<int>(v);
+						break;
+					}
+				}
+
+				if (viewPos >= 0 && State.TelemetrySightBits.size() == TelemetryVisionCells
+					&& State.TelemetryGapBits.size() == TelemetryVisionCells
+					&& State.TelemetryExploredBits.size() == TelemetryVisionCells)
+				{
+					State.SightBitScratch.fill(0u);
+					State.ExploredBitScratch.fill(0u);
+					const uint8_t vBit = static_cast<uint8_t>(1u << viewPos);
+
+					for (int py = 0; py < TelemetrySightGridSide; ++py)
+					{
+						for (int px = 0; px < TelemetrySightGridSide; ++px)
+						{
+							const CellStruct c = proj.UnprojectPixelCenter(px, py);
+
+							if (c.X < 0 || c.X >= TelemetryVisionSide || c.Y < 0 || c.Y >= TelemetryVisionSide)
+								continue;
+
+							const size_t cellIdx = static_cast<size_t>(c.Y) * TelemetryVisionSide + static_cast<size_t>(c.X);
+							const size_t bit = static_cast<size_t>(py) * TelemetrySightGridSide + static_cast<size_t>(px);
+							const uint8_t mask = static_cast<uint8_t>(0x80u >> (bit & 7u));
+
+							const bool inSight = (State.TelemetrySightBits[cellIdx] & vBit) != 0u;
+							const bool underGap = (State.TelemetryGapBits[cellIdx] & vBit) != 0u;
+							const bool explored = (State.TelemetryExploredBits[cellIdx] & vBit) != 0u;
+
+							if (inSight || (!fogMatch && !underGap && explored))
+								State.SightBitScratch[bit >> 3] |= mask;
+
+							if (inSight || (!underGap && explored))
+								State.ExploredBitScratch[bit >> 3] |= mask;
+						}
+					}
+
+					n = std::snprintf(tmp, sizeof(tmp), ",\"viewAs\":{\"house\":%d,\"side\":%d,\"fog\":%s,\"sight\":\"",
+						viewHouse, TelemetrySightGridSide, fogMatch ? "true" : "false");
+
+					if (n > 0)
+						json.append(tmp, static_cast<size_t>(n));
+
+					AppendBase64(json, State.SightBitScratch.data(), State.SightBitScratch.size());
+					json.append("\",\"explored\":\"");
+					AppendBase64(json, State.ExploredBitScratch.data(), State.ExploredBitScratch.size());
+					json.append("\"}");
+				}
+			}
+
+			// Emit V2 spatial nodes and active tactical task vectors for the HD radar V2 Orders overlay
+			const HouseClass* pGraphHouse = nullptr;
+
+			for (const HouseClass* pH : combatHouses)
+			{
+				const size_t h = static_cast<size_t>(pH->ArrayIndex);
+
+				if (!State.HouseAssignedToV2[h])
+					continue;
+
+				if (viewHouse >= 0 && pH->ArrayIndex == viewHouse)
+				{
+					pGraphHouse = pH;
+					break;
+				}
+
+				if (!pGraphHouse || State.HousePolicySlot[h] == 0)
+					pGraphHouse = pH;
+			}
+
+			json.append(",\"v2Overlay\":{\"nodes\":[");
+
+			if (pGraphHouse)
+			{
+				const V2SpatialGraph& graph = GetSpatialGraph(pGraphHouse);
+				const uint8_t nodeCount = std::min<uint8_t>(graph.NodeCount, static_cast<uint8_t>(MAX_SPATIAL_NODES));
+
+				for (uint8_t ni = 0u; ni < nodeCount; ++ni)
+				{
+					const NeuralSpatialNodeMeta& meta = graph.NodeMeta[ni];
+					const V2NodeRuntimeStats& st = graph.NodeStats[ni];
+
+					if (ni > 0u)
+						json.push_back(',');
+
+					json.push_back('[');
+					proj.AppendWithCell(json, CellStruct { meta.CellX, meta.CellY });
+					const int32_t ownPow = st.OwnGroundPower + st.OwnNavalPower + st.OwnAirPower;
+					const int32_t enemyPow = st.EnemyGroundArmyVal + st.EnemyNavalVal + st.EnemyAirVal;
+					n = std::snprintf(tmp, sizeof(tmp), ",%u,%u,%d,%d,%d]",
+						static_cast<unsigned>(ni),
+						static_cast<unsigned>(meta.AnchorFlags),
+						ownPow,
+						enemyPow,
+						st.FogFairOreVal);
+
+					if (n > 0)
+						json.append(tmp, static_cast<size_t>(n));
+				}
+			}
+
+			json.append("],\"tasks\":[");
+			bool firstTask = true;
+
+			for (const HouseClass* pH : combatHouses)
+			{
+				if (!State.HouseAssignedToV2[static_cast<size_t>(pH->ArrayIndex)])
+					continue;
+
+				auto const pTaskState = GetHouseTaskStateConst(pH);
+
+				if (!pTaskState)
+					continue;
+
+				for (const V2TacticalTask& task : pTaskState->ActiveTasks)
+				{
+					if (task.State == V2TaskState::Completed || task.State == V2TaskState::Aborted)
+						continue;
+
+					const CellStruct targetCell = (task.AnchorCell != CellStruct::Empty)
+						? task.AnchorCell
+						: GetSpatialNodeCell(pH, task.TargetNodeId);
+
+					if (!firstTask)
+						json.push_back(',');
+
+					firstTask = false;
+					n = std::snprintf(tmp, sizeof(tmp), "[%d,", pH->ArrayIndex);
+
+					if (n > 0)
+						json.append(tmp, static_cast<size_t>(n));
+
+					AppendJsonEscaped(json, PrimitiveShortName(task.Primitive));
+					n = std::snprintf(tmp, sizeof(tmp), ",%u,", static_cast<unsigned>(task.TargetNodeId));
+
+					if (n > 0)
+						json.append(tmp, static_cast<size_t>(n));
+
+					proj.AppendPair(json, targetCell);
+					n = std::snprintf(tmp, sizeof(tmp), ",%u,%u]",
+						static_cast<unsigned>(task.MemberUids.size()),
+						static_cast<unsigned>(task.Posture));
+
+					if (n > 0)
+						json.append(tmp, static_cast<size_t>(n));
+				}
+			}
+
+			json.append("]}}");
 
 			const uint32_t publishLen = static_cast<uint32_t>(std::min<size_t>(json.size(), TelemetryJsonBufBytes - 1u));
 			PublishTelemetry(snap, json.data(), publishLen);
@@ -1343,7 +2479,8 @@ namespace NeuralAIv2
 
 			EmitTerminalRolloutSteps(finalFrame);
 			FinalizeFatesAndOutcomes(finalFrame, endReason, winnerPolicySlot, winnerHouseIdx);
-			PublishTelemetryNow(true, endReason, winnerPolicySlot);
+			PublishTelemetryNow(true, endReason, winnerPolicySlot,
+				(V2TrainSlot >= 0) ? PollViewRequest(V2TrainSlot) : 0u);
 
 			if (State.TraceDesync)
 				LogDesyncTraceTick(finalFrame);
@@ -1488,8 +2625,13 @@ namespace NeuralAIv2
 		State.MeasuredFps = 0u;
 		State.LatencyRing.fill(0u);
 		State.LatencyWriteCount = 0u;
-		State.TelemetryTerrainCached = false;
-		State.TelemetryTerrainRadar.fill(0u);
+		State.OreCacheMatchSerial = -1;
+		State.OreCacheFrame = -100000;
+		State.CachedOreFields.clear();
+		State.TelemetrySightBits.clear();
+		State.TelemetryGapBits.clear();
+		State.TelemetryExploredBits.clear();
+		State.TelemetryViewerHouseIdx.fill(-1);
 
 		ResetScenarioSpawner();
 		ResetSpatialStateForMatch();
@@ -1860,8 +3002,13 @@ namespace NeuralAIv2
 			return;
 		}
 
-		if (frame % 60 == 0)
-			PublishTelemetryNow(false, V2EndReason::None, 255u);
+		if (IsTelemetryOpen() && (frame % 30 == 0))
+		{
+			const uint32_t viewReq = (V2TrainSlot >= 0) ? PollViewRequest(V2TrainSlot) : 0u;
+
+			if (viewReq != 0u || (frame % 60 == 0))
+				PublishTelemetryNow(false, V2EndReason::None, 255u, viewReq);
+		}
 	}
 
 	// ---- Event fan-out entry points declared in V2Bridge.h ----
@@ -2043,12 +3190,14 @@ namespace NeuralAIv2
 	{
 		NoteSpatialMapReshroud(pHouse);
 		OnHumanRecorderMapReshroud(pHouse);
+		ClearTelemetryExploredForHouse(pHouse);
 	}
 
 	void OnRevealWarhead(HouseClass* pHouse, const CoordStruct& coords, int radius) noexcept
 	{
 		NoteSpatialRevealWarhead(pHouse, coords, radius);
 		OnHumanRecorderRevealWarhead(pHouse, coords, radius);
+		RevealTelemetryExploredForHouse(pHouse, coords, radius);
 	}
 
 	void OnSuperWeaponLaunched(SuperClass* pSuper, CellStruct cell) noexcept
