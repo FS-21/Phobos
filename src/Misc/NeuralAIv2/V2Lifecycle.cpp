@@ -2980,7 +2980,7 @@ namespace NeuralAIv2
 				&& (kind == V2SideKind::V2PolicySlot0 || kind == V2SideKind::V2PolicySlot1);
 			State.HouseAssignedToV2[h] = assignV2;
 
-			const uint8_t brainSlot = (kind == V2SideKind::V2PolicySlot1 && IsPolicySlotModelLoaded(1)) ? 1u : 0u;
+			const uint8_t brainSlot = (kind == V2SideKind::V2PolicySlot1 && HasLoadedBrainForSlot(1)) ? 1u : 0u;
 			SetHouseCommanderConfig(pHouse->ArrayIndex, assignV2, brainSlot);
 		}
 
