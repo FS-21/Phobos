@@ -26,6 +26,12 @@ namespace NeuralAIv2
 		HANDLE TelemetryShmHandle = nullptr;
 		V2TelemetryShm* TelemetryShmView = nullptr;
 
+		HANDLE ViewShmHandle = nullptr;
+		const volatile uint32_t* ViewShmView = nullptr;
+		int ViewShmSlot = -1;
+
+		constexpr const char* ShmPrefixView = "Local\\PhobosAIv2_View_";
+
 		uint32_t UpdateCrc32Raw(uint32_t crc, const void* pData, size_t len) noexcept
 		{
 			if (!pData || len == 0)
@@ -67,6 +73,23 @@ namespace NeuralAIv2
 
 				SwitchToThread();
 			}
+		}
+
+		void CloseViewShm() noexcept
+		{
+			if (ViewShmView)
+			{
+				UnmapViewOfFile(const_cast<const uint32_t*>(ViewShmView));
+				ViewShmView = nullptr;
+			}
+
+			if (ViewShmHandle)
+			{
+				CloseHandle(ViewShmHandle);
+				ViewShmHandle = nullptr;
+			}
+
+			ViewShmSlot = -1;
 		}
 
 		void CloseControlShm() noexcept
@@ -719,8 +742,44 @@ namespace NeuralAIv2
 		shm.SeqNo = baseSeq + 2u;
 	}
 
+	uint32_t PollViewRequest(int slotIndex) noexcept
+	{
+		if (slotIndex < 0 || slotIndex > 63)
+			return 0u;
+
+		if (ViewShmView && ViewShmSlot != slotIndex)
+			CloseViewShm();
+
+		if (!ViewShmView)
+		{
+			char shmName[96] {};
+			std::snprintf(shmName, sizeof(shmName), "%s%d", ShmPrefixView, slotIndex);
+
+			HANDLE hMapping = OpenFileMappingA(FILE_MAP_READ, FALSE, shmName);
+
+			if (!hMapping)
+				return 0u;
+
+			const void* pView = MapViewOfFile(hMapping, FILE_MAP_READ, 0, 0, sizeof(uint32_t));
+
+			if (!pView)
+			{
+				CloseHandle(hMapping);
+				return 0u;
+			}
+
+			ViewShmHandle = hMapping;
+			ViewShmView = static_cast<const volatile uint32_t*>(pView);
+			ViewShmSlot = slotIndex;
+		}
+
+		std::atomic_thread_fence(std::memory_order_acquire);
+		return *ViewShmView;
+	}
+
 	void CloseAllIpc() noexcept
 	{
+		CloseViewShm();
 		CloseControlShm();
 		CloseRolloutShm();
 		CloseTelemetryShm();

@@ -84,6 +84,9 @@ namespace NeuralAIv2
 	bool IsTelemetryOpen() noexcept;
 	void PublishTelemetry(const V2TelemetrySnapshot& snap, const char* pJson, uint32_t jsonLen) noexcept;
 
+	// Read-only inspector View-as-House SHM (Local\PhobosAIv2_View_<slot>: 0=closed, 1=open all, 2+house=viewAs house)
+	uint32_t PollViewRequest(int slotIndex) noexcept;
+
 	// Cleanly unmaps and closes all open v2 SHM views and handles
 	void CloseAllIpc() noexcept;
 }
