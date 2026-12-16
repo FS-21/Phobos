@@ -2345,6 +2345,17 @@ namespace NeuralAIv2
 				WriteRolloutFate(i, rec);
 			}
 
+			std::array<int32_t, MAX_HOUSES> houseScores {};
+
+			for (auto const pH : HouseClass::Array)
+			{
+				if (!pH || pH->IsNeutral() || NeuralAI::IsSpectatorHouse(pH))
+					continue;
+
+				if (pH->ArrayIndex >= 0 && pH->ArrayIndex < static_cast<int>(MAX_HOUSES))
+					houseScores[static_cast<size_t>(pH->ArrayIndex)] = ComputeHouseScore(pH);
+			}
+
 			uint8_t activeSlot = 0u;
 
 			for (auto const pHouse : HouseClass::Array)
@@ -2373,7 +2384,7 @@ namespace NeuralAIv2
 				out.SurvivedFrames = pHouse->Defeated
 					? cnt.SurvivedFrames
 					: static_cast<uint32_t>(std::max(0, finalFrame));
-				out.FinalScore = ComputeHouseScore(pHouse);
+				out.FinalScore = houseScores[h];
 				out.FinalNetWorth = ComputeHouseNetWorth(pHouse);
 				out.TotalValueKilled = cnt.TotalValueKilled;
 				out.TotalValueLost = cnt.TotalValueLost;
@@ -2391,10 +2402,37 @@ namespace NeuralAIv2
 				out.BlackoutTicks = cnt.BlackoutTicks;
 				out.ZeroIncomeTicks = cnt.ZeroIncomeTicks;
 
-				// Deterministic integer terminal reward in Q16 matching phase2_rl_curriculum.md §4.4
-				if (endReason == V2EndReason::Stalemate || endReason == V2EndReason::FrameLimit)
+				int32_t bestOppScore = 0;
+
+				for (auto const pOther : HouseClass::Array)
 				{
-					out.TerminalRewardQ16 = -16384; // -0.25 base stalemate penalty
+					if (!pOther || pOther == pHouse || pOther->IsNeutral()
+						|| NeuralAI::IsSpectatorHouse(pOther) || pHouse->IsAlliedWith(pOther))
+					{
+						continue;
+					}
+
+					if (pOther->ArrayIndex >= 0 && pOther->ArrayIndex < static_cast<int>(MAX_HOUSES))
+						bestOppScore = std::max(bestOppScore, houseScores[static_cast<size_t>(pOther->ArrayIndex)]);
+				}
+
+				// Deterministic integer terminal reward in Q16: Stalemate/true-tie -0.25, FrameLimit margin +/-0.375..0.875, KO +1.00..+1.30 / -1.00
+				if (endReason == V2EndReason::Stalemate
+					|| (endReason == V2EndReason::FrameLimit && winnerPolicySlot == 255u))
+				{
+					out.TerminalRewardQ16 = -16384;
+				}
+				else if (endReason == V2EndReason::FrameLimit && winnerPolicySlot <= 1u)
+				{
+					const int64_t ownS = static_cast<int64_t>(std::max<int32_t>(0, out.FinalScore));
+					const int64_t oppS = static_cast<int64_t>(std::max<int32_t>(0, bestOppScore));
+					const int64_t denom = std::max<int64_t>(1LL, ownS + oppS);
+					const int64_t diffAbs = (ownS >= oppS) ? (ownS - oppS) : (oppS - ownS);
+					const int32_t absMarginQ16 = static_cast<int32_t>(
+						std::clamp<int64_t>((diffAbs * 65536LL) / denom, 0LL, 65536LL));
+					const int32_t magQ16 = 24576
+						+ static_cast<int32_t>((static_cast<int64_t>(absMarginQ16) * 32768LL) / 65536LL);
+					out.TerminalRewardQ16 = (out.Won != 0u) ? magQ16 : -magQ16;
 				}
 				else if (out.Won != 0u)
 				{
