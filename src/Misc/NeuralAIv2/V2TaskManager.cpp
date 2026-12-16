@@ -1,4 +1,5 @@
 #include "V2TaskManager.h"
+#include "V2Lifecycle.h"
 
 #include <Misc/NeuralAI/NeuralAI.h>
 
@@ -21,11 +22,6 @@
 
 namespace NeuralAIv2
 {
-	// Forward declarations implemented in V2Lifecycle.cpp
-	bool IsHouseAssignedToV2(const HouseClass* pHouse) noexcept;
-	int GetHousePolicySlot(const HouseClass* pHouse) noexcept;
-	bool HasLoadedBrainForSlot(int policySlot) noexcept;
-
 	namespace
 	{
 		std::array<V2HouseRuntimeState, V2MaxHouses> HouseStates {};
@@ -223,7 +219,12 @@ namespace NeuralAIv2
 		const int lifeSlot = GetHousePolicySlot(pHouse);
 
 		if (IsHouseAssignedToV2(pHouse) && (lifeSlot == 0 || lifeSlot == 1))
-			return HasLoadedBrainForSlot(lifeSlot) || PolicyBrainLoaded[static_cast<size_t>(lifeSlot)];
+		{
+			const int brainSlot = (GetHouseSideKind(pHouse) == V2SideKind::V2PolicySlot1 && HasLoadedBrainForSlot(1))
+				? 1
+				: 0;
+			return HasLoadedBrainForSlot(brainSlot) || PolicyBrainLoaded[static_cast<size_t>(brainSlot)];
+		}
 
 		auto const& st = HouseStates[static_cast<size_t>(pHouse->ArrayIndex)];
 

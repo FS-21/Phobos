@@ -475,15 +475,19 @@ namespace NeuralAIv2
 						}
 					}
 
-					// Pre-refinery anti-softlock: block base defenses and duplicate factories until first refinery exists
-					if (!outPool.InBlackout && !hasActiveIncome && ownedRefineries == 0 && hasLegalRefinery && !isInProg)
+					// Pre-refinery anti-softlock: block base defenses, tank bunkers, and duplicate factories until first refinery exists
+					if (!outPool.InBlackout && !hasActiveIncome && ownedRefineries == 0 && !isInProg)
 					{
-						if (pBld->IsBaseDefense || pBld->BuildCat == BuildCat::Combat)
+						if (pBld->IsBaseDefense || pBld->BuildCat == BuildCat::Combat || pBld->Bunker)
 							continue;
 
 						if (cat >= 0 && facCatCounts[static_cast<size_t>(cat)] >= 1)
 							continue;
 					}
+
+					// Never build empty tank bunkers without a ground war factory
+					if (!isInProg && pBld->Bunker && pHouse->NumWarFactories <= 0)
+						continue;
 
 					// Zero-Income Credit Reserve Shield: never spend below minimum recovery reserve
 					if (!hasActiveIncome && !isInProg && !isIncomeRec)

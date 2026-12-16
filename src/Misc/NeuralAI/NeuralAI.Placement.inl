@@ -6598,6 +6598,12 @@ namespace NeuralAIv1Muscles
 		return ::IsProductionBanned(pHouse, banQueue, typeIdx);
 	}
 
+	void BanProductionType(HouseClass* pHouse, int banQueue, TechnoTypeClass* pType, int banFrames, const char* reason) noexcept
+	{
+		if (pHouse && pType)
+			::BanProductionPick(pHouse, pType, banQueue, banFrames, reason);
+	}
+
 	void WatchUndeliveredPick(HouseClass* pHouse, TechnoTypeClass* pType, int factories) noexcept
 	{
 		::WatchUndeliveredPick(pHouse, pType, factories);
