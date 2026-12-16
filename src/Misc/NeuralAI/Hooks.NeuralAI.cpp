@@ -685,7 +685,7 @@ DEFINE_HOOK(0x444F39, BuildingClass_ExitObject_PlaceBuilding_NeuralAI, 0x6)
 			if (auto* const pExt = HouseExt::TryFetch(pHouse))
 				pExt->NeuralAI_NextBuildingTarget = -1;
 
-			NeuralAIv1Muscles::BanProductionType(pHouse, 0, pBuilding->Type, 450, "v2 placement failed");
+			NeuralAIv1Muscles::BanProductionType(pHouse, 0, pBuilding->Type, 1800, "v2 placement failed");
 		}
 
 		R->EAX(0);
