@@ -6638,6 +6638,14 @@ namespace NeuralAIv1Muscles
 		return false;
 	}
 
+	bool CanPlaceNavalBuildingNow(HouseClass* pHouse, BuildingTypeClass* pBld) noexcept
+	{
+		if (!pHouse || !pBld)
+			return false;
+
+		return ::CachedTetrisBuildCell(pHouse, pBld) != CellStruct::Empty;
+	}
+
 	bool IsProductionBanned(HouseClass* pHouse, int banQueue, int typeIdx) noexcept
 	{
 		return ::IsProductionBanned(pHouse, banQueue, typeIdx);

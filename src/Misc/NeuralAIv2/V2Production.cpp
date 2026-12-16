@@ -81,7 +81,6 @@ namespace NeuralAIv2
 				&& !pBld->ResourceGatherer
 				&& pBld->Enslaves == nullptr
 				&& pBld->ProduceCashAmount <= 0
-				&& !pBld->HasSuperWeapon()
 				&& pBld->PowerBonus <= pBld->PowerDrain
 				&& !pBld->UnitRepair
 				&& !pBld->Hospital
@@ -477,9 +476,13 @@ namespace NeuralAIv2
 						continue;
 
 					const bool isInProg = pBld->ArrayIndex == inProg[0] || pBld->ArrayIndex == inProgDef;
+					const bool isNavalBld = pBld->Naval || pBld->SpeedType == SpeedType::Float;
 
-					if (!isInProg && pBld->Naval && !hasBuildableWater)
+					if (!isInProg && isNavalBld
+						&& (!hasBuildableWater || !NeuralAIv1Muscles::CanPlaceNavalBuildingNow(pHouse, pBld)))
+					{
 						continue;
+					}
 
 					if (!isInProg && NeuralAIv1Muscles::IsProductionBanned(pHouse, 0, pBld->ArrayIndex))
 						continue;
