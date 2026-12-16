@@ -600,9 +600,14 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 	// TEMP diagnostic (transport log): looks at the units when the tick begins and when it is over.
 	const TransportLogTick transportLogTick { pHouse };
 
+	const bool isV2House = NeuralAIv2::UseV2Commander(pHouse);
+
 	{
 		const NeuralSectionTimer sectionTimer { pHouse->ArrayIndex, NeuralSection::Features };
-		ReviewIntent(pHouse);
+
+		if (!isV2House)
+			ReviewIntent(pHouse);
+
 		UpdateBridgePlanner(pHouse);
 		NeuralAI::ExtractFogFilteredFeatures(pHouse, features);
 
@@ -613,7 +618,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 	// The fog scan may have marked new enemy buildings as seen: rebuild the known-building cache.
 	InvalidateKnownEnemyBuildings(pHouse);
 
-	if (NeuralAIv2::UseV2Commander(pHouse))
+	if (isV2House)
 	{
 		V2MicroThunk = &NeuralAI::ExecuteTacticalAndSpecOpsMicro;
 		EndShadowPass();

@@ -41,6 +41,31 @@ namespace NeuralAIv2
 			return -1;
 		}
 
+		bool IsRefineryOrMinerBldV2(const BuildingTypeClass* pBld) noexcept
+		{
+			if (!pBld)
+				return false;
+
+			return pBld->Refinery
+				|| pBld->ResourceDestination
+				|| pBld->ResourceGatherer
+				|| pBld->Enslaves != nullptr;
+		}
+
+		bool IsPurePowerPlantV2(const BuildingTypeClass* pBld) noexcept
+		{
+			if (!pBld)
+				return false;
+
+			return pBld->PowerBonus > pBld->PowerDrain
+				&& !pBld->IsBaseDefense
+				&& pBld->Factory == AbstractType::None
+				&& !pBld->Refinery
+				&& !pBld->ResourceDestination
+				&& pBld->ProduceCashAmount <= 0
+				&& !pBld->HasSuperWeapon();
+		}
+
 		// Deterministic truncation key aligned 1:1 with phase2_spatial_observation.md and phase2_rl_curriculum.md:
 		// select top (maxReal) by (InProductionNow DESC, OwnsNativeSide DESC, Cost DESC, ArrayIndex ASC),
 		// then emit selected entries in strict ascending ArrayIndex order.
@@ -169,9 +194,10 @@ namespace NeuralAIv2
 			}
 		}
 
-		// Economy, MCV, and factory category counts for Layer A safety shields
+		// Economy, power, MCV, and factory category counts for Layer A safety shields
 		int ownedRefineries = 0;
 		int ownedCashProduces = 0;
+		int ownedPowerPlants = 0;
 		int ownedHarvesters = 0;
 		int ownsUndeployedMcv = 0;
 		std::array<int, 3> facCatCounts { 0, 0, 0 };
@@ -184,8 +210,14 @@ namespace NeuralAIv2
 			if (pBld->Type->Refinery || pBld->Type->ResourceDestination)
 				ownedRefineries++;
 
+			if (pBld->Type->ResourceGatherer || pBld->Type->Enslaves != nullptr)
+				ownedHarvesters++;
+
 			if (pBld->Type->ProduceCashAmount > 0)
 				ownedCashProduces++;
+
+			if (IsPurePowerPlantV2(pBld->Type))
+				ownedPowerPlants++;
 
 			const int cat = FactoryCapCategoryV2(pBld->Type);
 
@@ -198,16 +230,130 @@ namespace NeuralAIv2
 			if (!pUnit || pUnit->Owner != pHouse || !pUnit->IsAlive || pUnit->InLimbo || !pUnit->Type)
 				continue;
 
-			if (pUnit->Type->Harvester || pUnit->Type->ResourceGatherer || pUnit->Type->Weeder)
+			if (pUnit->Type->Harvester || pUnit->Type->ResourceGatherer || pUnit->Type->Weeder
+				|| pUnit->Type->Enslaves != nullptr)
+			{
 				ownedHarvesters++;
+			}
 
 			if (pUnit->Type->DeploysInto && pUnit->Type->DeploysInto->ConstructionYard)
 				ownsUndeployedMcv++;
 		}
 
 		const bool hasActiveIncome = (ownedHarvesters > 0 && ownedRefineries > 0) || ownedCashProduces > 0;
+		const int netPower = pHouse->PowerOutput - pHouse->PowerDrain;
 		outPool.InBlackout = pHouse->HasLowPower();
 		outPool.ZeroIncome = !hasActiveIncome;
+
+		// Pre-pass: compute minimum legal income-recovery cost when economy has no active income
+		int minRefCost = INT32_MAX;
+		int minHarvCost = INT32_MAX;
+
+		if (!hasActiveIncome)
+		{
+			if (ownedRefineries == 0 && pHouse->ConYards.Count > 0)
+			{
+				for (auto const pBld : BuildingTypeClass::Array)
+				{
+					if (!pBld || pBld->Wall || pBld->FirestormWall || pBld->Gate || pBld->LaserFence
+						|| pBld->LaserFencePost || pBld->ToTile || !pBld->Selectable)
+					{
+						continue;
+					}
+
+					if (!IsRefineryOrMinerBldV2(pBld))
+						continue;
+
+					if (HouseExt::IsDisabledFromShell(pHouse, pBld)
+						|| NeuralAI::PracticeRefusesFactoryType(pHouse, pBld)
+						|| !NeuralAIv1Muscles::CanBuildUnderHumanRules(pHouse, pBld))
+					{
+						continue;
+					}
+
+					const bool isInProg = pBld->ArrayIndex == inProg[0] || pBld->ArrayIndex == inProgDef;
+
+					if (!isInProg && NeuralAIv1Muscles::IsProductionBanned(pHouse, 0, pBld->ArrayIndex))
+						continue;
+
+					const int c = std::max(0, pBld->GetActualCost(pHouse));
+
+					if (c < minRefCost)
+						minRefCost = c;
+				}
+			}
+			else if (ownedRefineries > 0 && ownedHarvesters == 0)
+			{
+				if (pHouse->NumWarFactories > 0)
+				{
+					for (auto const pUnit : UnitTypeClass::Array)
+					{
+						if (!pUnit || pUnit->Naval)
+							continue;
+
+						if (!pUnit->Harvester && !pUnit->ResourceGatherer && !pUnit->Weeder
+							&& pUnit->Enslaves == nullptr)
+						{
+							continue;
+						}
+
+						if (!NeuralAIv1Muscles::CanBuildUnderHumanRules(pHouse, pUnit)
+							|| NeuralAI::PracticeRefusesFactoryType(pHouse, pUnit))
+						{
+							continue;
+						}
+
+						const bool isInProg = pUnit->ArrayIndex == inProg[2];
+
+						if (!isInProg && NeuralAIv1Muscles::IsProductionBanned(pHouse, 1, pUnit->ArrayIndex))
+							continue;
+
+						const int c = std::max(0, pUnit->GetActualCost(pHouse));
+
+						if (c < minHarvCost)
+							minHarvCost = c;
+					}
+				}
+				else if (pHouse->ConYards.Count > 0)
+				{
+					for (auto const pBld : BuildingTypeClass::Array)
+					{
+						if (!pBld || pBld->Wall || pBld->FirestormWall || pBld->Gate || pBld->LaserFence
+							|| pBld->LaserFencePost || pBld->ToTile || !pBld->Selectable)
+						{
+							continue;
+						}
+
+						if (pBld->Factory != AbstractType::UnitType || pBld->Naval)
+							continue;
+
+						if (HouseExt::IsDisabledFromShell(pHouse, pBld)
+							|| NeuralAI::PracticeRefusesFactoryType(pHouse, pBld)
+							|| !NeuralAIv1Muscles::CanBuildUnderHumanRules(pHouse, pBld))
+						{
+							continue;
+						}
+
+						const bool isInProg = pBld->ArrayIndex == inProg[0] || pBld->ArrayIndex == inProgDef;
+
+						if (!isInProg && NeuralAIv1Muscles::IsProductionBanned(pHouse, 0, pBld->ArrayIndex))
+							continue;
+
+						const int c = std::max(0, pBld->GetActualCost(pHouse));
+
+						if (c < minHarvCost)
+							minHarvCost = c;
+					}
+				}
+			}
+		}
+
+		const bool hasLegalRefinery = minRefCost < INT32_MAX;
+		const int ecoReserveCost = (!hasActiveIncome && ownedRefineries == 0 && minRefCost < INT32_MAX)
+			? minRefCost
+			: ((!hasActiveIncome && ownedRefineries > 0 && ownedHarvesters == 0 && minHarvCost < INT32_MAX)
+				? minHarvCost
+				: 0);
 
 		// Check whether a sole MCV replacement is buildable right now when ConYards == 0
 		int rebuildMcvIdx = -1;
@@ -248,78 +394,146 @@ namespace NeuralAIv2
 		if (pHouse->ConYards.Count > 0)
 		{
 			auto& q0 = outPool.Queues[0];
-			q0.InProgressTypeIdx = inProg[0];
+			const int16_t activeBldInProg = (inProg[0] >= 0) ? inProg[0] : inProgDef;
+			q0.InProgressTypeIdx = activeBldInProg;
 
-			std::vector<V2CandEntry> allLegal;
-			std::vector<V2CandEntry> powerLegal;
+			bool lockBusyQ0 = false;
 
-			for (auto const pBld : BuildingTypeClass::Array)
+			if (activeBldInProg >= 0 && activeBldInProg < BuildingTypeClass::Array.Count)
 			{
-				if (!pBld || pBld->Wall || pBld->FirestormWall || pBld->Gate || pBld->LaserFence
-					|| pBld->LaserFencePost || pBld->ToTile || !pBld->Selectable)
-				{
-					continue;
-				}
+				auto const pInProgBld = BuildingTypeClass::Array.GetItem(activeBldInProg);
+				const bool inProgPowerPos = pInProgBld && (pInProgBld->PowerBonus > pInProgBld->PowerDrain);
 
-				if (HouseExt::IsDisabledFromShell(pHouse, pBld))
-					continue;
-
-				if (NeuralAI::PracticeRefusesFactoryType(pHouse, pBld))
-					continue;
-
-				if (!NeuralAIv1Muscles::CanBuildUnderHumanRules(pHouse, pBld))
-					continue;
-
-				const bool isInProg = pBld->ArrayIndex == inProg[0] || pBld->ArrayIndex == inProgDef;
-
-				if (!isInProg && NeuralAIv1Muscles::IsProductionBanned(pHouse, 0, pBld->ArrayIndex))
-					continue;
-
-				const int cat = FactoryCapCategoryV2(pBld);
-
-				if (!isInProg && cat >= 0 && facCatCounts[static_cast<size_t>(cat)] >= facCatCaps[static_cast<size_t>(cat)])
-				{
-					const int owned = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pBld, pHouse);
-
-					if (owned > 0)
-						continue;
-				}
-
-				const int cost = pBld->GetActualCost(pHouse);
-				const bool isPowerPlant = pBld->PowerBonus > pBld->PowerDrain && !pBld->IsBaseDefense;
-				const bool isIncomeRec = pBld->Refinery || pBld->ResourceDestination || pBld->ResourceGatherer
-					|| (isPowerPlant && outPool.InBlackout)
-					|| (pBld->Factory == AbstractType::UnitType && !pBld->Naval && pHouse->NumWarFactories == 0 && ownedHarvesters == 0);
-
-				if (!hasActiveIncome && !isInProg && !isIncomeRec && cost > money)
-					continue;
-
-				V2CandEntry entry {};
-				entry.EngineTypeIdx = static_cast<int16_t>(pBld->ArrayIndex);
-				entry.Type = pBld;
-				entry.IsInProgress = isInProg;
-				entry.OwnsNativeSide = ownHouseBit == 0u || pBld->InOwners(ownHouseBit);
-				entry.Cost = cost;
-				allLegal.push_back(entry);
-
-				if (isPowerPlant)
-					powerLegal.push_back(entry);
+				if (!outPool.InBlackout || inProgPowerPos)
+					lockBusyQ0 = true;
 			}
 
-			// Hard Blackout Shield: during actual blackout, restrict Q0 to power-positive buildings if legal
-			if (outPool.InBlackout && !powerLegal.empty())
+			if (lockBusyQ0)
 			{
-				q0.Open = true;
-				q0.LayerALocked = false;
+				q0.Open = false;
+				q0.LayerALocked = true;
+				q0.LayerAForcedTypeIdx = activeBldInProg;
 				outPool.LayerAMask |= (1u << 0);
-				outPool.OpenMask |= (1u << 0);
-				FinalizeQueueCandidates(q0, powerLegal, QUEUE_MAX_CANDS[0], poolCursor);
 			}
-			else if (!allLegal.empty())
+			else
 			{
-				q0.Open = true;
-				outPool.OpenMask |= (1u << 0);
-				FinalizeQueueCandidates(q0, allLegal, QUEUE_MAX_CANDS[0], poolCursor);
+				std::vector<V2CandEntry> allLegal;
+				std::vector<V2CandEntry> powerLegal;
+				std::vector<V2CandEntry> refineryLegal;
+
+				for (auto const pBld : BuildingTypeClass::Array)
+				{
+					if (!pBld || pBld->Wall || pBld->FirestormWall || pBld->Gate || pBld->LaserFence
+						|| pBld->LaserFencePost || pBld->ToTile || !pBld->Selectable)
+					{
+						continue;
+					}
+
+					if (HouseExt::IsDisabledFromShell(pHouse, pBld))
+						continue;
+
+					if (NeuralAI::PracticeRefusesFactoryType(pHouse, pBld))
+						continue;
+
+					if (!NeuralAIv1Muscles::CanBuildUnderHumanRules(pHouse, pBld))
+						continue;
+
+					const bool isInProg = pBld->ArrayIndex == inProg[0] || pBld->ArrayIndex == inProgDef;
+
+					if (!isInProg && NeuralAIv1Muscles::IsProductionBanned(pHouse, 0, pBld->ArrayIndex))
+						continue;
+
+					const int cat = FactoryCapCategoryV2(pBld);
+
+					if (!isInProg && cat >= 0
+						&& facCatCounts[static_cast<size_t>(cat)] >= facCatCaps[static_cast<size_t>(cat)])
+					{
+						const int owned = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pBld, pHouse);
+
+						if (owned > 0)
+							continue;
+					}
+
+					const int cost = std::max(0, pBld->GetActualCost(pHouse));
+					const bool isPowerPlant = pBld->PowerBonus > pBld->PowerDrain && !pBld->IsBaseDefense;
+					const bool isPurePowerPlant = IsPurePowerPlantV2(pBld);
+					const bool isRefineryBld = IsRefineryOrMinerBldV2(pBld);
+					const bool isCashBld = pBld->ProduceCashAmount > 0;
+					const bool isIncomeRec = isRefineryBld || isCashBld
+						|| (isPowerPlant && outPool.InBlackout)
+						|| (pBld->Factory == AbstractType::UnitType && !pBld->Naval
+							&& pHouse->NumWarFactories == 0 && ownedHarvesters == 0);
+
+					// Power-Plant Overflow Hard Shield: block redundant pure power plants when power is ample
+					if (!outPool.InBlackout && isPurePowerPlant && !isInProg)
+					{
+						if ((ownedRefineries == 0 && hasLegalRefinery && ownedPowerPlants >= 1 && netPower >= 100)
+							|| (netPower >= 500 && pHouse->PowerOutput >= pHouse->PowerDrain * 2 + 400))
+						{
+							continue;
+						}
+					}
+
+					// Zero-Income Credit Reserve Shield: never spend below minimum recovery reserve
+					if (!hasActiveIncome && !isInProg && !isIncomeRec)
+					{
+						if (cost > money)
+							continue;
+
+						if (ecoReserveCost > 0
+							&& static_cast<int64_t>(money) < static_cast<int64_t>(ecoReserveCost) + cost)
+						{
+							continue;
+						}
+					}
+
+					V2CandEntry entry {};
+					entry.EngineTypeIdx = static_cast<int16_t>(pBld->ArrayIndex);
+					entry.Type = pBld;
+					entry.IsInProgress = isInProg;
+					entry.OwnsNativeSide = ownHouseBit == 0u || pBld->InOwners(ownHouseBit);
+					entry.Cost = cost;
+					allLegal.push_back(entry);
+
+					if (isPowerPlant)
+						powerLegal.push_back(entry);
+
+					if (isRefineryBld || isCashBld)
+						refineryLegal.push_back(entry);
+				}
+
+				// Hard Blackout Shield: during actual blackout, restrict Q0 to power-positive buildings if legal
+				if (outPool.InBlackout && !powerLegal.empty())
+				{
+					q0.Open = true;
+					q0.LayerALocked = false;
+					outPool.LayerAMask |= (1u << 0);
+					outPool.OpenMask |= (1u << 0);
+					FinalizeQueueCandidates(q0, powerLegal, QUEUE_MAX_CANDS[0], poolCursor);
+				}
+				else if (activeBldInProg >= 0)
+				{
+					q0.Open = false;
+					q0.LayerALocked = true;
+					q0.LayerAForcedTypeIdx = activeBldInProg;
+					outPool.LayerAMask |= (1u << 0);
+				}
+				else if (!outPool.InBlackout && !hasActiveIncome && ownedRefineries == 0
+					&& minRefCost < INT32_MAX && static_cast<int64_t>(money) < static_cast<int64_t>(minRefCost) + 600LL
+					&& !refineryLegal.empty())
+				{
+					q0.Open = true;
+					q0.LayerALocked = false;
+					outPool.LayerAMask |= (1u << 0);
+					outPool.OpenMask |= (1u << 0);
+					FinalizeQueueCandidates(q0, refineryLegal, QUEUE_MAX_CANDS[0], poolCursor);
+				}
+				else if (!allLegal.empty())
+				{
+					q0.Open = true;
+					outPool.OpenMask |= (1u << 0);
+					FinalizeQueueCandidates(q0, allLegal, QUEUE_MAX_CANDS[0], poolCursor);
+				}
 			}
 		}
 
@@ -334,6 +548,13 @@ namespace NeuralAIv2
 				q1.Open = false;
 				q1.LayerALocked = true;
 				q1.LayerAForcedTypeIdx = -1;
+				outPool.LayerAMask |= (1u << 1);
+			}
+			else if (inProg[1] >= 0)
+			{
+				q1.Open = false;
+				q1.LayerALocked = true;
+				q1.LayerAForcedTypeIdx = inProg[1];
 				outPool.LayerAMask |= (1u << 1);
 			}
 			else
@@ -353,10 +574,19 @@ namespace NeuralAIv2
 					if (!isInProg && NeuralAIv1Muscles::IsProductionBanned(pHouse, 2, pInf->ArrayIndex))
 						continue;
 
-					const int cost = pInf->GetActualCost(pHouse);
+					const int cost = std::max(0, pInf->GetActualCost(pHouse));
 
-					if (!hasActiveIncome && !isInProg && !pInf->Engineer && cost > money)
-						continue;
+					if (!hasActiveIncome && !isInProg && !pInf->Engineer)
+					{
+						if (cost > money)
+							continue;
+
+						if (ecoReserveCost > 0
+							&& static_cast<int64_t>(money) < static_cast<int64_t>(ecoReserveCost) + cost)
+						{
+							continue;
+						}
+					}
 
 					V2CandEntry entry {};
 					entry.EngineTypeIdx = static_cast<int16_t>(pInf->ArrayIndex);
@@ -373,60 +603,86 @@ namespace NeuralAIv2
 					outPool.OpenMask |= (1u << 1);
 					FinalizeQueueCandidates(q1, legal, QUEUE_MAX_CANDS[1], poolCursor);
 				}
+				else if (ecoReserveCost > 0)
+				{
+					q1.Open = false;
+					q1.LayerALocked = true;
+					q1.LayerAForcedTypeIdx = -1;
+					outPool.LayerAMask |= (1u << 1);
+				}
 			}
 		}
 
 		// Q2: Ground Vehicles & Q3: Naval Ships
 		if (pHouse->NumWarFactories > 0 || pHouse->NumShipyards > 0)
 		{
+			const bool lockBusyQ2 = pHouse->NumWarFactories > 0 && inProg[2] >= 0 && !savingForSoleMcv;
+			const bool lockQ3SoleMcv = pHouse->NumShipyards > 0 && savingForSoleMcv;
+			const bool lockBusyQ3 = pHouse->NumShipyards > 0 && !savingForSoleMcv && inProg[3] >= 0;
+			const bool scanQ2 = pHouse->NumWarFactories > 0 && !lockBusyQ2;
+			const bool scanQ3 = pHouse->NumShipyards > 0 && !lockQ3SoleMcv && !lockBusyQ3;
+
 			std::vector<V2CandEntry> vehLegal;
 			std::vector<V2CandEntry> shipLegal;
 
-			for (auto const pUnit : UnitTypeClass::Array)
+			if (scanQ2 || scanQ3)
 			{
-				if (!pUnit || !NeuralAIv1Muscles::CanBuildUnderHumanRules(pHouse, pUnit))
-					continue;
+				for (auto const pUnit : UnitTypeClass::Array)
+				{
+					if (!pUnit || !NeuralAIv1Muscles::CanBuildUnderHumanRules(pHouse, pUnit))
+						continue;
 
-				if (NeuralAI::PracticeRefusesFactoryType(pHouse, pUnit))
-					continue;
+					if (NeuralAI::PracticeRefusesFactoryType(pHouse, pUnit))
+						continue;
 
-				const bool isNaval = pUnit->Naval;
+					const bool isNaval = pUnit->Naval;
 
-				if ((isNaval && pHouse->NumShipyards <= 0) || (!isNaval && pHouse->NumWarFactories <= 0))
-					continue;
+					if ((isNaval && !scanQ3) || (!isNaval && !scanQ2))
+						continue;
 
-				const int qIdx = isNaval ? 3 : 2;
-				const int banQueue = isNaval ? 3 : 1;
-				const bool isInProg = pUnit->ArrayIndex == inProg[static_cast<size_t>(qIdx)];
+					const int qIdx = isNaval ? 3 : 2;
+					const int banQueue = isNaval ? 3 : 1;
+					const bool isInProg = pUnit->ArrayIndex == inProg[static_cast<size_t>(qIdx)];
 
-				if (!isInProg && NeuralAIv1Muscles::IsProductionBanned(pHouse, banQueue, pUnit->ArrayIndex))
-					continue;
+					if (!isInProg && NeuralAIv1Muscles::IsProductionBanned(pHouse, banQueue, pUnit->ArrayIndex))
+						continue;
 
-				const bool isMcv = pUnit->DeploysInto && pUnit->DeploysInto->ConstructionYard;
+					const bool isMcv = pUnit->DeploysInto && pUnit->DeploysInto->ConstructionYard;
 
-				if (isMcv && !isInProg && ownsUndeployedMcv >= 2)
-					continue;
+					if (isMcv && !isInProg && ownsUndeployedMcv >= 2)
+						continue;
 
-				if (!isNaval && savingForSoleMcv && !isMcv && !isInProg)
-					continue;
+					if (!isNaval && savingForSoleMcv && !isMcv && !isInProg)
+						continue;
 
-				const int cost = pUnit->GetActualCost(pHouse);
-				const bool isEcoRec = pUnit->Harvester || pUnit->ResourceGatherer || isMcv;
+					const int cost = std::max(0, pUnit->GetActualCost(pHouse));
+					const bool isEcoRec = pUnit->Harvester || pUnit->ResourceGatherer || pUnit->Weeder
+						|| pUnit->Enslaves != nullptr || isMcv;
 
-				if (!hasActiveIncome && !isInProg && !isEcoRec && cost > money)
-					continue;
+					if (!hasActiveIncome && !isInProg && !isEcoRec)
+					{
+						if (cost > money)
+							continue;
 
-				V2CandEntry entry {};
-				entry.EngineTypeIdx = static_cast<int16_t>(pUnit->ArrayIndex);
-				entry.Type = pUnit;
-				entry.IsInProgress = isInProg;
-				entry.OwnsNativeSide = ownHouseBit == 0u || pUnit->InOwners(ownHouseBit);
-				entry.Cost = cost;
+						if (ecoReserveCost > 0
+							&& static_cast<int64_t>(money) < static_cast<int64_t>(ecoReserveCost) + cost)
+						{
+							continue;
+						}
+					}
 
-				if (isNaval)
-					shipLegal.push_back(entry);
-				else
-					vehLegal.push_back(entry);
+					V2CandEntry entry {};
+					entry.EngineTypeIdx = static_cast<int16_t>(pUnit->ArrayIndex);
+					entry.Type = pUnit;
+					entry.IsInProgress = isInProg;
+					entry.OwnsNativeSide = ownHouseBit == 0u || pUnit->InOwners(ownHouseBit);
+					entry.Cost = cost;
+
+					if (isNaval)
+						shipLegal.push_back(entry);
+					else
+						vehLegal.push_back(entry);
+				}
 			}
 
 			if (pHouse->NumWarFactories > 0)
@@ -434,14 +690,31 @@ namespace NeuralAIv2
 				auto& q2 = outPool.Queues[2];
 				q2.InProgressTypeIdx = inProg[2];
 
-				if (savingForSoleMcv)
-					outPool.LayerAMask |= (1u << 2);
-
-				if (!vehLegal.empty())
+				if (lockBusyQ2)
 				{
-					q2.Open = true;
-					outPool.OpenMask |= (1u << 2);
-					FinalizeQueueCandidates(q2, vehLegal, QUEUE_MAX_CANDS[2], poolCursor);
+					q2.Open = false;
+					q2.LayerALocked = true;
+					q2.LayerAForcedTypeIdx = inProg[2];
+					outPool.LayerAMask |= (1u << 2);
+				}
+				else
+				{
+					if (savingForSoleMcv)
+						outPool.LayerAMask |= (1u << 2);
+
+					if (!vehLegal.empty())
+					{
+						q2.Open = true;
+						outPool.OpenMask |= (1u << 2);
+						FinalizeQueueCandidates(q2, vehLegal, QUEUE_MAX_CANDS[2], poolCursor);
+					}
+					else if (ecoReserveCost > 0)
+					{
+						q2.Open = false;
+						q2.LayerALocked = true;
+						q2.LayerAForcedTypeIdx = -1;
+						outPool.LayerAMask |= (1u << 2);
+					}
 				}
 			}
 
@@ -450,11 +723,18 @@ namespace NeuralAIv2
 				auto& q3 = outPool.Queues[3];
 				q3.InProgressTypeIdx = inProg[3];
 
-				if (savingForSoleMcv)
+				if (lockQ3SoleMcv)
 				{
 					q3.Open = false;
 					q3.LayerALocked = true;
 					q3.LayerAForcedTypeIdx = -1;
+					outPool.LayerAMask |= (1u << 3);
+				}
+				else if (lockBusyQ3)
+				{
+					q3.Open = false;
+					q3.LayerALocked = true;
+					q3.LayerAForcedTypeIdx = inProg[3];
 					outPool.LayerAMask |= (1u << 3);
 				}
 				else if (!shipLegal.empty())
@@ -462,6 +742,13 @@ namespace NeuralAIv2
 					q3.Open = true;
 					outPool.OpenMask |= (1u << 3);
 					FinalizeQueueCandidates(q3, shipLegal, QUEUE_MAX_CANDS[3], poolCursor);
+				}
+				else if (ecoReserveCost > 0)
+				{
+					q3.Open = false;
+					q3.LayerALocked = true;
+					q3.LayerAForcedTypeIdx = -1;
+					outPool.LayerAMask |= (1u << 3);
 				}
 			}
 		}
@@ -477,6 +764,13 @@ namespace NeuralAIv2
 				q4.Open = false;
 				q4.LayerALocked = true;
 				q4.LayerAForcedTypeIdx = -1;
+				outPool.LayerAMask |= (1u << 4);
+			}
+			else if (inProg[4] >= 0)
+			{
+				q4.Open = false;
+				q4.LayerALocked = true;
+				q4.LayerAForcedTypeIdx = inProg[4];
 				outPool.LayerAMask |= (1u << 4);
 			}
 			else
@@ -503,10 +797,19 @@ namespace NeuralAIv2
 						continue;
 					}
 
-					const int cost = pAir->GetActualCost(pHouse);
+					const int cost = std::max(0, pAir->GetActualCost(pHouse));
 
-					if (!hasActiveIncome && !isInProg && !pAir->Carryall && cost > money)
-						continue;
+					if (!hasActiveIncome && !isInProg && !pAir->Carryall)
+					{
+						if (cost > money)
+							continue;
+
+						if (ecoReserveCost > 0
+							&& static_cast<int64_t>(money) < static_cast<int64_t>(ecoReserveCost) + cost)
+						{
+							continue;
+						}
+					}
 
 					V2CandEntry entry {};
 					entry.EngineTypeIdx = static_cast<int16_t>(pAir->ArrayIndex);
@@ -522,6 +825,13 @@ namespace NeuralAIv2
 					q4.Open = true;
 					outPool.OpenMask |= (1u << 4);
 					FinalizeQueueCandidates(q4, legal, QUEUE_MAX_CANDS[4], poolCursor);
+				}
+				else if (ecoReserveCost > 0)
+				{
+					q4.Open = false;
+					q4.LayerALocked = true;
+					q4.LayerAForcedTypeIdx = -1;
+					outPool.LayerAMask |= (1u << 4);
 				}
 			}
 		}
