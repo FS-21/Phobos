@@ -1575,11 +1575,18 @@ namespace NeuralAIv2
 
 		case 5: // Amphibious Island Landing
 		{
-			objA = (pRoleB->NumConYards == 0) ? 65536 : 32768;
+			const int32_t nwA = ComputeHouseNetWorthInt(pRoleA);
+			const int32_t nwB = ComputeHouseNetWorthInt(pRoleB);
+			const int64_t sum = std::max<int64_t>(1LL, static_cast<int64_t>(nwA) + static_cast<int64_t>(nwB));
+			objA = std::clamp<int32_t>(static_cast<int32_t>((static_cast<int64_t>(nwA) * 65536LL) / sum), 0, 65536);
 			objB = 65536 - objA;
 
 			if (earlyWinAllowed && frame >= 300 && pRoleB->NumConYards == 0)
+			{
 				earlyWinnerIdx = idxA;
+				objA = 65536;
+				objB = 0;
+			}
 
 			break;
 		}
@@ -1616,14 +1623,22 @@ namespace NeuralAIv2
 		{
 			int techA = 0;
 			int techB = 0;
+			int totalTech = 0;
 
 			for (auto const pBld : BuildingClass::Array)
 			{
 				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Type->Capturable)
 					continue;
 
-				if (pBld->Type->ProduceCashAmount <= 0 && !pBld->Type->Hospital && !pBld->Type->Armory)
+				const bool isTechBld = (pBld->Type->ProduceCashAmount > 0
+					|| pBld->Type->Hospital
+					|| pBld->Type->Armory
+					|| (pBld->Type->TechLevel < 0 && !pBld->Type->CanBeOccupied && !pBld->Type->ConstructionYard));
+
+				if (!isTechBld)
 					continue;
+
+				totalTech++;
 
 				if (pBld->Owner == pRoleA)
 					techA++;
@@ -1633,31 +1648,72 @@ namespace NeuralAIv2
 
 			if (techA >= 2)
 				ScenarioState.TechHoldFramesA += 30;
+			else if (techA == 1)
+				ScenarioState.TechHoldFramesA += 15;
 			else
-				ScenarioState.TechHoldFramesA = 0;
+				ScenarioState.TechHoldFramesA = std::max(0, ScenarioState.TechHoldFramesA - 10);
 
 			if (techB >= 2)
 				ScenarioState.TechHoldFramesB += 30;
+			else if (techB == 1)
+				ScenarioState.TechHoldFramesB += 15;
 			else
-				ScenarioState.TechHoldFramesB = 0;
+				ScenarioState.TechHoldFramesB = std::max(0, ScenarioState.TechHoldFramesB - 10);
 
-			objA = std::clamp<int32_t>((ScenarioState.TechHoldFramesA * 65536) / 1200, 0, 65536);
-			objB = std::clamp<int32_t>((ScenarioState.TechHoldFramesB * 65536) / 1200, 0, 65536);
+			if (totalTech > 0)
+			{
+				const int32_t holdA = std::clamp<int32_t>((ScenarioState.TechHoldFramesA * 65536) / 1200, 0, 65536);
+				const int32_t holdB = std::clamp<int32_t>((ScenarioState.TechHoldFramesB * 65536) / 1200, 0, 65536);
+				const int32_t ownA = std::clamp<int32_t>((techA * 65536) / totalTech, 0, 65536);
+				const int32_t ownB = std::clamp<int32_t>((techB * 65536) / totalTech, 0, 65536);
+				objA = std::clamp<int32_t>((holdA * 6 + ownA * 4) / 10, 0, 65536);
+				objB = std::clamp<int32_t>((holdB * 6 + ownB * 4) / 10, 0, 65536);
+			}
+			else
+			{
+				const int32_t nwA = ComputeHouseNetWorthInt(pRoleA);
+				const int32_t nwB = ComputeHouseNetWorthInt(pRoleB);
+				const int64_t sum = std::max<int64_t>(1LL, static_cast<int64_t>(nwA) + static_cast<int64_t>(nwB));
+				objA = std::clamp<int32_t>(static_cast<int32_t>((static_cast<int64_t>(nwA) * 65536LL) / sum), 0, 65536);
+				objB = 65536 - objA;
+			}
 
 			if (earlyWinAllowed && ScenarioState.TechHoldFramesA >= 1200)
+			{
 				earlyWinnerIdx = idxA;
+				objA = 65536;
+				objB = 0;
+			}
 			else if (earlyWinAllowed && ScenarioState.TechHoldFramesB >= 1200)
+			{
 				earlyWinnerIdx = idxB;
+				objA = 0;
+				objB = 65536;
+			}
 
 			break;
 		}
 
 		case 8: // Naval Coastal Siege
 		{
+			const int32_t nwA = ComputeHouseNetWorthInt(pRoleA);
+			const int32_t nwB = ComputeHouseNetWorthInt(pRoleB);
+			const int64_t sum = std::max<int64_t>(1LL, static_cast<int64_t>(nwA) + static_cast<int64_t>(nwB));
+			objA = std::clamp<int32_t>(static_cast<int32_t>((static_cast<int64_t>(nwA) * 65536LL) / sum), 0, 65536);
+			objB = 65536 - objA;
+
 			if (earlyWinAllowed && frame >= 450 && pRoleB->NumShipyards == 0 && CountHouseRefineries(pRoleB) == 0)
+			{
 				earlyWinnerIdx = idxA;
+				objA = 65536;
+				objB = 0;
+			}
 			else if (earlyWinAllowed && frame >= 450 && pRoleA->NumShipyards == 0 && CountHouseRefineries(pRoleA) == 0)
+			{
 				earlyWinnerIdx = idxB;
+				objA = 0;
+				objB = 65536;
+			}
 
 			break;
 		}
