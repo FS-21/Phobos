@@ -6593,6 +6593,51 @@ namespace NeuralAIv1Muscles
 		return ::CanBuildUnderHumanRules(pHouse, pType);
 	}
 
+	bool HasBuildableWaterNearBase(HouseClass* pHouse) noexcept
+	{
+		if (!pHouse)
+			return false;
+
+		if (pHouse->NumShipyards > 0)
+			return true;
+
+		std::vector<CellStruct> anchors;
+
+		for (auto const pCy : pHouse->ConYards)
+		{
+			if (pCy && pCy->IsAlive && !pCy->InLimbo)
+				anchors.push_back(pCy->GetMapCoords());
+		}
+
+		if (anchors.empty())
+		{
+			const CellStruct fallback = pHouse->GetBaseCenter();
+
+			if (fallback != CellStruct::Empty)
+				anchors.push_back(fallback);
+		}
+
+		for (auto const& anchor : anchors)
+		{
+			for (int dy = -22; dy <= 22; dy += 2)
+			{
+				for (int dx = -22; dx <= 22; dx += 2)
+				{
+					if (dx * dx + dy * dy > 22 * 22)
+						continue;
+
+					const CellStruct wc { static_cast<short>(anchor.X + dx), static_cast<short>(anchor.Y + dy) };
+					auto const pCell = MapClass::Instance.TryGetCellAt(wc);
+
+					if (pCell && pCell->LandType == LandType::Water && ::IsUsefulWaterCell(wc))
+						return true;
+				}
+			}
+		}
+
+		return false;
+	}
+
 	bool IsProductionBanned(HouseClass* pHouse, int banQueue, int typeIdx) noexcept
 	{
 		return ::IsProductionBanned(pHouse, banQueue, typeIdx);

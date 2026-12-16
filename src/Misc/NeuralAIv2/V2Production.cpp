@@ -67,6 +67,42 @@ namespace NeuralAIv2
 				&& !pBld->HasSuperWeapon();
 		}
 
+		bool IsPassiveTechBuildingV2(const BuildingTypeClass* pBld) noexcept
+		{
+			if (!pBld)
+				return false;
+
+			return !pBld->ConstructionYard
+				&& !pBld->IsBaseDefense
+				&& pBld->BuildCat != BuildCat::Combat
+				&& pBld->Factory == AbstractType::None
+				&& !pBld->Refinery
+				&& !pBld->ResourceDestination
+				&& !pBld->ResourceGatherer
+				&& pBld->Enslaves == nullptr
+				&& pBld->ProduceCashAmount <= 0
+				&& !pBld->HasSuperWeapon()
+				&& pBld->PowerBonus <= pBld->PowerDrain
+				&& !pBld->UnitRepair
+				&& !pBld->Hospital
+				&& !pBld->Armory
+				&& !pBld->Cloning
+				&& !pBld->Grinding
+				&& !pBld->OrePurifier
+				&& !pBld->SensorArray
+				&& !pBld->CloakGenerator
+				&& !pBld->GapGenerator
+				&& pBld->NumberOfDocks <= 0
+				&& pBld->Storage <= 0
+				&& !pBld->Bunker
+				&& !pBld->CanBeOccupied
+				&& !pBld->Wall
+				&& !pBld->Helipad
+				&& pBld->PowersUpBuilding[0] == '\0'
+				&& pBld->FreeUnit == nullptr
+				&& (pBld->Radar || pBld->SpySat || pBld->TechLevel >= 2);
+		}
+
 		// Deterministic truncation key aligned 1:1 with phase2_spatial_observation.md and phase2_rl_curriculum.md:
 		// select top (maxReal) by (InProductionNow DESC, OwnsNativeSide DESC, Cost DESC, ArrayIndex ASC),
 		// then emit selected entries in strict ascending ArrayIndex order.
@@ -418,6 +454,7 @@ namespace NeuralAIv2
 			}
 			else
 			{
+				const bool hasBuildableWater = NeuralAIv1Muscles::HasBuildableWaterNearBase(pHouse);
 				std::vector<V2CandEntry> allLegal;
 				std::vector<V2CandEntry> powerLegal;
 				std::vector<V2CandEntry> refineryLegal;
@@ -441,8 +478,17 @@ namespace NeuralAIv2
 
 					const bool isInProg = pBld->ArrayIndex == inProg[0] || pBld->ArrayIndex == inProgDef;
 
+					if (!isInProg && pBld->Naval && !hasBuildableWater)
+						continue;
+
 					if (!isInProg && NeuralAIv1Muscles::IsProductionBanned(pHouse, 0, pBld->ArrayIndex))
 						continue;
+
+					if (!isInProg && IsPassiveTechBuildingV2(pBld)
+						&& BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pBld, pHouse) >= 1)
+					{
+						continue;
+					}
 
 					const int cat = FactoryCapCategoryV2(pBld);
 
@@ -664,8 +710,11 @@ namespace NeuralAIv2
 
 					const bool isMcv = pUnit->DeploysInto && pUnit->DeploysInto->ConstructionYard;
 
-					if (isMcv && !isInProg && ownsUndeployedMcv >= 2)
+					if (isMcv && !isInProg
+						&& (ownsUndeployedMcv >= 1 || (pHouse->ConYards.Count + ownsUndeployedMcv) >= 3))
+					{
 						continue;
+					}
 
 					if (!isNaval && savingForSoleMcv && !isMcv && !isInProg)
 						continue;
