@@ -1,4 +1,5 @@
 #include "V2Commander.h"
+#include "V2Backpack.h"
 #include "V2Events.h"
 #include "V2ForceSummary.h"
 #include "V2IPC.h"
@@ -18,6 +19,7 @@
 #include <HouseClass.h>
 #include <InfantryClass.h>
 #include <InfantryTypeClass.h>
+#include <TechnoClass.h>
 #include <TechnoTypeClass.h>
 #include <UnitClass.h>
 #include <UnitTypeClass.h>
@@ -336,6 +338,54 @@ namespace NeuralAIv2
 			if (graph.MatchSerial >= 0 && graph.MatchSerial != CommanderMatchSerial)
 				ResetCommanderForMatch(graph.MatchSerial);
 		}
+
+		bool IsHouseAheadInNetWorthInt(const HouseClass* pHouse) noexcept
+		{
+			if (!pHouse)
+				return false;
+
+			std::array<int32_t, V2MaxHouses> nw {};
+
+			for (auto const pH : HouseClass::Array)
+			{
+				if (!pH || pH->ArrayIndex < 0 || pH->ArrayIndex >= static_cast<int>(V2MaxHouses))
+					continue;
+
+				nw[static_cast<size_t>(pH->ArrayIndex)] = std::max<int32_t>(0, static_cast<int32_t>(pH->Available_Money()));
+			}
+
+			for (auto const pTechno : TechnoClass::Array)
+			{
+				if (!pTechno || !pTechno->IsAlive || pTechno->InLimbo || !pTechno->Owner)
+					continue;
+
+				const int hIdx = pTechno->Owner->ArrayIndex;
+
+				if (hIdx < 0 || hIdx >= static_cast<int>(V2MaxHouses))
+					continue;
+
+				auto const pType = pTechno->GetTechnoType();
+
+				if (pType && pType->Cost > 0)
+					nw[static_cast<size_t>(hIdx)] += pType->Cost;
+			}
+
+			const int32_t ownNw = nw[static_cast<size_t>(pHouse->ArrayIndex)];
+			int32_t bestOppNw = 0;
+
+			for (auto const pOther : HouseClass::Array)
+			{
+				if (!pOther || pOther == pHouse || pOther->IsNeutral() || pHouse->IsAlliedWith(pOther))
+					continue;
+
+				if (pOther->ArrayIndex < 0 || pOther->ArrayIndex >= static_cast<int>(V2MaxHouses))
+					continue;
+
+				bestOppNw = std::max(bestOppNw, nw[static_cast<size_t>(pOther->ArrayIndex)]);
+			}
+
+			return ownNw > bestOppNw;
+		}
 	} // namespace
 
 	void ResetCommanderForMatch(int32_t matchSerial) noexcept
@@ -399,8 +449,11 @@ namespace NeuralAIv2
 		hCmd.LastTickFrame = now;
 
 		const int policySlot = GetHousePolicySlot(pHouse);
+		const int brainSlot = static_cast<int>(GetTaskHousePolicySlot(pHouse));
 
-		if (policySlot < 0 || policySlot >= Phv2NumPolicySlots || !SyncPolicySlotModel(policySlot))
+		if (policySlot < 0 || policySlot >= Phv2NumPolicySlots
+			|| brainSlot < 0 || brainSlot >= Phv2NumPolicySlots
+			|| !SyncPolicySlotModel(brainSlot))
 		{
 			TickAllActiveTasks(pHouse, graph);
 			NeuralAIv1Muscles::RunSurvivalMicroAndWatchdogs(pHouse);
@@ -409,7 +462,7 @@ namespace NeuralAIv2
 			return evalDelay;
 		}
 
-		const Phv2Model* const pModel = GetPolicySlotModel(policySlot);
+		const Phv2Model* const pModel = GetPolicySlotModel(brainSlot);
 
 		if (!pModel || !pModel->IsLoaded())
 		{
@@ -518,7 +571,7 @@ namespace NeuralAIv2
 
 					if (staticCacheOk)
 					{
-						if (!FetchOrCacheStaticEmbedding(policySlot, q, entry.EngineTypeIdx, entry.Type, dModel,
+						if (!FetchOrCacheStaticEmbedding(brainSlot, q, entry.EngineTypeIdx, entry.Type, dModel,
 							&scratch.CandStaticEmb[static_cast<size_t>(flatIdx) * static_cast<size_t>(dModel)],
 							scratch.RawStaticTraits))
 						{
@@ -565,7 +618,7 @@ namespace NeuralAIv2
 			LARGE_INTEGER t1 {};
 			QueryPerformanceCounter(&t0);
 
-			ans = RunPolicySlotTickV2(policySlot, tickInput, Phv2Backend::SSE2, nullptr);
+			ans = RunPolicySlotTickV2(brainSlot, tickInput, Phv2Backend::SSE2, nullptr);
 
 			QueryPerformanceCounter(&t1);
 			RecordInferenceLatencyUs(ElapsedMicros(t0, t1));
@@ -576,9 +629,9 @@ namespace NeuralAIv2
 			}
 			else
 			{
-				SetBrainLoadStatus(policySlot, 0u, static_cast<uint8_t>(ans.Err));
-				Debug::Log("[NeuralAIv2] Inference error on house %d slot %d: %u (%s)\n",
-					houseIdx, policySlot, static_cast<unsigned>(ans.Err), Phv2ErrorName(ans.Err));
+				SetBrainLoadStatus(brainSlot, 0u, static_cast<uint8_t>(ans.Err));
+				Debug::Log("[NeuralAIv2] Inference error on house %d slot %d (brain %d): %u (%s)\n",
+					houseIdx, policySlot, brainSlot, static_cast<unsigned>(ans.Err), Phv2ErrorName(ans.Err));
 			}
 
 			if (wantTactical)
@@ -592,6 +645,11 @@ namespace NeuralAIv2
 			hCmd.LastProductionFrame = now;
 		}
 
+		const bool bpkActive = ranNeuralOk && IsBackpackActive();
+		const uint8_t bpkCtx = bpkActive
+			? ComputeBackpackContext(now, pHouse->SideIndex, IsHouseAheadInNetWorthInt(pHouse))
+			: 0u;
+
 		// Execute decoded tactical primitive before advancing active tasks
 		if (wantTactical && ranNeuralOk && pModel->Header().HasTacticalHead())
 		{
@@ -602,6 +660,160 @@ namespace NeuralAIv2
 			tacAct.ForceFrac = ans.TacFrac;
 			tacAct.Posture = ans.TacPosture;
 			tacAct.IssuedTaskId = V2TaskNone;
+
+			if (bpkActive && ans.EffPrimMask != 0u)
+			{
+				uint8_t bestPrim = ans.TacPrim;
+				int64_t bestPrimScore = INT64_MIN;
+
+				for (uint8_t p = 0u; p < static_cast<uint8_t>(V2BackpackNumPrimitives); ++p)
+				{
+					if ((ans.EffPrimMask & static_cast<uint16_t>(1u << p)) == 0u)
+						continue;
+
+					const int64_t s = static_cast<int64_t>(ans.PrimLogitsQ16[p])
+						+ (static_cast<int64_t>(GetBackpackTacPrimBiasQ10(bpkCtx, p)) << 6);
+
+					if (s > bestPrimScore)
+					{
+						bestPrimScore = s;
+						bestPrim = p;
+					}
+				}
+
+				uint16_t effRoleMask = ans.EffRoleMask;
+				uint8_t effFracMask = ans.EffFracMask;
+				uint8_t effPostureMask = ans.EffPostureMask;
+				bool unitRequired = (effRoleMask != 0u);
+
+				if (bestPrim != ans.TacPrim)
+				{
+					tacAct.PrimitiveId = bestPrim;
+
+					if (bestPrim == static_cast<uint8_t>(V2PrimitiveId::NoOp))
+					{
+						tacAct.TargetNodeId = V2InvalidNode;
+						effRoleMask = 0u;
+						effFracMask = 0u;
+						effPostureMask = 0u;
+						unitRequired = false;
+					}
+					else
+					{
+						TacticalMaskCallbackCtx reCtx {};
+						reCtx.House = pHouse;
+						reCtx.Graph = &graph;
+						reCtx.Force = &force;
+						reCtx.BaseMasks = &scratch.TacMasks;
+
+						const uint32_t nodeMask = CommanderResolveNodeMask(bestPrim, &reCtx);
+						uint8_t bestNode = V2InvalidNode;
+						int32_t bestNodeScore = INT32_MIN;
+
+						for (uint8_t ni = 0u; ni < static_cast<uint8_t>(MAX_SPATIAL_NODES); ++ni)
+						{
+							if ((nodeMask & (1u << ni)) == 0u)
+								continue;
+
+							if (ans.NodeLogitsQ16[ni] > bestNodeScore)
+							{
+								bestNodeScore = ans.NodeLogitsQ16[ni];
+								bestNode = ni;
+							}
+						}
+
+						tacAct.TargetNodeId = bestNode;
+						CommanderResolveSubMasks(bestPrim, bestNode, effRoleMask, effFracMask,
+							effPostureMask, unitRequired, &reCtx);
+					}
+				}
+
+				if (effFracMask != 0u)
+				{
+					uint8_t bestFrac = tacAct.ForceFrac;
+					int64_t bestFracScore = INT64_MIN;
+
+					for (uint8_t f = 0u; f < static_cast<uint8_t>(V2BackpackNumFracs); ++f)
+					{
+						if ((effFracMask & static_cast<uint8_t>(1u << f)) == 0u)
+							continue;
+
+						const int64_t s = static_cast<int64_t>(ans.FracLogitsQ16[f])
+							+ (static_cast<int64_t>(GetBackpackTacFracBiasQ10(bpkCtx, f)) << 6);
+
+						if (s > bestFracScore)
+						{
+							bestFracScore = s;
+							bestFrac = f;
+						}
+					}
+
+					tacAct.ForceFrac = bestFrac;
+				}
+
+				if (effPostureMask != 0u)
+				{
+					uint8_t bestPost = tacAct.Posture;
+					int64_t bestPostScore = INT64_MIN;
+
+					for (uint8_t po = 0u; po < static_cast<uint8_t>(V2BackpackNumPostures); ++po)
+					{
+						if ((effPostureMask & static_cast<uint8_t>(1u << po)) == 0u)
+							continue;
+
+						const int64_t s = static_cast<int64_t>(ans.PostureLogitsQ16[po])
+							+ (static_cast<int64_t>(GetBackpackTacPostureBiasQ10(bpkCtx, po)) << 6);
+
+						if (s > bestPostScore)
+						{
+							bestPostScore = s;
+							bestPost = po;
+						}
+					}
+
+					tacAct.Posture = bestPost;
+				}
+
+				if (effRoleMask != 0u)
+				{
+					uint16_t newRoleMask = 0u;
+					uint8_t bestRole = 0u;
+					int64_t bestRoleScore = INT64_MIN;
+
+					for (uint8_t r = 0u; r < static_cast<uint8_t>(V2BackpackNumRoles); ++r)
+					{
+						if ((effRoleMask & static_cast<uint16_t>(1u << r)) == 0u)
+							continue;
+
+						const int64_t s = static_cast<int64_t>(ans.RoleLogitsQ16[r])
+							+ (static_cast<int64_t>(GetBackpackTacRoleBiasQ10(bpkCtx, r)) << 6);
+
+						if (s > bestRoleScore)
+						{
+							bestRoleScore = s;
+							bestRole = r;
+						}
+
+						if (s > 0LL)
+							newRoleMask |= static_cast<uint16_t>(1u << r);
+					}
+
+					if (unitRequired && newRoleMask == 0u)
+						newRoleMask = static_cast<uint16_t>(1u << bestRole);
+
+					tacAct.RoleMask = newRoleMask;
+				}
+				else
+				{
+					tacAct.RoleMask = 0u;
+				}
+
+				if (IsBackpackLearningEnabled())
+				{
+					RecordBackpackTacticalPick(houseIdx, bpkCtx, tacAct.PrimitiveId,
+						tacAct.ForceFrac, tacAct.Posture, tacAct.RoleMask);
+				}
+			}
 
 			issuedTaskId = ExecuteTacticalAction(pHouse, graph, force, tacAct);
 
@@ -643,12 +855,59 @@ namespace NeuralAIv2
 
 				int32_t chosenCand = 0;
 
-				if (ranNeuralOk && ans.ProdChosen[q] >= 0 && ans.ProdChosen[q] < static_cast<int32_t>(qList.Count))
+				if (bpkActive && qList.Count > 0u)
+				{
+					int64_t bestCandScore = INT64_MIN;
+
+					for (int32_t ci = 0; ci < static_cast<int32_t>(qList.Count); ++ci)
+					{
+						const size_t flatPos = static_cast<size_t>(qList.PoolOffset) + static_cast<size_t>(ci);
+
+						if (flatPos >= Phv2MaxTickCands)
+							break;
+
+						const V2CandEntry& cand = qList.Entries[static_cast<size_t>(ci)];
+						const uint8_t roleSlot = (ci == 0 || !cand.Type)
+							? static_cast<uint8_t>(V2BackpackProdRoleWaitSave)
+							: std::min<uint8_t>(14u, static_cast<uint8_t>(GetCachedRoleId(cand.Type)));
+						const uint16_t typeBucket = (ci == 0 || !cand.Type || !cand.Type->ID[0])
+							? static_cast<uint16_t>(0xFFFFu)
+							: ComputeBackpackTypeHash512(cand.Type->ID);
+						int32_t biasQ10 = static_cast<int32_t>(GetBackpackProdRoleBiasQ10(bpkCtx, q, roleSlot));
+
+						if (typeBucket < V2BackpackNumTypeBuckets)
+							biasQ10 += static_cast<int32_t>(GetBackpackProdTypeBiasQ10(typeBucket));
+
+						biasQ10 = std::clamp<int32_t>(biasQ10, -V2BackpackMaxBiasQ10, V2BackpackMaxBiasQ10);
+						const int64_t scoreQ16 = static_cast<int64_t>(ans.ProdScoresQ16[flatPos])
+							+ (static_cast<int64_t>(biasQ10) << 6);
+
+						if (scoreQ16 > bestCandScore)
+						{
+							bestCandScore = scoreQ16;
+							chosenCand = ci;
+						}
+					}
+				}
+				else if (ranNeuralOk && ans.ProdChosen[q] >= 0 && ans.ProdChosen[q] < static_cast<int32_t>(qList.Count))
+				{
 					chosenCand = ans.ProdChosen[q];
+				}
 
 				const V2CandEntry& picked = qList.Entries[static_cast<size_t>(chosenCand)];
 				prodDec.ChosenCandIdx[q] = static_cast<int8_t>(chosenCand);
 				prodDec.ChosenTypeIdx[q] = picked.EngineTypeIdx;
+
+				if (bpkActive && IsBackpackLearningEnabled())
+				{
+					const uint8_t pickedRole = (chosenCand == 0 || !picked.Type)
+						? static_cast<uint8_t>(V2BackpackProdRoleWaitSave)
+						: std::min<uint8_t>(14u, static_cast<uint8_t>(GetCachedRoleId(picked.Type)));
+					const uint16_t pickedBucket = (chosenCand == 0 || !picked.Type || !picked.Type->ID[0])
+						? static_cast<uint16_t>(0xFFFFu)
+						: ComputeBackpackTypeHash512(picked.Type->ID);
+					RecordBackpackProdPick(houseIdx, bpkCtx, q, pickedRole, pickedBucket);
+				}
 
 				NoteHistoryPick(pHouse, q, picked.Type, picked.EngineTypeIdx, chosenCand == 0, INVALID_NODE);
 			}
@@ -682,7 +941,7 @@ namespace NeuralAIv2
 			step.Frame = now >= 0 ? static_cast<uint32_t>(now) : 0u;
 			step.EpisodeStepIdx = episodeStepIdx;
 			step.ExploreTempQ16 = exploreTempQ16;
-			step.BrainGen = GetBrainGen(policySlot);
+			step.BrainGen = GetBrainGen(brainSlot);
 			step.HouseIdx = static_cast<uint8_t>(houseIdx);
 			step.PolicySlot = static_cast<uint8_t>(policySlot);
 			step.IsTerminal = 0u;

@@ -1,4 +1,5 @@
 #include "V2Lifecycle.h"
+#include "V2Backpack.h"
 #include "V2Commander.h"
 #include "V2ForceSummary.h"
 #include "V2HumanRecorder.h"
@@ -2449,25 +2450,62 @@ namespace NeuralAIv2
 			State.MatchFinalized = true;
 			const int finalFrame = Unsorted::CurrentFrame;
 
-			// Resolve winner by score if not already identified
+			std::array<int32_t, MAX_HOUSES> houseScores {};
+
+			for (auto const pHouse : HouseClass::Array)
+			{
+				if (!pHouse || pHouse->IsNeutral() || NeuralAI::IsSpectatorHouse(pHouse))
+					continue;
+
+				if (pHouse->ArrayIndex >= 0 && pHouse->ArrayIndex < static_cast<int>(MAX_HOUSES))
+					houseScores[static_cast<size_t>(pHouse->ArrayIndex)] = ComputeHouseScore(pHouse);
+			}
+
+			// Resolve winner by engine flag or score if not already identified (255 only on exact score tie)
 			if (winnerHouseIdx == 255u)
 			{
+				int flagWinnerIdx = -1;
 				int bestHouseIdx = -1;
 				int32_t bestScore = -1;
+				bool scoreTieAcrossSides = false;
 
 				for (auto const pHouse : HouseClass::Array)
 				{
 					if (!pHouse || pHouse->IsNeutral() || NeuralAI::IsSpectatorHouse(pHouse))
 						continue;
 
-					const int32_t score = ComputeHouseScore(pHouse);
+					if (pHouse->ArrayIndex < 0 || pHouse->ArrayIndex >= static_cast<int>(MAX_HOUSES))
+						continue;
 
-					if (pHouse->IsWinner || (!pHouse->Defeated && score > bestScore))
+					if (pHouse->IsWinner)
+					{
+						flagWinnerIdx = pHouse->ArrayIndex;
+						break;
+					}
+
+					if (pHouse->Defeated)
+						continue;
+
+					const int32_t score = houseScores[static_cast<size_t>(pHouse->ArrayIndex)];
+
+					if (score > bestScore)
 					{
 						bestScore = score;
 						bestHouseIdx = pHouse->ArrayIndex;
+						scoreTieAcrossSides = false;
+					}
+					else if (score == bestScore && bestHouseIdx >= 0
+						&& State.HousePolicySlot[static_cast<size_t>(pHouse->ArrayIndex)]
+							!= State.HousePolicySlot[static_cast<size_t>(bestHouseIdx)])
+					{
+						scoreTieAcrossSides = true;
 					}
 				}
+
+				if (flagWinnerIdx >= 0)
+					bestHouseIdx = flagWinnerIdx;
+				else if (scoreTieAcrossSides)
+					bestHouseIdx = -1;
 
 				if (bestHouseIdx >= 0 && bestHouseIdx < static_cast<int>(MAX_HOUSES))
 				{
@@ -2476,7 +2514,13 @@ namespace NeuralAIv2
 					winnerPolicySlot = (pSlot == 0 || pSlot == 1) ? static_cast<uint8_t>(pSlot) : 255u;
 				}
 			}
+			else if (winnerHouseIdx < MAX_HOUSES && winnerPolicySlot == 255u)
+			{
+				const int8_t pSlot = State.HousePolicySlot[winnerHouseIdx];
+				winnerPolicySlot = (pSlot == 0 || pSlot == 1) ? static_cast<uint8_t>(pSlot) : 255u;
+			}
 
+			FinalizeBackpackOnMatchEnd(finalFrame, winnerHouseIdx, State.HouseAssignedToV2.data(), houseScores.data());
 			EmitTerminalRolloutSteps(finalFrame);
 			FinalizeFatesAndOutcomes(finalFrame, endReason, winnerPolicySlot, winnerHouseIdx);
 			PublishTelemetryNow(true, endReason, winnerPolicySlot,
@@ -2588,6 +2632,7 @@ namespace NeuralAIv2
 	void Shutdown() noexcept
 	{
 		StopHumanRecorder(0u);
+		ResetBackpackState();
 		ShutdownCommander();
 		UnloadAllPolicySlotModels();
 		CloseAllIpc();
@@ -2640,6 +2685,7 @@ namespace NeuralAIv2
 		ResetObservationStateForMatch();
 		ResetAllTaskStates(State.MatchSerial);
 		ResetCommanderForMatch(State.MatchSerial);
+		ResetBackpackState();
 		UnloadAllPolicySlotModels();
 		SetPolicyBrainLoaded(0u, false);
 		SetPolicyBrainLoaded(1u, false);
@@ -2698,6 +2744,16 @@ namespace NeuralAIv2
 					slot, loadedOk ? "OK" : "REFUSED", static_cast<unsigned>(refusal),
 					Phv2RefusalName(static_cast<Phv2Refusal>(refusal)), State.BrainSlots[slot].Fnv1a64);
 			}
+
+			if (State.BrainSlots[0].Loaded && IsPolicySlotModelLoaded(0))
+			{
+				LoadBackpackForMatch(
+					V2HeadlessMode,
+					State.BrainSlots[0].Fnv1a64,
+					State.BrainSlots[0].BrainGen,
+					State.RulesSignature,
+					State.MatchSerial);
+			}
 		}
 
 		const bool needFrozenV1 = V2HeadlessMode
@@ -2707,13 +2763,27 @@ namespace NeuralAIv2
 		if (V2HeadlessMode)
 			NeuralAI::PrepareForV2HeadlessMatch(needFrozenV1, State.Control.V1FrozenDir);
 
-		// Deterministic per-house PolicySlot and V2Commander assignment
+		// Deterministic per-house PolicySlot and V2Commander assignment (covers V2, FrozenV1Sparring, and StockAI)
 		int activeAiCount = 0;
 		HouseClass* pFirstAi = nullptr;
 
+		auto isAssignableAiHouse = [](const HouseClass* pHouse) noexcept -> bool
+		{
+			if (!pHouse || pHouse->IsControlledByHuman() || pHouse->IsNeutral()
+				|| NeuralAI::IsSpectatorHouse(pHouse) || pHouse->Defeated)
+			{
+				return false;
+			}
+
+			if (pHouse->Type && pHouse->Type->MultiplayPassive)
+				return false;
+
+			return true;
+		};
+
 		for (auto const pHouse : HouseClass::Array)
 		{
-			if (!NeuralAI::IsEnabledForHouse(pHouse))
+			if (!isAssignableAiHouse(pHouse))
 				continue;
 
 			if (pHouse->ArrayIndex < 0 || pHouse->ArrayIndex >= static_cast<int>(MAX_HOUSES))
@@ -2747,7 +2817,7 @@ namespace NeuralAIv2
 
 				for (auto const pPrev : HouseClass::Array)
 				{
-					if (!pPrev || pPrev == pHouse || !NeuralAI::IsEnabledForHouse(pPrev))
+					if (!pPrev || pPrev == pHouse || !isAssignableAiHouse(pPrev))
 						continue;
 
 					if (pPrev->ArrayIndex >= pHouse->ArrayIndex)
@@ -2785,7 +2855,8 @@ namespace NeuralAIv2
 			const V2SideKind kind = static_cast<V2SideKind>(State.Control.SideKind[pSlot]);
 			State.HouseSideKind[h] = kind;
 
-			const bool assignV2 = State.Active && !NeuralAI::IsCampaignRestricted(pHouse)
+			const bool assignV2 = State.Active && NeuralAI::IsEnabledForHouse(pHouse)
+				&& !NeuralAI::IsCampaignRestricted(pHouse)
 				&& (kind == V2SideKind::V2PolicySlot0 || kind == V2SideKind::V2PolicySlot1);
 			State.HouseAssignedToV2[h] = assignV2;
 
@@ -2871,6 +2942,7 @@ namespace NeuralAIv2
 		ResetObservationStateForMatch();
 		ResetAllTaskStates(State.MatchSerial);
 		ResetCommanderForMatch(State.MatchSerial);
+		ResetBackpackState();
 	}
 
 	void OnLogicFrameBeforeUpdate() noexcept
