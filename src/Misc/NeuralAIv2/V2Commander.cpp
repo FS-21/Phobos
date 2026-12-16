@@ -839,17 +839,17 @@ namespace NeuralAIv2
 				const auto& qList = scratch.CandPool.Queues[q];
 				prodDec.CandCount[q] = qList.Count;
 
-				if (!qList.Open)
-				{
-					prodDec.ChosenCandIdx[q] = -1;
-					prodDec.ChosenTypeIdx[q] = -1;
-					continue;
-				}
-
 				if (qList.LayerALocked)
 				{
 					prodDec.ChosenCandIdx[q] = -1;
 					prodDec.ChosenTypeIdx[q] = qList.LayerAForcedTypeIdx;
+					continue;
+				}
+
+				if (!qList.Open)
+				{
+					prodDec.ChosenCandIdx[q] = -1;
+					prodDec.ChosenTypeIdx[q] = -1;
 					continue;
 				}
 

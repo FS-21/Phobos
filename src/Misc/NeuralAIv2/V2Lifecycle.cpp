@@ -2240,15 +2240,18 @@ namespace NeuralAIv2
 
 				const size_t h = static_cast<size_t>(pHouse->ArrayIndex);
 				const int pSlot = GetHousePolicySlot(pHouse);
+				const int bSlot = static_cast<int>(GetTaskHousePolicySlot(pHouse));
+				const V2SpatialGraph& graph = GetSpatialGraph(pHouse);
 
 				std::memset(pStep.get(), 0, sizeof(V2RolloutStep));
 				pStep->Frame = static_cast<uint32_t>(std::max(0, finalFrame));
 				pStep->EpisodeStepIdx = State.HouseCounters[h].EpisodeStepIdx++;
 				pStep->ExploreTempQ16 = GetExploreTempQ16(pSlot);
-				pStep->BrainGen = GetBrainGen(pSlot);
+				pStep->BrainGen = (bSlot == 0 || bSlot == 1) ? GetBrainGen(bSlot) : GetBrainGen(pSlot);
 				pStep->HouseIdx = static_cast<uint8_t>(pHouse->ArrayIndex);
 				pStep->PolicySlot = (pSlot == 0 || pSlot == 1) ? static_cast<uint8_t>(pSlot) : 255u;
 				pStep->IsTerminal = 1u;
+				pStep->NumSpatialNodes = std::min<uint8_t>(graph.NodeCount, MAX_SPATIAL_NODES);
 				pStep->StepFlags = 0u;
 				pStep->TargetNodeId = INVALID_NODE;
 
@@ -2265,7 +2268,6 @@ namespace NeuralAIv2
 				int32_t dOre = 0;
 				ConsumeHouseRewardDeltas(pHouse, dKilled, dLost, dEnemyProd, dOwnProd, dOre);
 
-				pStep->OwnNetWorth = ComputeHouseNetWorth(pHouse);
 				pStep->EnemyKilledValueDelta = dKilled;
 				pStep->OwnLostValueDelta = dLost;
 				pStep->EnemyProdDmgDelta = dEnemyProd;
@@ -2274,7 +2276,6 @@ namespace NeuralAIv2
 				pStep->OwnScore = ComputeHouseScore(pHouse);
 				pStep->ScenarioObjectiveQ16 = GetScenarioObjectiveForHouse(pHouse->ArrayIndex);
 
-				int32_t bestOppNw = 0;
 				int32_t bestOppScore = 0;
 
 				for (auto const pOther : HouseClass::Array)
@@ -2285,16 +2286,11 @@ namespace NeuralAIv2
 						continue;
 					}
 
-					bestOppNw = std::max(bestOppNw, ComputeHouseNetWorth(pOther));
 					bestOppScore = std::max(bestOppScore, ComputeHouseScore(pOther));
 				}
 
-				pStep->OppNetWorth = bestOppNw;
 				pStep->OppScore = bestOppScore;
-				pStep->OwnCredits = pHouse->Available_Money();
-				pStep->OwnConYards = static_cast<uint16_t>(std::max(0, pHouse->NumConYards));
-				pStep->OwnFactories = static_cast<uint16_t>(std::max(0,
-					pHouse->NumBarracks + pHouse->NumWarFactories + pHouse->NumShipyards + pHouse->NumAirpads));
+				FillPrivilegedCriticTelemetry(pHouse, graph, GetForceSummary(pHouse), *pStep);
 
 				PushRolloutStep(*pStep);
 			}
@@ -2346,6 +2342,8 @@ namespace NeuralAIv2
 			}
 
 			std::array<int32_t, MAX_HOUSES> houseScores {};
+			std::array<int32_t, MAX_HOUSES> houseObjectives {};
+			const bool scenarioActive = IsScenarioActive();
 
 			for (auto const pH : HouseClass::Array)
 			{
@@ -2353,7 +2351,13 @@ namespace NeuralAIv2
 					continue;
 
 				if (pH->ArrayIndex >= 0 && pH->ArrayIndex < static_cast<int>(MAX_HOUSES))
-					houseScores[static_cast<size_t>(pH->ArrayIndex)] = ComputeHouseScore(pH);
+				{
+					const size_t hi = static_cast<size_t>(pH->ArrayIndex);
+					houseScores[hi] = ComputeHouseScore(pH);
+
+					if (scenarioActive)
+						houseObjectives[hi] = GetScenarioObjectiveForHouse(pH->ArrayIndex);
+				}
 			}
 
 			uint8_t activeSlot = 0u;
@@ -2403,6 +2407,7 @@ namespace NeuralAIv2
 				out.ZeroIncomeTicks = cnt.ZeroIncomeTicks;
 
 				int32_t bestOppScore = 0;
+				int32_t bestOppObj = 0;
 
 				for (auto const pOther : HouseClass::Array)
 				{
@@ -2413,23 +2418,41 @@ namespace NeuralAIv2
 					}
 
 					if (pOther->ArrayIndex >= 0 && pOther->ArrayIndex < static_cast<int>(MAX_HOUSES))
-						bestOppScore = std::max(bestOppScore, houseScores[static_cast<size_t>(pOther->ArrayIndex)]);
+					{
+						const size_t oi = static_cast<size_t>(pOther->ArrayIndex);
+						bestOppScore = std::max(bestOppScore, houseScores[oi]);
+
+						if (scenarioActive && !pOther->Defeated)
+							bestOppObj = std::max(bestOppObj, houseObjectives[oi]);
+					}
 				}
 
 				// Deterministic integer terminal reward in Q16: Stalemate/true-tie -0.25, FrameLimit margin +/-0.375..0.875, KO +1.00..+1.30 / -1.00
 				if (endReason == V2EndReason::Stalemate
-					|| (endReason == V2EndReason::FrameLimit && winnerPolicySlot == 255u))
+					|| (endReason == V2EndReason::FrameLimit && winnerHouseIdx == 255u && winnerPolicySlot == 255u))
 				{
 					out.TerminalRewardQ16 = -16384;
 				}
-				else if (endReason == V2EndReason::FrameLimit && winnerPolicySlot <= 1u)
+				else if (endReason == V2EndReason::FrameLimit)
 				{
 					const int64_t ownS = static_cast<int64_t>(std::max<int32_t>(0, out.FinalScore));
 					const int64_t oppS = static_cast<int64_t>(std::max<int32_t>(0, bestOppScore));
 					const int64_t denom = std::max<int64_t>(1LL, ownS + oppS);
 					const int64_t diffAbs = (ownS >= oppS) ? (ownS - oppS) : (oppS - ownS);
-					const int32_t absMarginQ16 = static_cast<int32_t>(
+					const int32_t scoreMarginQ16 = static_cast<int32_t>(
 						std::clamp<int64_t>((diffAbs * 65536LL) / denom, 0LL, 65536LL));
+					int32_t absMarginQ16 = scoreMarginQ16;
+
+					if (scenarioActive)
+					{
+						const int32_t ownObj = std::clamp<int32_t>(out.ScenarioObjectiveQ16, 0, 65536);
+						const int32_t oppObj = std::clamp<int32_t>(bestOppObj, 0, 65536);
+						const int32_t objMarginQ16 = (ownObj >= oppObj) ? (ownObj - oppObj) : (oppObj - ownObj);
+
+						if (objMarginQ16 >= 3277)
+							absMarginQ16 = std::max(scoreMarginQ16, objMarginQ16);
+					}
+
 					const int32_t magQ16 = 24576
 						+ static_cast<int32_t>((static_cast<int64_t>(absMarginQ16) * 32768LL) / 65536LL);
 					out.TerminalRewardQ16 = (out.Won != 0u) ? magQ16 : -magQ16;
@@ -2489,6 +2512,8 @@ namespace NeuralAIv2
 			const int finalFrame = Unsorted::CurrentFrame;
 
 			std::array<int32_t, MAX_HOUSES> houseScores {};
+			std::array<int32_t, MAX_HOUSES> houseObjectives {};
+			const bool scenarioActive = IsScenarioActive();
 
 			for (auto const pHouse : HouseClass::Array)
 			{
@@ -2496,16 +2521,25 @@ namespace NeuralAIv2
 					continue;
 
 				if (pHouse->ArrayIndex >= 0 && pHouse->ArrayIndex < static_cast<int>(MAX_HOUSES))
-					houseScores[static_cast<size_t>(pHouse->ArrayIndex)] = ComputeHouseScore(pHouse);
+				{
+					const size_t hi = static_cast<size_t>(pHouse->ArrayIndex);
+					houseScores[hi] = ComputeHouseScore(pHouse);
+
+					if (scenarioActive)
+						houseObjectives[hi] = GetScenarioObjectiveForHouse(pHouse->ArrayIndex);
+				}
 			}
 
-			// Resolve winner by engine flag or score if not already identified (255 only on exact score tie)
+			// Resolve winner by engine flag, scenario objective lead, or score if not already identified
 			if (winnerHouseIdx == 255u)
 			{
 				int flagWinnerIdx = -1;
 				int bestHouseIdx = -1;
 				int32_t bestScore = -1;
 				bool scoreTieAcrossSides = false;
+				int bestObjHouseIdx = -1;
+				int32_t bestObj = -1;
+				HouseClass* pBestObjHouse = nullptr;
 
 				for (auto const pHouse : HouseClass::Array)
 				{
@@ -2524,7 +2558,8 @@ namespace NeuralAIv2
 					if (pHouse->Defeated)
 						continue;
 
-					const int32_t score = houseScores[static_cast<size_t>(pHouse->ArrayIndex)];
+					const size_t hi = static_cast<size_t>(pHouse->ArrayIndex);
+					const int32_t score = houseScores[hi];
 
 					if (score > bestScore)
 					{
@@ -2533,17 +2568,64 @@ namespace NeuralAIv2
 						scoreTieAcrossSides = false;
 					}
 					else if (score == bestScore && bestHouseIdx >= 0
-						&& State.HousePolicySlot[static_cast<size_t>(pHouse->ArrayIndex)]
+						&& State.HousePolicySlot[hi]
 							!= State.HousePolicySlot[static_cast<size_t>(bestHouseIdx)])
 					{
 						scoreTieAcrossSides = true;
 					}
+
+					if (scenarioActive)
+					{
+						const int32_t obj = std::clamp<int32_t>(houseObjectives[hi], 0, 65536);
+
+						if (obj > bestObj)
+						{
+							bestObj = obj;
+							bestObjHouseIdx = pHouse->ArrayIndex;
+							pBestObjHouse = pHouse;
+						}
+					}
 				}
 
 				if (flagWinnerIdx >= 0)
+				{
 					bestHouseIdx = flagWinnerIdx;
-				else if (scoreTieAcrossSides)
-					bestHouseIdx = -1;
+				}
+				else
+				{
+					bool resolvedByObjective = false;
+
+					if (endReason == V2EndReason::FrameLimit && scenarioActive && pBestObjHouse && bestObjHouseIdx >= 0)
+					{
+						int32_t bestOppObj = 0;
+
+						for (auto const pOther : HouseClass::Array)
+						{
+							if (!pOther || pOther == pBestObjHouse || pOther->Defeated
+								|| pOther->IsNeutral() || NeuralAI::IsSpectatorHouse(pOther)
+								|| pBestObjHouse->IsAlliedWith(pOther))
+							{
+								continue;
+							}
+
+							if (pOther->ArrayIndex >= 0 && pOther->ArrayIndex < static_cast<int>(MAX_HOUSES))
+							{
+								const int32_t oObj = std::clamp<int32_t>(
+									houseObjectives[static_cast<size_t>(pOther->ArrayIndex)], 0, 65536);
+								bestOppObj = std::max(bestOppObj, oObj);
+							}
+						}
+
+						if ((bestObj - bestOppObj) >= 3277)
+						{
+							bestHouseIdx = bestObjHouseIdx;
+							resolvedByObjective = true;
+						}
+					}
+
+					if (!resolvedByObjective && scoreTieAcrossSides)
+						bestHouseIdx = -1;
+				}
 
 				if (bestHouseIdx >= 0 && bestHouseIdx < static_cast<int>(MAX_HOUSES))
 				{
