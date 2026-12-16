@@ -509,6 +509,9 @@ namespace
 
 		return total;
 	}
+
+	using V2MicroThunkFn = void (*)(HouseClass*, const std::array<int16_t, NeuralAI::OutputVectorSize>&);
+	V2MicroThunkFn V2MicroThunk = nullptr;
 } // namespace
 
 int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
@@ -609,6 +612,13 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 	// The fog scan may have marked new enemy buildings as seen: rebuild the known-building cache.
 	InvalidateKnownEnemyBuildings(pHouse);
+
+	if (NeuralAIv2::UseV2Commander(pHouse))
+	{
+		V2MicroThunk = &NeuralAI::ExecuteTacticalAndSpecOpsMicro;
+		EndShadowPass();
+		return NeuralAIv2::RunHouseTick(pHouse, evalDelay);
+	}
 
 	{
 		const NeuralSectionTimer sectionTimer { pHouse->ArrayIndex, NeuralSection::MoE };

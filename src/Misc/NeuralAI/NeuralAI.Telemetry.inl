@@ -665,6 +665,9 @@ void NeuralAI::OnBuildingInfiltrated(TechnoClass* pInfiltrator, BuildingClass* p
 
 	if (isSpy)
 	{
+		if (pVictimHouse->ArrayIndex >= 0 && pVictimHouse->ArrayIndex < 32)
+			HouseExt::Fetch(pSpyHouse)->NeuralAI_InfiltratedEnemyMask |= static_cast<int>(1u << pVictimHouse->ArrayIndex);
+
 		CountDecision(NeuralDecision::SpyInfiltrated, idx);
 
 		auto const pDisguiseHouse = pInf->Disguised ? pInf->DisguisedAsHouse : nullptr;
@@ -851,7 +854,10 @@ namespace
 	// Whether a house's AI has explored a vision map cell (read only).
 	bool IsCellExploredByAI(int houseIndex, size_t cellIdx)
 	{
-		auto const& explored = HouseExploredMaps[std::clamp(houseIndex, 0, 7)];
+		if (houseIndex < 0 || houseIndex >= 32)
+			return false;
+
+		auto const& explored = HouseExploredMaps[houseIndex];
 
 		return cellIdx < explored.size() && explored[cellIdx] != 0;
 	}

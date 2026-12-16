@@ -1090,6 +1090,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 {
 	// Phase stopwatch (telemetry only): which part of the micro is heavy.
 	NeuralPhaseClock microClock { pHouse ? pHouse->ArrayIndex : -1, NeuralSection::MicroSetup };
+	const bool useV2 = NeuralAIv2::UseV2Commander(pHouse);
 
 	// pAvoid: sites tried before (the idle MCV watchdog); a candidate within 6 cells of one is passed over
 	// (FindDeployFoundationNear, NeuralAI.MobileFactory.inl).
@@ -8555,7 +8556,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// Opportunistic local strike for idle combat vehicles.
 		if (isUnitIdle && pPrimaryWpn && !pType->Harvester && !pType->ResourceGatherer
 			&& !IsAmphibiousOrAirTransport(pType) && pUnit->GetHealthPercentage() >= 0.45
-			&& pUnit->Passengers.NumPassengers == 0)
+			&& pUnit->Passengers.NumPassengers == 0
+			&& (!useV2 || NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pUnit)))
 		{
 			// A heavy ship let go takes a building only within its limit (4C).
 			if (auto const pLocalTarget = findOpportunityTarget(pUnit, pPrimaryWpn, pSecondaryWpn);
@@ -8574,7 +8576,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// within 5 cells) that is at least as close to that enemy, so the enemy has to switch
 		// targets. Without such an ally the step would only cost fire.
 		if (pUnit->Target != nullptr && !pType->Naval && pUnit->GetHealthPercentage() < 0.38 && SlotGateHeld(scores[77], SurvivalMicroVetoScore, 77, pUnit->UniqueID)
-			&& (IsAITickWindow(45, 15)))
+			&& (IsAITickWindow(45, 15))
+			&& (!useV2 || NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pUnit)))
 		{
 			const CellStruct uc = pUnit->GetMapCoords();
 			const LocalCombatContact* pNearestThreat = nullptr;
@@ -8643,7 +8646,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 		// Slot 79 (Surgical Enemy Power, Superweapon & Factory Snipe): When inside
 		// range of a critical enemy structure, prioritize the nearest one over walls/silos!
-		if (surgicalEnemyBldCount > 0 && isUnitIdle && pPrimaryWpn && pPrimaryWpn->Damage > 0 && SlotGateHeld(scores[79], 80, 79, pUnit->UniqueID))
+		if (!useV2 && surgicalEnemyBldCount > 0 && isUnitIdle && pPrimaryWpn && pPrimaryWpn->Damage > 0 && SlotGateHeld(scores[79], 80, 79, pUnit->UniqueID))
 		{
 			const int maxSnipeDist = std::max(1280, static_cast<int>(pPrimaryWpn->Range) + 384);
 			BuildingClass* pNearestSurgical = nullptr;
@@ -8674,7 +8677,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 		// Slot 80 (Fast Flanker & Jumpjet Counter-Battery vs Enemy Artillery): a flanker has Speed=8 or more in
 		// the rules (IniSpeedOf).
-		if (pEnemyArtilleryUnit && isUnitIdle && pPrimaryWpn && pPrimaryWpn->Damage > 0
+		if (!useV2 && pEnemyArtilleryUnit && isUnitIdle && pPrimaryWpn && pPrimaryWpn->Damage > 0
 			&& (IniSpeedOf(pType) >= 8 || pType->JumpJet) && SlotGateHeld(scores[80], 80, 80, pUnit->UniqueID)
 			&& pUnit->DistanceFrom(pEnemyArtilleryUnit) <= 4608)
 		{
@@ -8685,7 +8688,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 		// Slot 78 (High-Ground Cliff Advantage Positioning): Siege/long-range units
 		// step onto nearby higher-elevation cells (CellClass::Level) when idle!
-		if (isUnitIdle && pPrimaryWpn && pPrimaryWpn->Range >= (7 * 256) && !pType->Naval && SlotGateHeld(scores[78], 90, 78, pUnit->UniqueID)
+		if (!useV2 && isUnitIdle && pPrimaryWpn && pPrimaryWpn->Range >= (7 * 256) && !pType->Naval && SlotGateHeld(scores[78], 90, 78, pUnit->UniqueID)
 			&& (IsAITickWindow(120, 20)))
 		{
 			if (auto const pCurC = pUnit->GetCell())
@@ -8956,7 +8959,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// Slot 76 (Squad Focus Fire, pickFocusTarget) for a unit already fighting.
 		if (pUnit->Target != nullptr && pPrimaryWpn && !pType->Harvester && !pType->ResourceGatherer
 			&& (pUnit->CurrentMission == Mission::Attack || pUnit->CurrentMission == Mission::Guard
-				|| pUnit->CurrentMission == Mission::Area_Guard || pUnit->CurrentMission == Mission::Hunt))
+				|| pUnit->CurrentMission == Mission::Area_Guard || pUnit->CurrentMission == Mission::Hunt)
+			&& (!useV2 || NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pUnit)))
 		{
 			const int focusRange = std::max(pPrimaryWpn->Range, pSecondaryWpn && pSecondaryWpn->Damage > 0 ? pSecondaryWpn->Range : 0);
 
@@ -8971,7 +8975,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 		// Slot 59 (Crate Pickup): Send any idle vehicle (or non-engaged vehicle near a crate)
 		// to collect the nearest visible reachable Crate within 18 cells!
-		if ((isUnitIdle || (!IsFootActivelyAttackingOrMovingToEnemy(pUnit) && (IsAITickWindow(45, 15))))
+		if (!useV2 && (isUnitIdle || (!IsFootActivelyAttackingOrMovingToEnemy(pUnit) && (IsAITickWindow(45, 15))))
 			&& !pType->Harvester && !pType->ResourceGatherer
 			&& !(pType->DeploysInto && pType->DeploysInto->ConstructionYard))
 		{
@@ -8985,7 +8989,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		}
 
 		// Slot 56 (Own Harvester Defense & Enemy Harvester Eco-Raid - Multi-Instance Nearest Match):
-		if (attackedOwnHarvCount > 0 && isUnitIdle)
+		if (!useV2 && attackedOwnHarvCount > 0 && isUnitIdle)
 		{
 			UnitClass* pNearestAttackedHarv = nullptr;
 			int bestOwnHarvDist = 4609;
@@ -9025,7 +9029,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// through the walls (Phobos PenetratesGarrison) empty enemy garrisons in sight without
 		// demolishing the building, so our infantry can take it; up to 8 cells beyond their range
 		// while Expert 9 is in charge. Long-range siege vehicles go for garrisons and defenses.
-		if (enemyGarrisonCount > 0 && isUnitIdle && pPrimaryWpn && HasGarrisonPenetratingWeapon(pType))
+		if (!useV2 && enemyGarrisonCount > 0 && isUnitIdle && pPrimaryWpn && HasGarrisonPenetratingWeapon(pType))
 		{
 			const int maxGarrDist = std::max(1536, static_cast<int>(pPrimaryWpn->Range)
 				+ (pExt->NeuralAI_ActiveExpert == 9 ? 8 : 2) * Unsorted::LeptonsPerCell);
@@ -9055,7 +9059,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			}
 		}
 
-		if (pPrioritySiegeBld && isUnitIdle && pPrimaryWpn && pPrimaryWpn->Range >= (7 * 256)
+		if (!useV2 && pPrioritySiegeBld && isUnitIdle && pPrimaryWpn && pPrimaryWpn->Range >= (7 * 256)
 			&& pUnit->DistanceFrom(pPrioritySiegeBld) <= static_cast<int>(pPrimaryWpn->Range) + 512)
 		{
 			DispatchFootToTargetOrTransport(pUnit, pPrioritySiegeBld, Mission::Attack, true);
@@ -9068,7 +9072,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// cells) immediately intercepts enemy Engineers/tanks threatening it, or
 		// moves directly around the stolen ConYard/MCV as a protective human shield
 		// to draw enemy fire away while it escapes!
-		if (pStolenConYardOrMCV && pUnit != pStolenConYardOrMCV && !pType->Naval
+		if (!useV2 && pStolenConYardOrMCV && pUnit != pStolenConYardOrMCV && !pType->Naval
 			&& pUnit->DistanceFrom(pStolenConYardOrMCV) <= 4096)
 		{
 			if (pThreatToStolenAsset && pPrimaryWpn && pPrimaryWpn->Damage > 0 && pUnit->Target != pThreatToStolenAsset)
@@ -9095,7 +9099,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			&& pUnit->DistanceFrom(pUnit->Target) >= 6 * Unsorted::LeptonsPerCell;
 
 		if (pPrimaryWpn && pPrimaryWpn->Spawner && !shellingBuildingFromRange && SlotGateHeld(scores[60], 100, 60, pUnit->UniqueID)
-			&& homeCoords != CellStruct::Empty && (IsAITickWindow(45, 15)))
+			&& homeCoords != CellStruct::Empty && (IsAITickWindow(45, 15))
+			&& (!useV2 || NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pUnit)))
 		{
 			bool enemyClosingOnSpawner = false;
 
@@ -9158,7 +9163,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		const bool isUnarmedSupportEscort
 			= (pPrimaryWpn == nullptr && !pType->Harvester && !pType->ResourceGatherer && pType->Passengers == 0
 				&& (pType->DeploysInto == nullptr || !IsTrueBaseStructureTarget(pType->DeploysInto)));
-		if (pLeadHeavyTank && pUnit != pLeadHeavyTank && isUnitIdle && !pType->Naval
+		if (!useV2 && pLeadHeavyTank && pUnit != pLeadHeavyTank && isUnitIdle && !pType->Naval
 			&& (isUnarmedSupportEscort
 				|| (((pPrimaryWpn && pPrimaryWpn->Projectile && pPrimaryWpn->Projectile->AA) || pType->Sensors)
 					&& SlotGateHeld(scores[60], 120, 60, pUnit->UniqueID))
@@ -9209,7 +9214,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			&& (pType->CanDisguise || pType->PermaDisguise || pType->Cloakable) && pPrimaryWpn
 			&& pPrimaryWpn->Damage > 0;
 
-		if (isCamoAmbushTank && SlotGateHeld(scores[83], 60, 83, pUnit->UniqueID) && homeCoords != CellStruct::Empty)
+		if (!useV2 && isCamoAmbushTank && SlotGateHeld(scores[83], 60, 83, pUnit->UniqueID) && homeCoords != CellStruct::Empty)
 		{
 			const CellStruct uc = pUnit->GetMapCoords();
 			auto const pUC = pUnit->GetCell();
@@ -9597,7 +9602,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 		// Slot 68 (Psychedelic Chaos Gas): Target non-berserk heavy enemy tanks!
 		if (pWH && pWH->Psychedelic && isUnitIdle && pEnemyChaosTarget && SlotGateHeld(scores[68], 80, 68, pUnit->UniqueID)
-			&& pUnit->DistanceFrom(pEnemyChaosTarget) <= 3584)
+			&& pUnit->DistanceFrom(pEnemyChaosTarget) <= 3584
+			&& (!useV2 || NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pUnit)))
 		{
 			DispatchFootToTargetOrTransport(pUnit, pEnemyChaosTarget, Mission::Attack, true);
 
@@ -9606,7 +9612,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 		// Slot 69 (Submarine Cloak Ambush & Anti-Submarine Destroyer Escort). While only enemy ships or
 		// submarines remain (NavalRemnantUntil) the hunt runs whatever the learned gate says.
-		if (pType->Naval && (SlotGateHeld(scores[69], 80, 69, pUnit->UniqueID) || GetMacroState(pHouse).NavalRemnantUntil > Unsorted::CurrentFrame
+		if (!useV2 && pType->Naval && (SlotGateHeld(scores[69], 80, 69, pUnit->UniqueID) || GetMacroState(pHouse).NavalRemnantUntil > Unsorted::CurrentFrame
 			|| GetMacroState(pHouse).SubThreatUntil > Unsorted::CurrentFrame))
 		{
 			if (pType->Cloakable && pUnit->GetHealthPercentage() < 0.45 && homeCoords != CellStruct::Empty
@@ -10159,7 +10165,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// cells) immediately gun down enemy Engineers trying to recapture our
 		// stolen ConYard, or form a human shield perimeter around the stolen
 		// ConYard/MCV to absorb enemy fire during extraction!
-		if (pStolenConYardOrMCV && !pInf->Type->Engineer && !IsSpyInfantryType(pInf->Type)
+		if (!useV2 && pStolenConYardOrMCV && !pInf->Type->Engineer && !IsSpyInfantryType(pInf->Type)
 			&& pInf->DistanceFrom(pStolenConYardOrMCV) <= 3584)
 		{
 			if (pThreatToStolenAsset && pInfWpn && pInfWpn->Damage > 0 && pInf->Target != pThreatToStolenAsset)
@@ -10192,7 +10198,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// Slot 58 (Mind-Control Breaker): Snipers / Virus / ImmuneToPsionics
 		// infantry eliminate enemy Yuri/Mastermind controllers!
 		if (pEnemyMindController && isIdle && (pInf->Type->ImmuneToPsionics || (pInfWpn && pInfWpn->Range >= (6 * 256)))
-			&& pInf->DistanceFrom(pEnemyMindController) <= 4096)
+			&& pInf->DistanceFrom(pEnemyMindController) <= 4096
+			&& (!useV2 || NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pInf)))
 		{
 			DispatchFootToTargetOrTransport(pInf, pEnemyMindController, Mission::Attack, true);
 
@@ -10201,7 +10208,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 		// Slot 59 (Crate Pickup): Send any idle infantry (or non-engaged infantry near a crate)
 		// to pick up the nearest visible reachable Crate within 14 cells!
-		if ((isIdle || (!IsFootActivelyAttackingOrMovingToEnemy(pInf) && (IsAITickWindow(45, 15))))
+		if (!useV2 && (isIdle || (!IsFootActivelyAttackingOrMovingToEnemy(pInf) && (IsAITickWindow(45, 15))))
 			&& !pInf->Type->Engineer)
 		{
 			if (CellClass* pNearCrate = findNearestReachableCrateForFoot(pInf, 14))
@@ -10553,7 +10560,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 			// Expert 4 (Special Operations): the best known safe neutral tech, with an escort first
 			// when enemies were seen near it. Captures already under way finish under any expert.
-			if (RunSpecOpsEngineer(pHouse, pInf, pHoarderExt && pHoarderExt->NeuralAI_ActiveExpert == 4, dispatchCapture))
+			if (!useV2 && RunSpecOpsEngineer(pHouse, pInf, pHoarderExt && pHoarderExt->NeuralAI_ActiveExpert == 4, dispatchCapture))
 			{
 				continue;
 			}
@@ -10568,6 +10575,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 			for (auto const pBld : BuildingClass::Array)
 			{
+				if (useV2)
+					break;
 				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type || !pBld->Owner)
 					continue;
 
@@ -10742,7 +10751,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		//    while our army is assembling (not yet attacking that enemy house), wait disguised
 		//    5..10 cells away if safe from detectors, and immediately infiltrate as soon as
 		//    our attack wave launches/approaches (or if an enemy detector gets close)!
-		if (IsSpyInfantryType(pInf->Type) && !inPlan)
+		if (!useV2 && IsSpyInfantryType(pInf->Type) && !inPlan)
 		{
 			BuildingClass* pStagedPowerBld = abstract_cast<BuildingClass*>(
 				pInf->Destination ? pInf->Destination : pInf->ArchiveTarget);
@@ -10837,7 +10846,6 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 					else if (isIdle && !blackoutAlreadyActive)
 					{
 						AdvanceRoutedSpyInfiltration(pHouse, pInf, pStagedPowerBld, DispatchFootToTargetOrTransport);
-						pExt->NeuralAI_InfiltratedEnemyMask |= (1 << std::clamp(pPwrOwner->ArrayIndex, 0, 7));
 						continue;
 					}
 				}
@@ -10849,7 +10857,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// spy is already walking, and abort immediately if a counter now guards the target door itself.
 		bool spyAbortedGoal = false;
 
-		if (IsSpyInfantryType(pInf->Type) && !isIdle && !inPlan && !IsInTransportOp(pHouse, pInf->UniqueID))
+		if (!useV2 && IsSpyInfantryType(pInf->Type) && !isIdle && !inPlan && !IsInTransportOp(pHouse, pInf->UniqueID))
 		{
 			if (BuildingClass* const pActiveSpyGoal = GetSpecOpsSpyTargetBuilding(pHouse, pInf))
 			{
@@ -10879,7 +10887,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			}
 		}
 
-		if (IsSpyInfantryType(pInf->Type) && (isIdle || spyAbortedGoal) && !inPlan)
+		if (!useV2 && IsSpyInfantryType(pInf->Type) && (isIdle || spyAbortedGoal) && !inPlan)
 		{
 			BuildingClass* pBestSpyTarget = nullptr;
 			int bestSpyScore = -9999;
@@ -11051,8 +11059,6 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 				if (!copying)
 					AdvanceRoutedSpyInfiltration(pHouse, pInf, pBestSpyTarget, DispatchFootToTargetOrTransport);
-
-				pExt->NeuralAI_InfiltratedEnemyMask |= (1 << std::clamp(pBestSpyTarget->Owner->ArrayIndex, 0, 7));
 			}
 
 			continue;
@@ -11060,7 +11066,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 		// Credit Thief (Thief=yes): Coordinate multiple Thieves to infiltrate distinct
 		// enemy Refineries & Ore Silos (preferring solvent enemy houses)!
-		if (pInf->Type->Thief && !IsSpyInfantryType(pInf->Type) && isIdle && !inPlan)
+		if (!useV2 && pInf->Type->Thief && !IsSpyInfantryType(pInf->Type) && isIdle && !inPlan)
 		{
 			BuildingClass* pBestThiefTarget = nullptr;
 			int bestThiefScore = -999999;
@@ -11625,7 +11631,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// Buildings worth holding (urban opportunity >= 150) are taken every tick from the start,
 		// whatever the expert (user: strategic positions decide matches); slot 23 sets the pace
 		// otherwise.
-		if (isIdle && (urbanExpert || UrbanOpportunity(pHouse) >= 150 || IsAITickWindow(90, garrisonWindow))
+		if (!useV2 && isIdle && (urbanExpert || UrbanOpportunity(pHouse) >= 150 || IsAITickWindow(90, garrisonWindow))
 			&& RunUrbanGarrison(pHouse, pInf, urbanExpert, garrisonRangeCells, DispatchFootToTargetOrTransport,
 				IsFootActivelyAttackingOrMovingToEnemy))
 		{
@@ -11636,7 +11642,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 	// Bridge demolition: an ambush on a crowded deck, a sea lane for our fleet, or a moat against
 	// a stronger force (see PickBridgeToDestroy). The learned gate (slot 22) is asked only when
 	// there is a bridge to bring down, like the repair gate above.
-	if (AreBridgesDestroyable())
+	if (!useV2 && AreBridgesDestroyable())
 	{
 		const NeuralBridgeDemolition demolition = PickBridgeToDestroy(pHouse);
 		auto const pDeckCell = (demolition.Span >= 0 && SlotGate(scores[22], 600, 22)) ? MapClass::Instance.TryGetCellAt(demolition.Cell) : nullptr;
@@ -11721,11 +11727,369 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 	microClock.Mark(NeuralSection::MicroWaves);
 
+	// Hoisted state shared with MicroAircraft and MicroBuildings so Neural AI v2
+	// can skip legacy MicroWaves and MicroTransports cleanly without C2362.
+	BuildingClass* pVisibleEnemyBld = nullptr;
+	CellClass* pFallbackEnemyCell = nullptr;
+	std::vector<UnitClass*> idleCombatUnits;
+	std::vector<InfantryClass*> idleCombatInf;
+	int primaryArmyZone = homeGroundZone;
+	CellClass* pWaveTargetCell = nullptr;
+	CellClass* pIslandGoalCell = nullptr;
+	int targetIslandZone = -1;
+	bool enemyOnDisconnectedIsland = false;
+	UnitClass* pHomeExpansionDeployer = nullptr;
+	bool hasOwnNavalRepairYard = false;
+
+	for (auto const pOwnB : pHouse->Buildings)
+	{
+		if (pOwnB && pOwnB->IsAlive && !pOwnB->InLimbo && pOwnB->Type && pOwnB->Type->UnitRepair && pOwnB->Type->Naval)
+		{
+			hasOwnNavalRepairYard = true;
+			break;
+		}
+	}
+
+	auto const openFerryDoor = [&](FootClass* pTransport, FootClass* pBoarder) -> bool
+	{
+		const FerryDoorZones doorBefore = GetFerryDoorZones(pTransport, pBoarder);
+		const bool atRest = !pTransport->Locomotor->Is_Moving();
+
+		if (doorBefore.Match() && atRest)
+			return true;
+
+		const bool transportBehind = pTransport->LastMapCoords != pTransport->GetMapCoords();
+		const bool boarderBehind = pBoarder->LastMapCoords != pBoarder->GetMapCoords();
+		const bool transportRegistered = RegisterStoppedFootCell(pTransport);
+		const bool boarderRegistered = !GetFerryDoorZones(pTransport, pBoarder).Match() && RegisterStoppedFootCell(pBoarder);
+		const FerryDoorZones doorAfter = GetFerryDoorZones(pTransport, pBoarder);
+
+		if (transportRegistered || boarderRegistered)
+			CountDecision(NeuralDecision::FerryDoorRegistered, pHouse->ArrayIndex);
+
+		static int doorLogSerial = -1;
+		static int doorLogCount = 0;
+
+		if (doorLogSerial != NeuralMatchSerial)
+		{
+			doorLogSerial = NeuralMatchSerial;
+			doorLogCount = 0;
+		}
+
+		int& doorLogFrame = GetMacroState(pHouse).FerryBoardTurns[pTransport->UniqueID].DoorLogFrame;
+		const bool doorLogDue = doorLogFrame < 0 || Unsorted::CurrentFrame - doorLogFrame >= FerryBoardTurnFrames;
+
+		if ((transportRegistered || boarderRegistered || doorLogDue) && doorLogCount++ < 60)
+		{
+			doorLogFrame = Unsorted::CurrentFrame;
+			Debug::Log("[NeuralAI] Ferry DIAG house %d frame %d: door of %s %u shut to %s %u, zones %d and %d, last cells behind %d and %d, "
+				"transport height %d mission %d moving %d dest %d on %s; registered %d and %d, zones now %d and %d, land type %d, plain zones %d and %d.\n",
+				pHouse->ArrayIndex, Unsorted::CurrentFrame, pTransport->GetTechnoType()->ID, pTransport->UniqueID,
+				pBoarder->GetTechnoType()->ID, pBoarder->UniqueID, doorBefore.Transport, doorBefore.Boarder,
+				transportBehind ? 1 : 0, boarderBehind ? 1 : 0, pTransport->GetHeight(), static_cast<int>(pTransport->CurrentMission),
+				pTransport->Locomotor->Is_Moving() ? 1 : 0, pTransport->Destination ? 1 : 0,
+				pTransport->GetCell()->LandType == LandType::Water ? "water" : "land",
+				transportRegistered ? 1 : 0, boarderRegistered ? 1 : 0, doorAfter.Transport, doorAfter.Boarder,
+				static_cast<int>(pTransport->GetCell()->LandType), ObjectZone(pTransport, MovementZone::Normal),
+				ObjectZone(pBoarder, MovementZone::Normal));
+		}
+
+		return doorAfter.Match() && atRest;
+	};
+
+	auto enforceSingleActiveBoarderOn = [&](FootClass* pTransport, int pickupZone) -> FootClass*
+	{
+		if (!pTransport || !pTransport->IsAlive || pTransport->InLimbo)
+			return nullptr;
+
+		const CellStruct trCoords = pTransport->GetMapCoords();
+		FootClass* pChosenBoarder = nullptr;
+		double chosenScore = 999999.0;
+
+		auto evaluateBoarder = [&](FootClass* pCand)
+		{
+			if (!pCand || pCand->Owner != pHouse || pCand->InLimbo || !pCand->IsAlive || pCand == pTransport)
+				return;
+
+			if (!IsFootBoarding(pCand, pTransport))
+				return;
+
+			const int cz = ObjectZone(pCand, MovementZone::Normal);
+
+			if (pickupZone >= 0 && cz != pickupZone)
+				return;
+
+			const double dist = pCand->GetMapCoords().DistanceFrom(trCoords);
+			const double score = pCand->ContainsLink(pTransport) ? (dist - 1000.0) : dist;
+
+			if (score < chosenScore)
+			{
+				chosenScore = score;
+				pChosenBoarder = pCand;
+			}
+		};
+
+		for (auto const pCheckU : UnitClass::Array)
+			evaluateBoarder(pCheckU);
+
+		for (auto const pCheckI : InfantryClass::Array)
+			evaluateBoarder(pCheckI);
+
+		auto stopExtraBoarder = [&](FootClass* pCand)
+		{
+			if (!pCand || pCand->Owner != pHouse || pCand->InLimbo || !pCand->IsAlive || pCand == pTransport
+				|| pCand == pChosenBoarder)
+			{
+				return;
+			}
+
+			if (!IsFootBoarding(pCand, pTransport))
+				return;
+
+			if (pCand->ContainsLink(pTransport))
+				pCand->SendCommand(RadioCommand::NotifyUnlink, pTransport);
+
+			pCand->SetArchiveTarget(nullptr);
+			pCand->SetDestination(nullptr, true);
+			pCand->ClearNavigationList();
+			pCand->ForceMission(Mission::Guard);
+		};
+
+		for (auto const pCheckU : UnitClass::Array)
+			stopExtraBoarder(pCheckU);
+
+		for (auto const pCheckI : InfantryClass::Array)
+			stopExtraBoarder(pCheckI);
+
+		std::vector<FootClass*> adjacentFoots;
+
+		for (int dy = -1; dy <= 1; ++dy)
+		{
+			for (int dx = -1; dx <= 1; ++dx)
+			{
+				const CellStruct adjC {
+					static_cast<short>(trCoords.X + dx),
+					static_cast<short>(trCoords.Y + dy)
+				};
+				CollectCellFoots(MapClass::Instance.TryGetCellAt(adjC), adjacentFoots);
+			}
+		}
+
+		for (auto const pFootAdj : adjacentFoots)
+		{
+			if (pFootAdj->Owner != pHouse || !pFootAdj->IsAlive || pFootAdj->InLimbo
+				|| pFootAdj == pTransport || pFootAdj == pChosenBoarder || IsInTransportOp(pHouse, pFootAdj->UniqueID))
+			{
+				continue;
+			}
+
+			if (auto const pUnitAdj = abstract_cast<UnitClass*>(pFootAdj))
+			{
+				if (IsAmphibiousOrAirTransport(pUnitAdj->Type))
+					continue;
+			}
+
+			if (pFootAdj->CurrentMission != Mission::Move && pFootAdj->CurrentMission != Mission::Attack)
+				pFootAdj->Scatter(CoordStruct::Empty, true, false);
+		}
+
+		auto& macroTurns = GetMacroState(pHouse);
+		auto& turn = macroTurns.FerryBoardTurns[pTransport->UniqueID];
+		auto const endTurn = [&turn]()
+		{
+			turn.Boarder = 0;
+			turn.NearSince = -1;
+		};
+
+		if (auto const pLinked = abstract_cast<FootClass*>(pTransport->GetNthLink(0));
+			pLinked && pLinked != pChosenBoarder && pLinked->Owner == pHouse && !pLinked->InLimbo
+			&& pLinked->CurrentMission != Mission::Enter && pLinked->QueuedMission != Mission::Enter
+			&& !pLinked->IsTether && !pTransport->IsTether)
+		{
+			auto const pTransportUnit = abstract_cast<UnitClass*>(pTransport);
+			auto const pCarryState = pTransportUnit ? UnitExt::Fetch(pTransportUnit) : nullptr;
+
+			if (!pCarryState || (!pCarryState->CarryallCargo && pCarryState->CarryallState == JumpjetCarryallState::Idle))
+			{
+				pTransport->SendCommand(RadioCommand::NotifyUnlink, pLinked);
+				CountDecision(NeuralDecision::FerryStrayLinkCut, pHouse->ArrayIndex);
+
+				auto& strayMacro = GetMacroState(pHouse);
+				strayMacro.FerryBlockedUntil[pLinked->UniqueID] = Unsorted::CurrentFrame + FerryBoardFailedFrames;
+			}
+		}
+
+		if (pChosenBoarder && pTransport->WhatAmI() == AbstractType::Unit && !openFerryDoor(pTransport, pChosenBoarder))
+		{
+			if (pChosenBoarder->ContainsLink(pTransport))
+				pChosenBoarder->SendCommand(RadioCommand::NotifyUnlink, pTransport);
+
+			pChosenBoarder->SetArchiveTarget(nullptr);
+			pChosenBoarder->SetDestination(nullptr, true);
+			pChosenBoarder->ClearNavigationList();
+			pChosenBoarder->ForceMission(Mission::Guard);
+			endTurn();
+
+			return nullptr;
+		}
+
+		if (!pChosenBoarder || pChosenBoarder->GetMapCoords().DistanceFrom(trCoords) > FerryBoardTurnCells)
+		{
+			endTurn();
+			return pChosenBoarder;
+		}
+
+		if (turn.Boarder != pChosenBoarder->UniqueID || turn.NearSince < 0)
+		{
+			turn.Boarder = pChosenBoarder->UniqueID;
+			turn.NearSince = Unsorted::CurrentFrame;
+			return pChosenBoarder;
+		}
+
+		if (Unsorted::CurrentFrame - turn.NearSince < FerryBoardTurnFrames)
+			return pChosenBoarder;
+
+		if (pChosenBoarder->ContainsLink(pTransport))
+			pChosenBoarder->SendCommand(RadioCommand::NotifyUnlink, pTransport);
+
+		pChosenBoarder->SetArchiveTarget(nullptr);
+		pChosenBoarder->SetDestination(nullptr, true);
+		pChosenBoarder->ClearNavigationList();
+		pChosenBoarder->ForceMission(Mission::Guard);
+		macroTurns.FerryBlockedUntil[pChosenBoarder->UniqueID] = Unsorted::CurrentFrame + FerryBoardFailedFrames;
+		endTurn();
+
+		return nullptr;
+	};
+
+	auto const findUsefulWaterDropForShip = [pHouse](UnitClass* pShip) -> CellClass*
+	{
+		if (!pHouse || !pShip || !pShip->Type || !pShip->Type->Naval
+			|| pShip->Type->Harvester || pShip->Type->ResourceGatherer)
+		{
+			return nullptr;
+		}
+
+		const MovementZone shipMZ = pShip->Type->MovementZone;
+		const CellStruct shipCell = pShip->GetMapCoords();
+		const int shipWaterZone = pShip->InLimbo ? -1 : ObjectZone(pShip, shipMZ);
+		auto const& knownBlds = GetKnownEnemyBuildingCache(pHouse).Entries;
+		auto const& sightings = GetMacroState(pHouse).EnemySightings;
+
+		auto const pickSafeWaterNear = [&](const CellStruct& ref, int radius, int excludeZone) -> CellClass*
+		{
+			CellClass* pBest = nullptr;
+			double bestDist = 1e9;
+
+			for (int dy = -radius; dy <= radius; dy += 2)
+			{
+				for (int dx = -radius; dx <= radius; dx += 2)
+				{
+					const CellStruct wc { static_cast<short>(ref.X + dx), static_cast<short>(ref.Y + dy) };
+					auto const pWC = MapClass::Instance.TryGetCellAt(wc);
+
+					if (!pWC || pWC->LandType != LandType::Water)
+						continue;
+
+					const int wz = MapClass::Instance.GetMovementZoneType(wc, shipMZ, false);
+
+					if (wz < 0 || wz == excludeZone)
+						continue;
+
+					if (!UnitExt::CanCargoLandOnCell(pShip, pWC)
+						|| CountKnownEnemyDefensesNear(pHouse, wc, 10.0, true) > 0)
+					{
+						continue;
+					}
+
+					const double d = shipCell.DistanceFrom(wc);
+
+					if (d < bestDist)
+					{
+						bestDist = d;
+						pBest = pWC;
+					}
+				}
+			}
+
+			return pBest;
+		};
+
+		if (shipWaterZone >= 0)
+		{
+			for (auto const& [uid, s] : sightings)
+			{
+				if (Unsorted::CurrentFrame - s.LastSeenFrame <= 3600 && s.LastCoords != CellStruct::Empty)
+				{
+					auto const pSC = MapClass::Instance.TryGetCellAt(s.LastCoords);
+
+					if (pSC && pSC->LandType == LandType::Water
+						&& MapClass::Instance.GetMovementZoneType(s.LastCoords, shipMZ, false) == shipWaterZone)
+					{
+						return nullptr;
+					}
+				}
+			}
+
+			for (auto const& entry : knownBlds)
+			{
+				for (int dy = -10; dy <= 10; dy += 4)
+				{
+					for (int dx = -10; dx <= 10; dx += 4)
+					{
+						const CellStruct wc { static_cast<short>(entry.Coords.X + dx), static_cast<short>(entry.Coords.Y + dy) };
+						auto const pWC = MapClass::Instance.TryGetCellAt(wc);
+
+						if (pWC && pWC->LandType == LandType::Water
+							&& MapClass::Instance.GetMovementZoneType(wc, shipMZ, false) == shipWaterZone)
+						{
+							return nullptr;
+						}
+					}
+				}
+			}
+		}
+
+		for (auto const& [uid, s] : sightings)
+		{
+			if (Unsorted::CurrentFrame - s.LastSeenFrame <= 3600 && s.LastCoords != CellStruct::Empty)
+			{
+				auto const pSC = MapClass::Instance.TryGetCellAt(s.LastCoords);
+
+				if (pSC && pSC->LandType == LandType::Water)
+				{
+					if (CellClass* const pDrop = pickSafeWaterNear(s.LastCoords, 14, shipWaterZone))
+						return pDrop;
+				}
+			}
+		}
+
+		for (auto const& entry : knownBlds)
+		{
+			if (CellClass* const pDrop = pickSafeWaterNear(entry.Coords, 12, shipWaterZone))
+				return pDrop;
+		}
+
+		for (auto const pOwnB : pHouse->Buildings)
+		{
+			if (pOwnB && pOwnB->IsAlive && !pOwnB->InLimbo && pOwnB->Type && pOwnB->Type->Naval
+				&& IsUsefulWaterCell(pOwnB->GetMapCoords()))
+			{
+				if (CellClass* const pDrop = pickSafeWaterNear(pOwnB->GetMapCoords(), 8, shipWaterZone))
+					return pDrop;
+			}
+		}
+
+		return nullptr;
+	};
+
+	if (useV2)
+		goto v2AfterWavesAndTransports;
+
+	{
 	// Autonomous Fog-of-War Scouting & Coordinated Multi-Wave Offensive Dispatch
 	// (Replaces legacy aimd.ini TeamScripts)
-	BuildingClass* pVisibleEnemyBld = nullptr;
 	int bestVisEnemyBldScore = -999999;
-	CellClass* pFallbackEnemyCell = nullptr;
 	int bestFallbackEnemyScore = -999999;
 	// TEMP diagnostic (match #14836): what the fallback target stands for, for the wave target line.
 	const char* waveFallbackKind = "none";
@@ -12372,10 +12736,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			pWaveFallbackObject = pEnemyBld;
 		}
 
-		const int ownerIdx = std::clamp(pOwner->ArrayIndex, 0, 7);
 		const bool visible = IsCellVisibleToAI(pHouse, pCell)
-			|| IsEnemyBuildingKnown(pHouse, pEnemyBld)
-			|| ((pExt->NeuralAI_InfiltratedEnemyMask & (1 << ownerIdx)) != 0);
+			|| IsEnemyBuildingKnown(pHouse, pEnemyBld);
 
 		if (visible && bldCandScore > bestVisEnemyBldScore)
 		{
@@ -12594,7 +12956,6 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 	}
 
 	// Count idle combat units and infantry ready at base
-	std::vector<UnitClass*> idleCombatUnits;
 	// Ships put back on guard this tick from an attack out of their reach (idle at once, whatever their mission
 	// still reads), and ships still on such an attack (counted for the shipyard brake, NoteShipsWithoutTarget).
 	std::vector<UnitClass*> releasedShips;
@@ -12620,8 +12981,6 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 	int notIdleInfMission = 0;
 	int notIdleInfPlan = 0;
 	int notIdleInfLinked = 0;
-
-	std::vector<InfantryClass*> idleCombatInf;
 
 	// A Move that is over (destination reached or gone) is idle too: jumpjets (Jumpjet Infantry)
 	// hover in Move over the cell they were sent to instead of falling back to Guard (match #6879,
@@ -12972,7 +13331,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 	// Determine the primary island zone where our idle ground army is
 	// concentrated (could be homeGroundZone or an expansion island!)
-	int primaryArmyZone = homeGroundZone;
+	primaryArmyZone = homeGroundZone;
 	{
 		struct ZoneArmyCount
 		{
@@ -13258,7 +13617,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		return false;
 	};
 
-	CellClass* pWaveTargetCell = pVisibleEnemyBld
+	pWaveTargetCell = pVisibleEnemyBld
 		? pVisibleEnemyBld->GetCell()
 		: ((endgameRemnantHunt || Unsorted::CurrentFrame > blindPushFrame) ? pFallbackEnemyCell : nullptr);
 
@@ -13328,8 +13687,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 	const bool waveAtCoalitionTarget = coalitionTarget >= 0 && pVisibleEnemyBld && pVisibleEnemyBld->Owner
 		&& pVisibleEnemyBld->Owner->ArrayIndex == coalitionTarget && pWaveTargetCell == pVisibleEnemyBld->GetCell();
 
-	CellClass* pIslandGoalCell = pWaveTargetCell ? pWaveTargetCell : pFallbackEnemyCell;
-	int targetIslandZone = -1;
+	pIslandGoalCell = pWaveTargetCell ? pWaveTargetCell : pFallbackEnemyCell;
+	targetIslandZone = -1;
 	if (pIslandGoalCell)
 	{
 		auto const pGoalBld = pIslandGoalCell->GetBuilding();
@@ -13505,7 +13864,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		}
 	}
 
-	const bool enemyOnDisconnectedIsland = (targetIslandZone >= 0
+	enemyOnDisconnectedIsland = (targetIslandZone >= 0
 		&& ((homeGroundZone >= 0 && targetIslandZone != homeGroundZone)
 			|| (primaryArmyZone >= 0 && targetIslandZone != primaryArmyZone) || hasIdleGroundArmyOnOtherIsland));
 
@@ -16693,7 +17052,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 	// Count how many amphibious transports are currently loading on our home
 	// island so loaded transports can synchronize and sail together as a D-Day
 	// Convoy!
-	UnitClass* pHomeExpansionDeployer = nullptr;
+	pHomeExpansionDeployer = nullptr;
 	if (homeGroundZone >= 0
 		&& (pIslandResourceGoalCell != nullptr || !hasUncolonizedOreOnHomeIsland || pHouse->Buildings.Count >= 16))
 	{
@@ -16915,244 +17274,6 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		if (isCheckFull && (targetIslandZone < 0 || tz != targetIslandZone))
 			readyCombatConvoyTransports++;
 	}
-
-	// A transport takes a passenger in only when it is at rest and the cells the engine has on
-	// record for both lie in one zone. A record left behind (transport halted at the shore before
-	// the centre of its cell, jumpjet landed) keeps the door shut for every passenger, so it is
-	// brought up to date. A passenger sent while the transport still glides to the centre of its
-	// cell, or is in the air, walks onto that very cell and the transport never arrives. True when
-	// the passenger may ask to load.
-	auto const openFerryDoor = [&](FootClass* pTransport, FootClass* pBoarder) -> bool
-	{
-		const FerryDoorZones doorBefore = GetFerryDoorZones(pTransport, pBoarder);
-		const bool atRest = !pTransport->Locomotor->Is_Moving();
-
-		if (doorBefore.Match() && atRest)
-			return true;
-
-		const bool transportBehind = pTransport->LastMapCoords != pTransport->GetMapCoords();
-		const bool boarderBehind = pBoarder->LastMapCoords != pBoarder->GetMapCoords();
-		const bool transportRegistered = RegisterStoppedFootCell(pTransport);
-		const bool boarderRegistered = !GetFerryDoorZones(pTransport, pBoarder).Match() && RegisterStoppedFootCell(pBoarder);
-		const FerryDoorZones doorAfter = GetFerryDoorZones(pTransport, pBoarder);
-
-		if (transportRegistered || boarderRegistered)
-			CountDecision(NeuralDecision::FerryDoorRegistered, pHouse->ArrayIndex);
-
-		// TEMP diagnostic: what kept the door shut and whether registering the cell opened it.
-		static int doorLogSerial = -1;
-		static int doorLogCount = 0;
-
-		if (doorLogSerial != NeuralMatchSerial)
-		{
-			doorLogSerial = NeuralMatchSerial;
-			doorLogCount = 0;
-		}
-
-		int& doorLogFrame = GetMacroState(pHouse).FerryBoardTurns[pTransport->UniqueID].DoorLogFrame;
-		const bool doorLogDue = doorLogFrame < 0 || Unsorted::CurrentFrame - doorLogFrame >= FerryBoardTurnFrames;
-
-		if ((transportRegistered || boarderRegistered || doorLogDue) && doorLogCount++ < 60)
-		{
-			doorLogFrame = Unsorted::CurrentFrame;
-			Debug::Log("[NeuralAI] Ferry DIAG house %d frame %d: door of %s %u shut to %s %u, zones %d and %d, last cells behind %d and %d, "
-				"transport height %d mission %d moving %d dest %d on %s; registered %d and %d, zones now %d and %d, land type %d, plain zones %d and %d.\n",
-				pHouse->ArrayIndex, Unsorted::CurrentFrame, pTransport->GetTechnoType()->ID, pTransport->UniqueID,
-				pBoarder->GetTechnoType()->ID, pBoarder->UniqueID, doorBefore.Transport, doorBefore.Boarder,
-				transportBehind ? 1 : 0, boarderBehind ? 1 : 0, pTransport->GetHeight(), static_cast<int>(pTransport->CurrentMission),
-				pTransport->Locomotor->Is_Moving() ? 1 : 0, pTransport->Destination ? 1 : 0,
-				pTransport->GetCell()->LandType == LandType::Water ? "water" : "land",
-				transportRegistered ? 1 : 0, boarderRegistered ? 1 : 0, doorAfter.Transport, doorAfter.Boarder,
-				static_cast<int>(pTransport->GetCell()->LandType), ObjectZone(pTransport, MovementZone::Normal),
-				ObjectZone(pBoarder, MovementZone::Normal));
-		}
-
-		return doorAfter.Match() && atRest;
-	};
-
-	// Helper: Enforce strict 1-by-1 boarding on a transport (UnitClass or AircraftClass).
-	// Because TechnoClass/RadioClass only has 1 radio link slot for RequestLoading (0x0073781E),
-	// if multiple units are in Mission::Enter targeting the same transport simultaneously, they
-	// steal each other's radio link and jam the 8 adjacent cells around the transport!
-	// This helper keeps at most ONE active boarder (preferring the unit with ContainsLink(pTransport),
-	// or otherwise the closest unit), unlinks/stops all extra Mission::Enter units targeting pTransport,
-	// and scatters any other friendly units standing on the 8 cells adjacent to pTransport.
-	auto enforceSingleActiveBoarderOn = [&](FootClass* pTransport, int pickupZone) -> FootClass*
-	{
-		if (!pTransport || !pTransport->IsAlive || pTransport->InLimbo)
-			return nullptr;
-
-		const CellStruct trCoords = pTransport->GetMapCoords();
-		FootClass* pChosenBoarder = nullptr;
-		double chosenScore = 999999.0;
-
-		auto evaluateBoarder = [&](FootClass* pCand)
-		{
-			if (!pCand || pCand->Owner != pHouse || pCand->InLimbo || !pCand->IsAlive || pCand == pTransport)
-				return;
-
-			if (!IsFootBoarding(pCand, pTransport))
-				return;
-
-			const int cz = ObjectZone(pCand, MovementZone::Normal);
-			if (pickupZone >= 0 && cz != pickupZone)
-				return;
-
-			const double dist = pCand->GetMapCoords().DistanceFrom(trCoords);
-			// Strongly prefer the unit that already holds the active radio link with pTransport
-			const double score = pCand->ContainsLink(pTransport) ? (dist - 1000.0) : dist;
-			if (score < chosenScore)
-			{
-				chosenScore = score;
-				pChosenBoarder = pCand;
-			}
-		};
-
-		for (auto const pCheckU : UnitClass::Array)
-			evaluateBoarder(pCheckU);
-		for (auto const pCheckI : InfantryClass::Array)
-			evaluateBoarder(pCheckI);
-
-		auto stopExtraBoarder = [&](FootClass* pCand)
-		{
-			if (!pCand || pCand->Owner != pHouse || pCand->InLimbo || !pCand->IsAlive || pCand == pTransport
-				|| pCand == pChosenBoarder)
-			{
-				return;
-			}
-
-			if (!IsFootBoarding(pCand, pTransport))
-				return;
-
-			if (pCand->ContainsLink(pTransport))
-				pCand->SendCommand(RadioCommand::NotifyUnlink, pTransport);
-
-			pCand->SetArchiveTarget(nullptr);
-			pCand->SetDestination(nullptr, true);
-			pCand->ClearNavigationList();
-			pCand->ForceMission(Mission::Guard);
-		};
-
-		for (auto const pCheckU : UnitClass::Array)
-			stopExtraBoarder(pCheckU);
-		for (auto const pCheckI : InfantryClass::Array)
-			stopExtraBoarder(pCheckI);
-
-		// Keep the 8 adjacent cells around pTransport clear of any non-boarding friendly units
-		// so pChosenBoarder has a clear path into pTransport without getting jammed!
-		// Gather all of them first: a scattered unit may walk into the next cell and must not be revisited.
-		std::vector<FootClass*> adjacentFoots;
-
-		// Its own cell counts too: a unit standing where the transport still has to settle or land
-		// keeps it from arriving.
-		for (int dy = -1; dy <= 1; ++dy)
-		{
-			for (int dx = -1; dx <= 1; ++dx)
-			{
-				const CellStruct adjC {
-					static_cast<short>(trCoords.X + dx),
-					static_cast<short>(trCoords.Y + dy)
-				};
-				CollectCellFoots(MapClass::Instance.TryGetCellAt(adjC), adjacentFoots);
-			}
-		}
-
-		for (auto const pFootAdj : adjacentFoots)
-		{
-			// The units of a transport operation wait by their own transports and move on its orders alone.
-			if (pFootAdj->Owner != pHouse || !pFootAdj->IsAlive || pFootAdj->InLimbo
-				|| pFootAdj == pTransport || pFootAdj == pChosenBoarder || IsInTransportOp(pHouse, pFootAdj->UniqueID))
-			{
-				continue;
-			}
-
-			if (auto const pUnitAdj = abstract_cast<UnitClass*>(pFootAdj))
-			{
-				if (IsAmphibiousOrAirTransport(pUnitAdj->Type))
-					continue; // Never move parked transports!
-			}
-
-			if (pFootAdj->CurrentMission != Mission::Move && pFootAdj->CurrentMission != Mission::Attack)
-				pFootAdj->Scatter(CoordStruct::Empty, true, false);
-		}
-
-		// The turn passes on: a boarder that stands by the transport for FerryBoardTurnFrames
-		// without getting aboard (it cannot fit, cannot reach the door, or never lands) would keep
-		// every other passenger waiting behind it.
-		auto& macroTurns = GetMacroState(pHouse);
-		auto& turn = macroTurns.FerryBoardTurns[pTransport->UniqueID];
-		auto const endTurn = [&turn]()
-		{
-			turn.Boarder = 0;
-			turn.NearSince = -1;
-		};
-
-		// The transport has a single radio link. Left with a unit that is no longer boarding (called
-		// away to fight, sent elsewhere) it shuts every other passenger out.
-		if (auto const pLinked = abstract_cast<FootClass*>(pTransport->GetNthLink(0));
-			pLinked && pLinked != pChosenBoarder && pLinked->Owner == pHouse && !pLinked->InLimbo
-			&& pLinked->CurrentMission != Mission::Enter && pLinked->QueuedMission != Mission::Enter
-			&& !pLinked->IsTether && !pTransport->IsTether)
-		{
-			auto const pTransportUnit = abstract_cast<UnitClass*>(pTransport);
-			auto const pCarryState = pTransportUnit ? UnitExt::Fetch(pTransportUnit) : nullptr;
-
-			if (!pCarryState || (!pCarryState->CarryallCargo && pCarryState->CarryallState == JumpjetCarryallState::Idle))
-			{
-				pTransport->SendCommand(RadioCommand::NotifyUnlink, pLinked);
-				CountDecision(NeuralDecision::FerryStrayLinkCut, pHouse->ArrayIndex);
-
-				// Whatever took it away keeps it: asked to board again it would link, leave and
-				// shut the door once more, so no transport takes it for a while.
-				auto& strayMacro = GetMacroState(pHouse);
-				strayMacro.FerryBlockedUntil[pLinked->UniqueID] = Unsorted::CurrentFrame + FerryBoardFailedFrames;
-			}
-		}
-
-		// With the door shut every request to load only sends the transport towards the boarder, so
-		// the boarder lets go until the door opens. Aircraft answer a request to load in their own way.
-		if (pChosenBoarder && pTransport->WhatAmI() == AbstractType::Unit && !openFerryDoor(pTransport, pChosenBoarder))
-		{
-			if (pChosenBoarder->ContainsLink(pTransport))
-				pChosenBoarder->SendCommand(RadioCommand::NotifyUnlink, pTransport);
-
-			pChosenBoarder->SetArchiveTarget(nullptr);
-			pChosenBoarder->SetDestination(nullptr, true);
-			pChosenBoarder->ClearNavigationList();
-			pChosenBoarder->ForceMission(Mission::Guard);
-			endTurn();
-
-			return nullptr;
-		}
-
-		if (!pChosenBoarder || pChosenBoarder->GetMapCoords().DistanceFrom(trCoords) > FerryBoardTurnCells)
-		{
-			endTurn();
-			return pChosenBoarder;
-		}
-
-		if (turn.Boarder != pChosenBoarder->UniqueID || turn.NearSince < 0)
-		{
-			turn.Boarder = pChosenBoarder->UniqueID;
-			turn.NearSince = Unsorted::CurrentFrame;
-			return pChosenBoarder;
-		}
-
-		if (Unsorted::CurrentFrame - turn.NearSince < FerryBoardTurnFrames)
-			return pChosenBoarder;
-
-		if (pChosenBoarder->ContainsLink(pTransport))
-			pChosenBoarder->SendCommand(RadioCommand::NotifyUnlink, pTransport);
-
-		pChosenBoarder->SetArchiveTarget(nullptr);
-		pChosenBoarder->SetDestination(nullptr, true);
-		pChosenBoarder->ClearNavigationList();
-		pChosenBoarder->ForceMission(Mission::Guard);
-		macroTurns.FerryBlockedUntil[pChosenBoarder->UniqueID] = Unsorted::CurrentFrame + FerryBoardFailedFrames;
-		endTurn();
-
-		return nullptr;
-	};
 
 	// Where a transport stands to load: see MoveTransportToLoadingCell.
 	// Airborne Front boards through the same routine. Its transport is a plan member, which the
@@ -17446,143 +17567,6 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			}
 		}
 	}
-
-	bool hasOwnNavalRepairYard = false;
-
-	for (auto const pOwnB : pHouse->Buildings)
-	{
-		if (pOwnB && pOwnB->IsAlive && !pOwnB->InLimbo && pOwnB->Type && pOwnB->Type->UnitRepair && pOwnB->Type->Naval)
-		{
-			hasOwnNavalRepairYard = true;
-			break;
-		}
-	}
-
-	// Finds a safe, navigable water drop cell in another water body with known enemy naval or coastal
-	// targets when a Carryall-liftable ship is stranded in an isolated/cleared water body.
-	auto const findUsefulWaterDropForShip = [pHouse](UnitClass* pShip) -> CellClass*
-	{
-		if (!pHouse || !pShip || !pShip->Type || !pShip->Type->Naval
-			|| pShip->Type->Harvester || pShip->Type->ResourceGatherer)
-		{
-			return nullptr;
-		}
-
-		const MovementZone shipMZ = pShip->Type->MovementZone;
-		const CellStruct shipCell = pShip->GetMapCoords();
-		const int shipWaterZone = pShip->InLimbo ? -1 : ObjectZone(pShip, shipMZ);
-		auto const& knownBlds = GetKnownEnemyBuildingCache(pHouse).Entries;
-		auto const& sightings = GetMacroState(pHouse).EnemySightings;
-
-		auto const pickSafeWaterNear = [&](const CellStruct& ref, int radius, int excludeZone) -> CellClass*
-		{
-			CellClass* pBest = nullptr;
-			double bestDist = 1e9;
-
-			for (int dy = -radius; dy <= radius; dy += 2)
-			{
-				for (int dx = -radius; dx <= radius; dx += 2)
-				{
-					const CellStruct wc { static_cast<short>(ref.X + dx), static_cast<short>(ref.Y + dy) };
-					auto const pWC = MapClass::Instance.TryGetCellAt(wc);
-
-					if (!pWC || pWC->LandType != LandType::Water)
-						continue;
-
-					const int wz = MapClass::Instance.GetMovementZoneType(wc, shipMZ, false);
-
-					if (wz < 0 || wz == excludeZone)
-						continue;
-
-					if (!UnitExt::CanCargoLandOnCell(pShip, pWC)
-						|| CountKnownEnemyDefensesNear(pHouse, wc, 10.0, true) > 0)
-					{
-						continue;
-					}
-
-					const double d = shipCell.DistanceFrom(wc);
-
-					if (d < bestDist)
-					{
-						bestDist = d;
-						pBest = pWC;
-					}
-				}
-			}
-
-			return pBest;
-		};
-
-		// If the ship is currently on the map, check if its present water body already has enemy targets.
-		if (shipWaterZone >= 0)
-		{
-			for (auto const& [uid, s] : sightings)
-			{
-				if (Unsorted::CurrentFrame - s.LastSeenFrame <= 3600 && s.LastCoords != CellStruct::Empty)
-				{
-					auto const pSC = MapClass::Instance.TryGetCellAt(s.LastCoords);
-
-					if (pSC && pSC->LandType == LandType::Water
-						&& MapClass::Instance.GetMovementZoneType(s.LastCoords, shipMZ, false) == shipWaterZone)
-					{
-						return nullptr;
-					}
-				}
-			}
-
-			for (auto const& entry : knownBlds)
-			{
-				for (int dy = -10; dy <= 10; dy += 4)
-				{
-					for (int dx = -10; dx <= 10; dx += 4)
-					{
-						const CellStruct wc { static_cast<short>(entry.Coords.X + dx), static_cast<short>(entry.Coords.Y + dy) };
-						auto const pWC = MapClass::Instance.TryGetCellAt(wc);
-
-						if (pWC && pWC->LandType == LandType::Water
-							&& MapClass::Instance.GetMovementZoneType(wc, shipMZ, false) == shipWaterZone)
-						{
-							return nullptr;
-						}
-					}
-				}
-			}
-		}
-
-		// Search other water bodies that contain known enemy naval units or coastal structures.
-		for (auto const& [uid, s] : sightings)
-		{
-			if (Unsorted::CurrentFrame - s.LastSeenFrame <= 3600 && s.LastCoords != CellStruct::Empty)
-			{
-				auto const pSC = MapClass::Instance.TryGetCellAt(s.LastCoords);
-
-				if (pSC && pSC->LandType == LandType::Water)
-				{
-					if (CellClass* const pDrop = pickSafeWaterNear(s.LastCoords, 14, shipWaterZone))
-						return pDrop;
-				}
-			}
-		}
-
-		for (auto const& entry : knownBlds)
-		{
-			if (CellClass* const pDrop = pickSafeWaterNear(entry.Coords, 12, shipWaterZone))
-				return pDrop;
-		}
-
-		// Fallback: move stranded ship back to our own Naval Yard's sea if that sea is useful.
-		for (auto const pOwnB : pHouse->Buildings)
-		{
-			if (pOwnB && pOwnB->IsAlive && !pOwnB->InLimbo && pOwnB->Type && pOwnB->Type->Naval
-				&& IsUsefulWaterCell(pOwnB->GetMapCoords()))
-			{
-				if (CellClass* const pDrop = pickSafeWaterNear(pOwnB->GetMapCoords(), 8, shipWaterZone))
-					return pDrop;
-			}
-		}
-
-		return nullptr;
-	};
 
 	for (auto const pTrans : UnitClass::Array)
 	{
@@ -19923,7 +19907,9 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			}
 		}
 	}
+	}
 
+v2AfterWavesAndTransports:
 	microClock.Mark(NeuralSection::MicroAircraft);
 
 	// Dispatch loaded/idle combat Aircraft, Carryall «Matryoshka» Airlift &
@@ -20260,7 +20246,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// APCs, Expansion Nanocores/MCVs, or rescue critically damaged tanks!
 		const int carryallWindow = std::clamp(20 + (static_cast<int>(scores[53]) / 18), 8, 45);
 
-		if (!pAir->Type->Carryall && pAir->Type->Passengers > 0)
+		if (!useV2 && !pAir->Type->Carryall && pAir->Type->Passengers > 0)
 		{
 			const int numAirPass = pAir->Passengers.NumPassengers;
 			const int totalAirPassSize = pAir->Passengers.GetTotalSize();
@@ -20865,7 +20851,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// Guard, or on its way home or scouting) at a ground target farther than AirPadGuardCells from
 		// our nearest helipad goes back to its pad: alone it was lost (AirWing*). A chase of an enemy in
 		// the air is an interception, and stays.
-		if (isWingCraft && airIslandWar && pAir->CurrentMission == Mission::Attack && pAir->Target
+		if (!useV2 && isWingCraft && airIslandWar && pAir->CurrentMission == Mission::Attack && pAir->Target
 			&& !wingAirState.Orders.contains(pAir->UniqueID))
 		{
 			auto const pTargetAir = abstract_cast<AircraftClass*>(pAir->Target);
@@ -20882,7 +20868,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			}
 		}
 
-		if (hasAirLoad && isAirIdle)
+		if (!useV2 && hasAirLoad && isAirIdle)
 		{
 			TechnoClass* pInterceptTarget = nullptr;
 
@@ -22357,7 +22343,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 	}
 
 	// Charged Superweapon Execution
-	if (pWaveTargetCell && (IsAITickWindow(150, 30)) && !PracticeSkipsSuperWeapons(pHouse))
+	if (!useV2 && pWaveTargetCell && (IsAITickWindow(150, 30)) && !PracticeSkipsSuperWeapons(pHouse))
 	{
 		{
 			SuperClass* pChronoWarp = pHouse->FindSuperWeapon(SuperWeaponType::ChronoWarp);

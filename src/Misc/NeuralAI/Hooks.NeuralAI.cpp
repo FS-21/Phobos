@@ -1,4 +1,5 @@
 #include "NeuralAI.h"
+#include <Misc/NeuralAIv2/V2Bridge.h>
 
 #include <AircraftClass.h>
 #include <BuildingClass.h>
@@ -155,14 +156,17 @@ namespace
 // Scenario start initialization
 DEFINE_HOOK(0x6879ED, ScenarioClass_Start_NeuralAI, 0x5)
 {
-	if (NeuralAI::HeadlessMode && Game::hWnd)
+	if (EngineHeadless::Enabled && Game::hWnd)
 	{
 		ReleaseCapture();
 
 		ApplyHeadlessStealthWindow(Game::hWnd);
 	}
 
-	NeuralAI::OnScenarioStart();
+	if (!NeuralAIv2::V2HeadlessMode)
+		NeuralAI::OnScenarioStart();
+
+	NeuralAIv2::OnScenarioStart();
 
 	return 0;
 }
@@ -170,7 +174,9 @@ DEFINE_HOOK(0x6879ED, ScenarioClass_Start_NeuralAI, 0x5)
 // Load_Game drops the result of its main read (Decode_All_Pointers, 0x67E730, in AL) and reports the load as done anyway.
 DEFINE_HOOK(0x67E65E, LoadGame_ReadResult_NeuralAI, 0x6)
 {
-	NeuralAI::OnSavedGameRead(R->AL() != 0);
+	const bool readOk = (R->AL() != 0);
+	NeuralAI::OnSavedGameRead(readOk);
+	NeuralAIv2::OnSavedGameRead(readOk);
 
 	return 0;
 }
@@ -179,6 +185,7 @@ DEFINE_HOOK(0x67E65E, LoadGame_ReadResult_NeuralAI, 0x6)
 DEFINE_HOOK(0x67E6DA, LoadGame_AfterInit_NeuralAI, 0x6)
 {
 	NeuralAI::OnSavedGameLoaded();
+	NeuralAIv2::OnSavedGameLoaded();
 
 	return 0;
 }
@@ -192,6 +199,7 @@ DEFINE_HOOK(0x577AB0, MapClass_ResetShroud_NeuralAI, 0x5)
 	GET_STACK(HouseClass* const, pHouse, 0x4);
 
 	NeuralAI::OnMapReshroud(pHouse);
+	NeuralAIv2::OnMapReshroud(pHouse);
 
 	return 0;
 }
@@ -201,6 +209,7 @@ DEFINE_HOOK(0x577BB0, MapClass_ResetShroudForTMission_NeuralAI, 0x5)
 	GET_STACK(HouseClass* const, pHouse, 0x4);
 
 	NeuralAI::OnMapReshroud(pHouse);
+	NeuralAIv2::OnMapReshroud(pHouse);
 
 	return 0;
 }
@@ -210,6 +219,7 @@ DEFINE_HOOK(0x577C90, MapClass_ResetShroudForTAction_NeuralAI, 0x5)
 	GET_STACK(HouseClass* const, pHouse, 0x4);
 
 	NeuralAI::OnMapReshroud(pHouse);
+	NeuralAIv2::OnMapReshroud(pHouse);
 
 	return 0;
 }
@@ -223,6 +233,7 @@ DEFINE_HOOK(0x42CC48, AStarClass_FindPath_Failure_NeuralAI, 0x5)
 	GET_STACK(CellStruct, from, STACK_OFFSET(0x30, -0x1C));
 
 	NeuralAI::OnPathFailure(pFoot, from, to);
+	NeuralAIv2::OnPathFailure(pFoot, from, to, false);
 
 	return 0;
 }
@@ -237,6 +248,7 @@ DEFINE_HOOK(0x42CB61, AStarClass_FindPath_HierarchicalFailure_NeuralAI, 0x5)
 	GET_STACK(CellStruct, from, STACK_OFFSET(0x30, -0x1C));
 
 	NeuralAI::OnHierarchicalPathFailure(pFoot, from, to);
+	NeuralAIv2::OnPathFailure(pFoot, from, to, true);
 
 	return 0;
 }
@@ -272,6 +284,7 @@ DEFINE_HOOK(0x4492D7, BuildingClass_Captured_SkipAISell_NeuralAI, 0x5)
 	GET(HouseClass*, pOldOwner, EBX);
 
 	NeuralAI::OnBuildingCaptured(pThis, pOldOwner, pNewOwner);
+	NeuralAIv2::OnBuildingCaptured(pThis, pOldOwner, pNewOwner);
 
 	if (!SessionClass::IsCampaign() && NeuralAI::IsEnabledForHouse(pNewOwner))
 	{
@@ -293,19 +306,25 @@ DEFINE_HOOK(0x4492D7, BuildingClass_Captured_SkipAISell_NeuralAI, 0x5)
 // Scenario victory & defeat hooks
 DEFINE_HOOK(0x6856A5, Do_Win_NeuralAI, 0x7)
 {
-	NeuralAI::OnScenarioEnd(true);
+	NeuralAIv2::OnScenarioEnd(true);
+
+	if (!NeuralAIv2::V2HeadlessMode)
+		NeuralAI::OnScenarioEnd(true);
 
 	return 0;
 }
 
 DEFINE_HOOK(0x685DE7, Do_Lose_NeuralAI, 0x5)
 {
-	NeuralAI::OnScenarioEnd(false);
+	NeuralAIv2::OnScenarioEnd(false);
+
+	if (!NeuralAIv2::V2HeadlessMode)
+		NeuralAI::OnScenarioEnd(false);
 
 	return 0;
 }
 
-// Headless Turbo Training Mode (-TRAIN_HEADLESS) multi-instance mutex, window & Main_Loop hooks
+// Pure engine headless suppression hooks shared by v1 and v2 without coupling their training lifecycles
 DEFINE_HOOK(0x6BBE56, WinMain_SkipSingleInstanceMutex_NeuralAI, 0x5)
 {
 	enum
@@ -315,7 +334,7 @@ DEFINE_HOOK(0x6BBE56, WinMain_SkipSingleInstanceMutex_NeuralAI, 0x5)
 
 	const char* const cmdLine = GetCommandLineA();
 
-	if (NeuralAI::HeadlessMode
+	if (EngineHeadless::Enabled
 		|| (cmdLine && (std::strstr(cmdLine, "-SPAWN") != nullptr || std::strstr(cmdLine, "-spawn") != nullptr)))
 	{
 		*reinterpret_cast<HANDLE*>(0xB0BCE4) = NULL;
@@ -330,7 +349,7 @@ DEFINE_HOOK(0x6BBE56, WinMain_SkipSingleInstanceMutex_NeuralAI, 0x5)
 
 DEFINE_HOOK(0x777C30, Create_Main_Window_Entry_NeuralAI, 0x6)
 {
-	if (NeuralAI::HeadlessMode)
+	if (EngineHeadless::Enabled)
 	{
 		PatchModuleFocusIAT(GetModuleHandleA(nullptr));
 
@@ -347,7 +366,7 @@ DEFINE_HOOK(0x777DA1, Create_Main_Window_ShowWindow_NeuralAI, 0x5)
 		SkipShowAndFocus = 0x777DCF
 	};
 
-	if (NeuralAI::HeadlessMode)
+	if (EngineHeadless::Enabled)
 	{
 		if (Game::hWnd)
 		{
@@ -368,7 +387,7 @@ DEFINE_HOOK(0x777DA1, Create_Main_Window_ShowWindow_NeuralAI, 0x5)
 
 DEFINE_HOOK(0x4A44D2, Set_Video_Mode_Done_NeuralAI, 0x5)
 {
-	if (NeuralAI::HeadlessMode && Game::hWnd)
+	if (EngineHeadless::Enabled && Game::hWnd)
 	{
 		ReleaseCapture();
 
@@ -387,7 +406,7 @@ DEFINE_HOOK(0x7778A0, Main_Window_Proc_ActivateApp_NeuralAI, 0x6)
 		IgnoreFocusChange = 0x777949
 	};
 
-	if (NeuralAI::HeadlessMode)
+	if (EngineHeadless::Enabled)
 	{
 		Game::IsFocused = true;
 
@@ -399,7 +418,7 @@ DEFINE_HOOK(0x7778A0, Main_Window_Proc_ActivateApp_NeuralAI, 0x6)
 
 DEFINE_HOOK(0x55D377, Main_Loop_FocusOverride_NeuralAI, 0x5)
 {
-	if (NeuralAI::HeadlessMode)
+	if (EngineHeadless::Enabled)
 	{
 		if (Game::hWnd)
 		{
@@ -428,7 +447,7 @@ DEFINE_HOOK(0x55D8ED, Main_Loop_SkipRender_NeuralAI, 0x5)
 		SkipRender = 0x55D8F7
 	};
 
-	if (NeuralAI::HeadlessMode)
+	if (EngineHeadless::Enabled)
 		return SkipRender;
 
 	return 0;
@@ -441,9 +460,12 @@ DEFINE_HOOK(0x55DE9A, Main_Loop_SkipSyncDelay_NeuralAI, 0x5)
 		SkipSyncDelay = 0x55DE9F
 	};
 
-	if (NeuralAI::HeadlessMode)
+	if (EngineHeadless::Enabled)
 	{
-		NeuralAI::OnHeadlessFrameTick();
+		if (NeuralAIv2::V2HeadlessMode)
+			NeuralAIv2::OnHeadlessFrameTick();
+		else if (NeuralAI::HeadlessMode)
+			NeuralAI::OnHeadlessFrameTick();
 
 		return SkipSyncDelay;
 	}
@@ -509,7 +531,7 @@ DEFINE_HOOK(0x4FD77C, HouseClass_ExpertAI_NeuralAI, 0x5)
 
 	if (NeuralAI::IsEnabledForHouse(pHouse))
 	{
-		if (!NeuralAI::HeadlessMode && Unsorted::CurrentFrame >= 1)
+		if (!EngineHeadless::Enabled && Unsorted::CurrentFrame >= 1)
 		{
 			if (auto const pCur = HouseClass::CurrentPlayer)
 			{
@@ -854,6 +876,7 @@ DEFINE_HOOK(0x44242A, BuildingClass_ReceiveDamage_TrackThreat_NeuralAI, 0x8)
 		&& !pThis->Owner->IsAlliedWith(pFromHouse))
 	{
 		NeuralAI::OnBuildingDamaged(pThis, pAttacker, pFromHouse);
+		NeuralAIv2::OnBuildingDamaged(pThis, pAttacker, pFromHouse);
 	}
 
 	return 0;

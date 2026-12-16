@@ -26,6 +26,21 @@
     <ClCompile Include="src\Misc\NeuralAI\NeuralAI.cpp">
       <AdditionalOptions>%(AdditionalOptions) /bigobj</AdditionalOptions>
     </ClCompile>
+    <!-- src\Misc\NeuralAIv2 -->
+    <ClCompile Include="src\Misc\NeuralAIv2\Hooks.NeuralAIv2.cpp" />
+    <ClCompile Include="src\Misc\NeuralAIv2\V2Commander.cpp" />
+    <ClCompile Include="src\Misc\NeuralAIv2\V2Events.cpp" />
+    <ClCompile Include="src\Misc\NeuralAIv2\V2ForceSummary.cpp" />
+    <ClCompile Include="src\Misc\NeuralAIv2\V2HumanRecorder.cpp" />
+    <ClCompile Include="src\Misc\NeuralAIv2\V2InferenceSSE2.cpp" />
+    <ClCompile Include="src\Misc\NeuralAIv2\V2IPC.cpp" />
+    <ClCompile Include="src\Misc\NeuralAIv2\V2Lifecycle.cpp" />
+    <ClCompile Include="src\Misc\NeuralAIv2\V2Observation.cpp" />
+    <ClCompile Include="src\Misc\NeuralAIv2\V2Primitives.cpp" />
+    <ClCompile Include="src\Misc\NeuralAIv2\V2Production.cpp" />
+    <ClCompile Include="src\Misc\NeuralAIv2\V2ScenarioSpawner.cpp" />
+    <ClCompile Include="src\Misc\NeuralAIv2\V2SpatialGraph.cpp" />
+    <ClCompile Include="src\Misc\NeuralAIv2\V2TaskManager.cpp" />
     <ClCompile Include="src\Phobos.cpp" />
     <ClCompile Include="src\Phobos.CRT.cpp" />
     <ClCompile Include="src\Phobos.Ext.cpp" />
@@ -392,6 +407,23 @@
     <ClInclude Include="src\Misc\NeuralAI\NeuralAI.Telemetry.inl" />
     <ClInclude Include="src\Misc\NeuralAI\NeuralAI.Transport.inl" />
     <ClInclude Include="src\Misc\NeuralAI\NeuralAI.WaveTiming.inl" />
+    <!-- src\Misc\NeuralAIv2 -->
+    <ClInclude Include="src\Misc\NeuralAIv2\V2Bridge.h" />
+    <ClInclude Include="src\Misc\NeuralAIv2\V2Commander.h" />
+    <ClInclude Include="src\Misc\NeuralAIv2\V2Events.h" />
+    <ClInclude Include="src\Misc\NeuralAIv2\V2ForceSummary.h" />
+    <ClInclude Include="src\Misc\NeuralAIv2\V2HumanRecorder.h" />
+    <ClInclude Include="src\Misc\NeuralAIv2\V2InferenceSSE2.h" />
+    <ClInclude Include="src\Misc\NeuralAIv2\V2IPC.h" />
+    <ClInclude Include="src\Misc\NeuralAIv2\V2Lifecycle.h" />
+    <ClInclude Include="src\Misc\NeuralAIv2\V2Observation.h" />
+    <ClInclude Include="src\Misc\NeuralAIv2\V2Primitives.h" />
+    <ClInclude Include="src\Misc\NeuralAIv2\V2Production.h" />
+    <ClInclude Include="src\Misc\NeuralAIv2\V2ScenarioSpawner.h" />
+    <ClInclude Include="src\Misc\NeuralAIv2\V2ShmAbi.h" />
+    <ClInclude Include="src\Misc\NeuralAIv2\V2SpatialGraph.h" />
+    <ClInclude Include="src\Misc\NeuralAIv2\V2TaskManager.h" />
+    <ClInclude Include="src\Misc\NeuralAIv2\V2Types.h" />
     <ClInclude Include="src\Phobos.h" />
     <ClInclude Include="src\Phobos.version.h" />
     <!-- src\Blowfish\ -->

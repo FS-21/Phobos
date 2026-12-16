@@ -212,6 +212,13 @@ inline uint32_t NeuralBackpackEntryIndex(int sideIndex, int archetype, int exper
 	return s * 80u + a * 10u + e;
 }
 
+// Forward declarations for lifecycle event forwarding without including NeuralAIv2 headers in NeuralAI.cpp
+namespace NeuralAIv2
+{
+	void OnRevealWarhead(HouseClass* pHouse, const CoordStruct& coords, int radius) noexcept;
+	void OnSuperWeaponLaunched(SuperClass* pSuper, CellStruct cell) noexcept;
+}
+
 // The factory a Neural AI house builds a queue at (src/Ext/Building/Hooks.Production.cpp).
 namespace NeuralFactoryQueue
 {
@@ -227,6 +234,7 @@ public:
 	static constexpr int NumArchetypes = 8;
 
 	static bool HeadlessMode;
+	static bool V2ExclusiveHeadless;
 	static int TrainSlotIndex;
 	// Started by the trainer (-TrainSlot=, PHOBOS_TRAIN_SLOT): enables expert exploration.
 	static bool TrainingMode;
@@ -248,6 +256,7 @@ public:
 	static bool MoveSlaveMinerDeploySpot(TechnoClass* pMiner, CellStruct around, CellStruct& topLeft);
 
 	static void OnScenarioStart();
+	static void PrepareForV2HeadlessMatch(bool loadFrozenV1, const char* pFrozenDir);
 	static void OnScenarioEnd(bool playerWon);
 	// A saved game: whether its main read (0x67E730) succeeded, then the end of the load (0x67E6DA).
 	static void OnSavedGameRead(bool succeeded);

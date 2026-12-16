@@ -1281,6 +1281,9 @@ namespace
 				return true;
 			});
 
+		if (NeuralAIv2::UseV2Commander(pHouse))
+			return;
+
 		if (ready.empty())
 		{
 			state.WingMassFrame = -1;

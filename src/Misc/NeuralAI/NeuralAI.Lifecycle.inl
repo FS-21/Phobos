@@ -1,6 +1,12 @@
 // NeuralAI.Lifecycle.inl: Lifecycle: command line, base model, backpack, scenario start / end, headless frame tick.
 // Part of NeuralAI.cpp (included in order; one translation unit).
 
+bool NeuralAI::V2ExclusiveHeadless = false;
+
+namespace
+{
+	bool FrozenV1SparringMode = false;
+}
 
 void NeuralAI::ParseCommandLineArg(const char* pArg)
 {
@@ -24,6 +30,9 @@ void NeuralAI::ParseCommandLineArg(const char* pArg)
 
 void NeuralAI::Initialize()
 {
+	if (NeuralAI::V2ExclusiveHeadless)
+		return;
+
 	CreateDirectoryA("AI", NULL);
 
 	NeuralAI::EnsureBaseModelLoaded(true);
@@ -113,6 +122,8 @@ void NeuralAI::Shutdown()
 
 		NeuralAI::BaseFileHandle = INVALID_HANDLE_VALUE;
 	}
+
+	FrozenV1SparringMode = false;
 }
 
 // A human house with no start position, or of the Observer country. Both come from the scenario, so every client of a LAN
@@ -280,7 +291,7 @@ uint64_t NeuralAI::ComputeRulesSignature()
 // mayWrite is false on a saved game load, which writes nothing: no folders, and no bootstrap base when there is no file.
 void NeuralAI::EnsureBaseModelLoaded(bool mayWrite)
 {
-	if (NeuralAI::BaseMappedView)
+	if (NeuralAI::V2ExclusiveHeadless || NeuralAI::BaseMappedView)
 		return;
 
 	if (mayWrite)
@@ -798,6 +809,9 @@ static const char* LastBackpackSource = "none";
 // only on the local client after the load), and an invalid backpack is never written back.
 void NeuralAI::LoadOrResetBackpack(bool onLoad)
 {
+	if (NeuralAI::V2ExclusiveHeadless)
+		return;
+
 	ChallengerSlotBase.Close();
 	OpponentSlotBase.Close();
 	LoggedInvalidV3GateHeader = false;
@@ -1005,7 +1019,7 @@ void NeuralAI::LoadOrResetBackpack(bool onLoad)
 
 void NeuralAI::SaveBackpack()
 {
-	if (SessionClass::IsCampaign() || !NeuralAI::AllowBackpackInference)
+	if (SessionClass::IsCampaign() || !NeuralAI::AllowBackpackInference || NeuralAI::V2ExclusiveHeadless || FrozenV1SparringMode)
 		return;
 
 	CreateDirectoryA("AI", NULL);
@@ -1271,6 +1285,209 @@ void NeuralAI::ResetMatchMemory(bool newMatch)
 	NeuralAI::LastFPSCheckTick = GetTickCount();
 
 	NeuralAI::FramesSinceLastFPSCheck = 0;
+}
+
+void NeuralAI::PrepareForV2HeadlessMatch(bool loadFrozenV1, const char* pFrozenDir)
+{
+	FrozenV1SparringMode = false;
+	NeuralAI::AllowBackpackInference = false;
+	NeuralAI::BackpackLoaded = false;
+	NeuralAI::OpponentLoaded = false;
+	NeuralAI::LoadedFromSave = false;
+
+	ChallengerSlotBase.Close();
+	OpponentSlotBase.Close();
+
+	if (NeuralAI::BaseMappedView)
+	{
+		UnmapViewOfFile(NeuralAI::BaseMappedView);
+		NeuralAI::BaseMappedView = nullptr;
+	}
+
+	if (NeuralAI::BaseMappingHandle)
+	{
+		CloseHandle(NeuralAI::BaseMappingHandle);
+		NeuralAI::BaseMappingHandle = NULL;
+	}
+
+	if (NeuralAI::BaseFileHandle != INVALID_HANDLE_VALUE)
+	{
+		CloseHandle(NeuralAI::BaseFileHandle);
+		NeuralAI::BaseFileHandle = INVALID_HANDLE_VALUE;
+	}
+
+	NeuralAI::BaseMappedSize = 0;
+
+	ContextRouting = NeuralContextRouting {};
+	OpponentContextRouting = NeuralContextRouting {};
+	KnobTable = NeuralKnobTable {};
+	OpponentKnobTable = NeuralKnobTable {};
+	IntentPlan = NeuralIntentPlan {};
+	OpponentIntentPlan = NeuralIntentPlan {};
+	MapClassLoaded = false;
+
+	NeuralAI::CurrentRulesSignature = NeuralAI::ComputeRulesSignature();
+	NeuralAI::CurrentBaseSignature = NeuralAI::CurrentRulesSignature;
+	NeuralAI::ResetMatchMemory(true);
+
+	for (auto const pHouse : HouseClass::Array)
+	{
+		if (!NeuralAI::IsEnabledForHouse(pHouse))
+			continue;
+
+		auto const pExt = HouseExt::Fetch(pHouse);
+
+		if (!NeuralAI::IsCampaignRestricted(pHouse))
+		{
+			pHouse->Production = true;
+			pHouse->AIState_1E4 = 0;
+		}
+
+		pExt->NeuralAI_ActiveExpert = 0;
+		pExt->NeuralAI_LastInferenceFrame = -1000;
+		pExt->NeuralAI_NextBuildingTarget = -1;
+		pExt->NeuralAI_NextUnitTarget = -1;
+		pExt->NeuralAI_NextNavalTarget = -1;
+		pExt->NeuralAI_NextInfantryTarget = -1;
+		pExt->NeuralAI_NextAircraftTarget = -1;
+		pExt->NeuralAI_PlannedBuildCell = CellStruct::Empty;
+		pExt->NeuralAI_ScoutTargetCell = CellStruct::Empty;
+		pExt->NeuralAI_AttackTargetCell = CellStruct::Empty;
+		pExt->NeuralAI_InfiltratedEnemyMask = 0;
+		pExt->NeuralAI_ScoutedEnemyMask = 0;
+		pExt->NeuralAI_EstimatedEnemyThreat.fill(0);
+	}
+
+	if (!loadFrozenV1)
+		return;
+
+	const char* pDir = (pFrozenDir && pFrozenDir[0]) ? pFrozenDir : "Resources\\AI_v1_frozen";
+	char pathBuf[MAX_PATH] {};
+
+	// Load frozen v1 base brain strictly read-only via an anonymous mapping (never named Local\PhobosAIBaseSharedMapping)
+	std::snprintf(pathBuf, sizeof(pathBuf), "%s\\ai_base.bin", pDir);
+	HANDLE hBaseFile = CreateFileA(
+		pathBuf, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+
+	if (hBaseFile != INVALID_HANDLE_VALUE)
+	{
+		LARGE_INTEGER fileSize {};
+
+		if (GetFileSizeEx(hBaseFile, &fileSize) && fileSize.QuadPart >= static_cast<LONGLONG>(sizeof(AIBaseHeader)))
+		{
+			HANDLE hMapping = CreateFileMappingA(hBaseFile, NULL, PAGE_READONLY, 0, 0, NULL);
+
+			if (hMapping)
+			{
+				auto const pView = static_cast<const uint8_t*>(MapViewOfFile(hMapping, FILE_MAP_READ, 0, 0, 0));
+
+				if (pView)
+				{
+					NeuralAI::BaseFileHandle = hBaseFile;
+					NeuralAI::BaseMappingHandle = hMapping;
+					NeuralAI::BaseMappedView = pView;
+					NeuralAI::BaseMappedSize = static_cast<size_t>(fileSize.QuadPart);
+					hBaseFile = INVALID_HANDLE_VALUE;
+					hMapping = NULL;
+				}
+				else
+				{
+					CloseHandle(hMapping);
+				}
+			}
+		}
+
+		if (hBaseFile != INVALID_HANDLE_VALUE)
+			CloseHandle(hBaseFile);
+	}
+
+	uint64_t baseModelHash = 0;
+
+	if (NeuralAI::BaseMappedView && NeuralAI::BaseMappedSize >= sizeof(AIBaseHeader))
+	{
+		auto const pHdr = reinterpret_cast<const AIBaseHeader*>(NeuralAI::BaseMappedView);
+		baseModelHash = pHdr->BaseModelHash;
+	}
+
+	NeuralAI::CurrentBaseSignature = HashValueFNV1a(baseModelHash, NeuralAI::CurrentRulesSignature);
+
+	std::snprintf(pathBuf, sizeof(pathBuf), "%s\\ai_backpack.dat", pDir);
+	const bool bpOk = NeuralAI::LoadBackpackFile(pathBuf, NeuralAI::Backpack, false);
+
+	if (!bpOk)
+	{
+		std::memset(&NeuralAI::Backpack, 0, sizeof(AIBackpackFile));
+		std::memcpy(NeuralAI::Backpack.Magic, "PHOBOSBP", 8);
+		NeuralAI::Backpack.SchemaVersion = 4;
+		NeuralAI::Backpack.BaseSignature = NeuralAI::CurrentBaseSignature;
+		NeuralAI::Backpack.EstimatedELO = 1200;
+	}
+
+	std::memcpy(&NeuralAI::OpponentBackpack, &NeuralAI::Backpack, sizeof(AIBackpackFile));
+
+	std::snprintf(pathBuf, sizeof(pathBuf), "%s\\ai_context.dat", pDir);
+	LoadContextRoutingFile(pathBuf, ContextRouting);
+
+	std::snprintf(pathBuf, sizeof(pathBuf), "%s\\ai_knobs.dat", pDir);
+	LoadKnobTableFile(pathBuf, KnobTable);
+
+	std::snprintf(pathBuf, sizeof(pathBuf), "%s\\ai_intent.dat", pDir);
+	if (LoadIntentPlanFile(pathBuf, IntentPlan))
+		OpponentIntentPlan = IntentPlan;
+
+	std::snprintf(pathBuf, sizeof(pathBuf), "%s\\ai_mapclass.dat", pDir);
+	HANDLE hMc = CreateFileA(
+		pathBuf, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+
+	if (hMc != INVALID_HANDLE_VALUE)
+	{
+		struct
+		{
+			char Magic[8];
+			uint32_t Version;
+			uint32_t Classes;
+		} mcHeader {};
+
+		DWORD readBytes = 0;
+
+		if (ReadFile(hMc, &mcHeader, sizeof(mcHeader), &readBytes, NULL) && readBytes == sizeof(mcHeader)
+			&& std::memcmp(mcHeader.Magic, "PHOBOSMC", 8) == 0 && mcHeader.Version == 1 && mcHeader.Classes == NumMapClasses)
+		{
+			MapClassLoaded = ReadFile(hMc, MapClassDeltas.data(), sizeof(MapClassDeltas), &readBytes, NULL)
+				&& readBytes == sizeof(MapClassDeltas);
+		}
+
+		CloseHandle(hMc);
+	}
+
+	FrozenV1SparringMode = true;
+	NeuralAI::AllowBackpackInference = true;
+	NeuralAI::BackpackLoaded = true;
+	NeuralAI::OpponentLoaded = false;
+
+	for (auto const pHouse : HouseClass::Array)
+	{
+		if (!NeuralAI::IsEnabledForHouse(pHouse))
+			continue;
+
+		auto const pExt = HouseExt::Fetch(pHouse);
+		const int bestArch = ScenarioClass::Instance->Random.RandomRanged(0, NeuralAI::NumArchetypes - 1);
+		pExt->NeuralAI_Archetype = bestArch;
+		GetMacroState(pHouse).IntentHeld[0] = static_cast<int8_t>(std::clamp(bestArch, 0, NeuralAI::NumArchetypes - 1));
+
+		std::array<int, 5> openingTrained {};
+
+		for (size_t o = 0; o < openingTrained.size(); ++o)
+		{
+			if (OpeningKeySlots[o] >= 0)
+				openingTrained[o] = NeuralAI::Backpack.OutputBias[OpeningKeySlots[o]] / 3;
+		}
+
+		DrawMatchStyle(pHouse, openingTrained);
+	}
+
+	Debug::Log("[NeuralAI] Frozen v1 sparring loaded anonymously from %s (base=%s, bp=%s).\n",
+		pDir, NeuralAI::BaseMappedView ? "mapped" : "none", bpOk ? "loaded" : "default");
 }
 
 void NeuralAI::OnScenarioStart()
@@ -1794,12 +2011,16 @@ void NeuralAI::OnRevealWarhead(HouseClass* pHouse, const CoordStruct& coords, in
 {
 	if (radius > 0)
 		MarkAreaReveal(pHouse, coords, radius + 1.0, 0, false);
+
+	NeuralAIv2::OnRevealWarhead(pHouse, coords, radius);
 }
 
 // An Ares PsychicReveal superweapon reveals its area when it is charged (IsReady): SW.Range (a radius, or the
 // width of a rectangle and its height), else the rules' PsychicRevealRadius up to 10 cells.
 void NeuralAI::OnSuperWeaponLaunched(SuperClass* pSuper, const CellStruct& cell)
 {
+	NeuralAIv2::OnSuperWeaponLaunched(pSuper, cell);
+
 	if (!pSuper || !pSuper->Type || !pSuper->Owner || pSuper->Type->Type != SuperWeaponType::PsychicReveal || !pSuper->IsReady)
 		return;
 
@@ -1956,9 +2177,17 @@ void NeuralAI::OnBuildingDamaged(BuildingClass* pBuilding, TechnoClass* pAttacke
 			threat = NeuralThreatCategory::Vehicle;
 		}
 	}
-	else if (pAttackerHouse && pAttackerHouse->ConYards.Count > 0)
+	else if (pAttackerHouse)
 	{
-		attackerCoords = pAttackerHouse->ConYards.GetItem(0)->GetMapCoords();
+		// Only record an enemy ConYard coordinate when already known under fog of war
+		for (auto const pYard : pAttackerHouse->ConYards)
+		{
+			if (pYard && pYard->IsAlive && !pYard->InLimbo && IsEnemyBuildingKnown(pBuilding->Owner, pYard))
+			{
+				attackerCoords = pYard->GetMapCoords();
+				break;
+			}
+		}
 	}
 
 	if (pBuilding->Type && !pBuilding->Type->IsBaseDefense && !pBuilding->Type->ConstructionYard

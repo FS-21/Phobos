@@ -786,7 +786,7 @@ namespace
 
 	void UpdateIdleAirborneStrikers(HouseClass* pHouse)
 	{
-		if (!pHouse)
+		if (!pHouse || NeuralAIv2::UseV2Commander(pHouse))
 			return;
 
 		auto& macro = GetMacroState(pHouse);
@@ -1102,7 +1102,7 @@ namespace
 	// leases hold. Flyers have their own chain (ChainFlyerStrike).
 	void UpdateIdleGroundStrikers(HouseClass* pHouse)
 	{
-		if (!pHouse || pHouse->ArrayIndex < 0 || pHouse->ArrayIndex >= 32)
+		if (!pHouse || pHouse->ArrayIndex < 0 || pHouse->ArrayIndex >= 32 || NeuralAIv2::UseV2Commander(pHouse))
 			return;
 
 		auto& macro = GetMacroState(pHouse);
@@ -1495,7 +1495,7 @@ namespace
 	// siege near them instead of leaving with the waves.
 	void UpdateTankGuard(HouseClass* pHouse)
 	{
-		if (!pHouse || !IsAITickWindow(TankGuardCheckFrames, 45))
+		if (!pHouse || !IsAITickWindow(TankGuardCheckFrames, 45) || NeuralAIv2::UseV2Commander(pHouse))
 			return;
 
 		auto& macro = GetMacroState(pHouse);
@@ -2077,7 +2077,7 @@ namespace
 	// Units in strategic plans or on repair trips are left out. Every 90 frames.
 	void UpdateCapitalGroups(HouseClass* pHouse)
 	{
-		if (!pHouse || !IsAITickWindow(90, 15))
+		if (!pHouse || !IsAITickWindow(90, 15) || NeuralAIv2::UseV2Commander(pHouse))
 			return;
 
 		auto& macro = GetMacroState(pHouse);
@@ -3740,7 +3740,7 @@ namespace
 		// Orders of this part lease their units at this priority (order leases).
 		const NeuralOrderPriorityScope orderPriority { NeuralOrderPriority::Operation };
 
-		if (!pHouse || pHouse->Defeated)
+		if (!pHouse || pHouse->Defeated || NeuralAIv2::UseV2Commander(pHouse))
 			return;
 
 		auto& macro = GetMacroState(pHouse);

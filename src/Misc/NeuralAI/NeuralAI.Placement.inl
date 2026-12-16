@@ -1638,8 +1638,9 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 	// the crawl (a remote ConYard kept asking for a barracks the crawl always placed elsewhere).
 	bool anchoredAtMissingFactoryHub = false;
 	// Ally site plans: a building one of them ordered goes next to the ally's base (below).
+	const bool useV2Placement = NeuralAIv2::UseV2Commander(pHouse);
 	auto const& allySiteMacro = GetMacroState(pHouse);
-	const bool placingAtAllySite = GameModeOptionsClass::Instance.BuildOffAlly
+	const bool placingAtAllySite = !useV2Placement && GameModeOptionsClass::Instance.BuildOffAlly
 		&& allySiteMacro.AllySiteUntilFrame > Unsorted::CurrentFrame && allySiteMacro.AllySiteBuildType == pBuildingType->ArrayIndex
 		&& allySiteMacro.AllySiteCell != CellStruct::Empty && allySiteMacro.AllySiteYardCell != CellStruct::Empty;
 	// The chosen hub is a remote yard without a refinery (the one production asked it for): the
@@ -2412,7 +2413,7 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 	// the site's tech, as near the tech as the ground allows, and never crawls or steps forward. A
 	// building an ally site plan ordered keeps its site.
 	auto const& captureSpecOps = GetSpecOpsState(pHouse);
-	const bool placingCaptureBarracks = CaptureBarracksWants(pHouse, pBuildingType)
+	const bool placingCaptureBarracks = !useV2Placement && CaptureBarracksWants(pHouse, pBuildingType)
 		&& (GetMacroState(pHouse).AllySiteUntilFrame <= Unsorted::CurrentFrame
 			|| GetMacroState(pHouse).AllySiteBuildType != pBuildingType->ArrayIndex);
 	const CellStruct captureSiteCell = placingCaptureBarracks ? captureSpecOps.CaptureSiteCell : CellStruct::Empty;
@@ -3150,7 +3151,13 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 	// built during the plan end at the main base (match #8875: five towers in 5400 frames, none at
 	// the yard; match #8864: towers 32 and 36 cells from it). A building an ally site plan ordered
 	// keeps its site.
-	const bool holdingIsland = isCombatDefense && IslandHoldWants(pHouse, pBuildingType)
+	CellStruct v2DirectiveAnchor = CellStruct::Empty;
+	int v2DirectiveZone = -1;
+	uint8_t v2DirectiveKind = 0u;
+	const bool hasV2Directive = useV2Placement
+		&& NeuralAIv2::QueryZoneBuildDirective(pHouse, pBuildingType, v2DirectiveAnchor, v2DirectiveZone, v2DirectiveKind)
+		&& v2DirectiveAnchor != CellStruct::Empty;
+	const bool holdingIsland = !useV2Placement && isCombatDefense && IslandHoldWants(pHouse, pBuildingType)
 		&& (macroState.AllySiteUntilFrame <= Unsorted::CurrentFrame || macroState.AllySiteBuildType != pBuildingType->ArrayIndex);
 	const CellStruct islandHoldYardCell = holdingIsland ? macroState.IslandHoldCell : CellStruct::Empty;
 	const int islandHoldZone = holdingIsland
@@ -3181,7 +3188,22 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 			? BestRouteDefenseSpot(pHouse, routeReachCells)
 			: nullptr;
 
-		if (holdingIsland)
+		if (hasV2Directive)
+		{
+			center = v2DirectiveAnchor;
+			targetExpansionZone = (v2DirectiveZone >= 0) ? v2DirectiveZone : -1;
+			creepFrontGoal = CellStruct::Empty;
+
+			if (directionalAttackedBld != CellStruct::Empty && directionalAttackedBld.DistanceFrom(center) > 16.0)
+			{
+				directionalAttackedBld = CellStruct::Empty;
+				directionalAttacker = CellStruct::Empty;
+			}
+
+			if (undefendedKeyAssetCell != CellStruct::Empty && undefendedKeyAssetCell.DistanceFrom(center) > 16.0)
+				undefendedKeyAssetCell = CellStruct::Empty;
+		}
+		else if (holdingIsland)
 		{
 			center = islandHoldYardCell;
 			targetExpansionZone = -1;
@@ -3259,7 +3281,7 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 			if (moved)
 				CountDecision(NeuralDecision::AttackRouteDefense, pHouse->ArrayIndex);
 		}
-		else if (pBuildingType->UnitRepair && !pBuildingType->Naval && planMacro.ForwardRepairUntilFrame > Unsorted::CurrentFrame
+		else if (!useV2Placement && pBuildingType->UnitRepair && !pBuildingType->Naval && planMacro.ForwardRepairUntilFrame > Unsorted::CurrentFrame
 			&& planMacro.ForwardRepairCell != CellStruct::Empty)
 		{
 			const int homeZoneForRepair = MapClass::Instance.GetMovementZoneType(center, MovementZone::Normal, false);
@@ -4127,6 +4149,13 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 
 					if (!coversKey || !apart)
 						continue;
+				}
+
+				// Neural AI v2 zone directive: stay on the directive's movement zone when set.
+				if (hasV2Directive && v2DirectiveZone >= 0
+					&& MapClass::Instance.GetMovementZoneType(candidate, MovementZone::Normal, false) != v2DirectiveZone)
+				{
+					continue;
 				}
 
 				// Island Hold: only cells the plan counts for its yard.
@@ -5530,15 +5559,35 @@ int NeuralAI::PlaceCompletedBuilding(BuildingClass* pFactory, BuildingClass* pBu
 	// checks of the searches before them (MarginMemo): nothing between them moves a building or
 	// changes the map.
 	MarginMemoScope marginMemo;
-	const bool wantedByIslandHold = IslandHoldWants(pHouse, pBuildingType);
-	const bool wantedByCaptureSite = CaptureBarracksWants(pHouse, pBuildingType)
+	const bool useV2Place = NeuralAIv2::UseV2Commander(pHouse);
+	CellStruct v2DirAnchor = CellStruct::Empty;
+	int v2DirZone = -1;
+	uint8_t v2DirKind = 0u;
+	const bool wantedByV2Directive = useV2Place
+		&& NeuralAIv2::QueryZoneBuildDirective(pHouse, pBuildingType, v2DirAnchor, v2DirZone, v2DirKind);
+	const bool wantedByIslandHold = !useV2Place && IslandHoldWants(pHouse, pBuildingType);
+	const bool wantedByCaptureSite = !useV2Place && CaptureBarracksWants(pHouse, pBuildingType)
 		&& (GetMacroState(pHouse).AllySiteUntilFrame <= Unsorted::CurrentFrame
 			|| GetMacroState(pHouse).AllySiteBuildType != pBuildingType->ArrayIndex);
 	CellStruct bestCell = NeuralAI::FindSpatialTetrisBuildCell(pHouse, pBuildingType);
 
+	if (wantedByV2Directive)
+	{
+		if (bestCell == CellStruct::Empty)
+		{
+			NeuralAIv2::NoteZoneBuildDirectiveNoRoom(pHouse, pBuildingType);
+			bestCell = NeuralAI::FindSpatialTetrisBuildCell(pHouse, pBuildingType);
+		}
+		else
+		{
+			NeuralAIv2::NoteZoneBuildDirectivePlaced(pHouse, pBuildingType, bestCell);
+		}
+	}
+
 	// A building an ally site plan wanted found no room there: it goes home (the failure code below
 	// would count it against the home crawl and may sell buildings to clear space) and the plan
 	// ends (AllySiteFailedFrame).
+	if (!useV2Place)
 	{
 		auto& siteSt = GetMacroState(pHouse);
 		const bool wantedAtSite = siteSt.AllySiteUntilFrame > Unsorted::CurrentFrame
@@ -6349,3 +6398,219 @@ namespace
 		NeuralAI::MatchEndStalemate = false;
 	}
 } // namespace
+
+namespace NeuralAIv1Muscles
+{
+	void RefreshV2MemoryCaches(HouseClass* pHouse) noexcept
+	{
+		if (!pHouse || pHouse->Defeated)
+			return;
+
+		::UpdatePurposefulScouting(pHouse);
+		::UpdateSpecOps(pHouse);
+		::UpdateUrban(pHouse);
+		::UpdateAirWings(pHouse);
+	}
+
+	void RunSurvivalMicroAndWatchdogs(HouseClass* pHouse) noexcept
+	{
+		if (!pHouse || pHouse->Defeated)
+			return;
+
+		::UpdateRepairTrips(pHouse);
+		::UpdatePassengerFill(pHouse);
+		std::array<int16_t, NeuralAI::OutputVectorSize> zeroScores {};
+
+		if (::V2MicroThunk)
+			::V2MicroThunk(pHouse, zeroScores);
+		::UpdateStuckUnits(pHouse);
+		::FreeSoldiersShutInBuildings(pHouse);
+		::UpdateIdleHarvesters(pHouse);
+		::UpdateStrandedSlaveMiners(pHouse);
+		::SellFactoryRoadBlock(pHouse);
+		::SellPocketBlock(pHouse);
+		::UpdateSubmarineStealth(pHouse);
+		::UpdateMapObstacles(pHouse);
+		::UpdateStuckUnloads(pHouse);
+		::UpdateLastResort(pHouse);
+	}
+
+	void RunTransportOperationsForV2(HouseClass* pHouse) noexcept
+	{
+		if (!pHouse || pHouse->Defeated)
+			return;
+
+		::UpdateTransportOperations(pHouse);
+	}
+
+	bool IssueMoveOrder(FootClass* pFoot, AbstractClass* pDest, double keepWithinCells) noexcept
+	{
+		const ::NeuralOrderPriorityScope orderPriority { ::NeuralOrderPriority::Operation };
+		return ::IssueMoveOrder(pFoot, pDest, keepWithinCells);
+	}
+
+	void OrderFootToAttackMove(FootClass* pFoot, AbstractClass* pDest) noexcept
+	{
+		const ::NeuralOrderPriorityScope orderPriority { ::NeuralOrderPriority::Operation };
+		::OrderFootToAttackMove(pFoot, pDest);
+	}
+
+	void OrderFootAttack(FootClass* pFoot, AbstractClass* pTarget) noexcept
+	{
+		const ::NeuralOrderPriorityScope orderPriority { ::NeuralOrderPriority::Operation };
+		::OrderFootAttack(pFoot, pTarget);
+	}
+
+	bool OrderFootToEnter(FootClass* pFoot, TechnoClass* pEnterTarget) noexcept
+	{
+		const ::NeuralOrderPriorityScope orderPriority { ::NeuralOrderPriority::Operation };
+		return ::OrderFootToEnter(pFoot, pEnterTarget);
+	}
+
+	void OrderAircraftAttack(AircraftClass* pAir, AbstractClass* pTarget) noexcept
+	{
+		const ::NeuralOrderPriorityScope orderPriority { ::NeuralOrderPriority::Operation };
+		::OrderAircraftAttack(pAir, pTarget);
+	}
+
+	bool PlanSafeGroundRoute(HouseClass* pHouse, FootClass* pLead, CellStruct goal,
+		std::vector<CellStruct>& outWaypoints, int& outDanger, int& outStraightDanger) noexcept
+	{
+		return ::PlanSafeGroundRoute(pHouse, pLead, goal, outWaypoints, outDanger, outStraightDanger);
+	}
+
+	bool RequestCommanderTransport(HouseClass* pHouse, FootClass* pFoot, CellStruct target,
+		uint16_t taskId, uint8_t targetNode, uint8_t posture, DWORD targetUid) noexcept
+	{
+		return ::RequestTransportOperationEx(pHouse, ::NeuralOpClient::CommanderTask, pFoot, target,
+			taskId, targetNode, posture, targetUid);
+	}
+
+	bool RequestCommanderStrikeTransport(HouseClass* pHouse, FootClass* pFoot, CellStruct landing, CellStruct target,
+		uint16_t taskId, uint8_t targetNode, uint8_t posture, DWORD targetUid) noexcept
+	{
+		return ::RequestStrikeTransportEx(pHouse, pFoot, landing, target, ::NeuralOpClient::CommanderTask,
+			taskId, targetNode, posture, targetUid);
+	}
+
+	CellStruct FindSafeLandingCell(HouseClass* pHouse, CellStruct nearCell, int targetZone, bool airborne) noexcept
+	{
+		if (CellClass* const pCell = ::FindSafeIslandLandingCell(pHouse, nearCell, targetZone, false))
+			return pCell->MapCoords;
+
+		if (airborne)
+		{
+			if (CellClass* const pDirect = MapClass::Instance.TryGetCellAt(nearCell))
+			{
+				if (pDirect->LandType != LandType::Water && pDirect->LandType != LandType::Rock)
+					return pDirect->MapCoords;
+			}
+		}
+
+		return CellStruct::Empty;
+	}
+
+	bool CanHouseCarryNow(HouseClass* pHouse, const TechnoTypeClass* pType, CellStruct from, CellStruct to) noexcept
+	{
+		return ::CanHouseCarryNow(pHouse, pType, from, to);
+	}
+
+	int AirSortieDamageVs(AircraftClass* pAir, TechnoClass* pTarget) noexcept
+	{
+		return ::AirSortieDamageVs(pAir, pTarget);
+	}
+
+	int AirStrikeRiskAt(HouseClass* pHouse, CellStruct cell) noexcept
+	{
+		return ::AirStrikeRiskAt(pHouse, cell);
+	}
+
+	bool FlyAircraftHomeSafely(HouseClass* pHouse, AircraftClass* pAir) noexcept
+	{
+		return ::FlyAircraftHomeSafely(pHouse, pAir);
+	}
+
+	void WaitOnAirPad(HouseClass* pHouse, AircraftClass* pAir) noexcept
+	{
+		::WaitOnAirPad(pHouse, pAir);
+	}
+
+	bool AssignAirPatrolAround(HouseClass* pHouse, AircraftClass* pAir, CellStruct center) noexcept
+	{
+		if (!pHouse || !pAir || !::CanFlyAirPatrol(pAir))
+			return false;
+
+		if (!::HasEndlessAirLoad(pAir->Type) && pAir->Ammo < pAir->Type->Ammo)
+			return false;
+
+		CellClass* const pCell = MapClass::Instance.TryGetCellAt(center);
+
+		if (!pCell)
+			return false;
+
+		pAir->SetTarget(nullptr);
+		pAir->SetArchiveTarget(pCell);
+		pAir->SetDestination(pCell, true);
+		pAir->QueueMission(Mission::Area_Guard, false);
+		return true;
+	}
+
+	CellClass* NearestReachableNavalCell(FootClass* pFoot, CellStruct target) noexcept
+	{
+		return ::NearestReachableNavalCell(pFoot, target);
+	}
+
+	bool IsOutOfNavalReach(FootClass* pFoot, CellStruct target, int rangeLeptons) noexcept
+	{
+		return ::IsOutOfNavalReach(pFoot, target, rangeLeptons);
+	}
+
+	bool OrderWallBreach(FootClass* pFoot, CellStruct wallCell) noexcept
+	{
+		const ::NeuralOrderPriorityScope orderPriority { ::NeuralOrderPriority::Operation };
+		return ::OrderWallBreach(pFoot, wallCell);
+	}
+
+	bool AdvanceSpyInfiltration(HouseClass* pHouse, InfantryClass* pSpy, BuildingClass* pTarget) noexcept
+	{
+		const ::NeuralOrderPriorityScope orderPriority { ::NeuralOrderPriority::Operation };
+		return ::AdvancePlanSpyInfiltration(pHouse, pSpy, pTarget);
+	}
+
+	CellStruct ScoutStandoffCell(HouseClass* pHouse, CellStruct target, CellStruct home) noexcept
+	{
+		return ::ScoutStandoffCell(pHouse, target, home);
+	}
+
+	void SendScoutHome(HouseClass* pHouse, FootClass* pFoot) noexcept
+	{
+		const ::NeuralOrderPriorityScope orderPriority { ::NeuralOrderPriority::Operation };
+		::SendScoutHome(pHouse, pFoot);
+	}
+
+	bool CanBuildUnderHumanRules(HouseClass* pHouse, TechnoTypeClass* pType) noexcept
+	{
+		return ::CanBuildUnderHumanRules(pHouse, pType);
+	}
+
+	bool IsProductionBanned(HouseClass* pHouse, int banQueue, int typeIdx) noexcept
+	{
+		return ::IsProductionBanned(pHouse, banQueue, typeIdx);
+	}
+
+	void WatchUndeliveredPick(HouseClass* pHouse, TechnoTypeClass* pType, int factories) noexcept
+	{
+		::WatchUndeliveredPick(pHouse, pType, factories);
+	}
+
+	int GetFactoryCategoryCap(HouseClass* pHouse, int category) noexcept
+	{
+		return ::GetFactoryCategoryCap(pHouse, category);
+	}
+
+	bool SellFactoriesOverDifficultyCap(HouseClass* pHouse) noexcept
+	{
+		std::vector<DWORD> noStones;
+		return ::SellFactoriesOverDifficultyCap(pHouse, CellStruct::Empty, noStones);
+	}
+} // namespace NeuralAIv1Muscles

@@ -65,6 +65,8 @@ namespace
 			return "strike";
 		case NeuralOpClient::Shuttle:
 			return "shuttle";
+		case NeuralOpClient::CommanderTask:
+			return "v2-task";
 		default:
 			return "?";
 		}
@@ -301,7 +303,7 @@ namespace
 	// An idle transport an operation may take: ours, sound, empty, a removal van of the kinds above,
 	// and in nobody else's work (a plan, the old ferry loader, a repair or scout trip, a sneak
 	// strike, an airlift, a factory or repair bay it is linked to).
-	bool IsTransportFreeForOp(HouseClass* pHouse, FootClass* pFoot, OpCarrier carrier)
+	bool IsTransportFreeForOp(HouseClass* pHouse, FootClass* pFoot, OpCarrier carrier, uint16_t askingV2TaskId = 0u)
 	{
 		if (carrier == OpCarrier::None || pFoot->Owner != pHouse || pFoot->InLimbo || !pFoot->IsAlive || pFoot->Health <= 0
 			|| pFoot->IsCrashing || pFoot->IsSinking || pFoot->GetHealthPercentage() < OpTransportMinHealth
@@ -312,12 +314,16 @@ namespace
 		}
 
 		const DWORD uid = pFoot->UniqueID;
+		const bool useV2 = NeuralAIv2::UseV2Commander(pHouse);
 
-		if (IsInTransportOp(pHouse, uid) || IsPlanMember(pHouse, uid) || IsFerryParkedToLoad(pHouse, uid)
+		if (IsInTransportOp(pHouse, uid) || (!useV2 && IsPlanMember(pHouse, uid)) || IsFerryParkedToLoad(pHouse, uid)
 			|| IsOnRepairTrip(pHouse, uid) || IsActiveScout(pHouse, uid) || IsSneakStrikeActive(pHouse, uid))
 		{
 			return false;
 		}
+
+		if (useV2 && NeuralAIv2::IsTransportReservedByOtherTask(pHouse, uid, askingV2TaskId))
+			return false;
 
 		// A carryall on its way to a vehicle (a move sent to it) is lifting it.
 		if (carrier == OpCarrier::Carryall)
@@ -677,21 +683,18 @@ namespace
 				threats.push_back({ pBld->GetMapCoords(), OpRouteBaseCells, 1, OpThreatKind::Building, pBld->Type });
 		}
 
-		// Enemy units in sight. Aircraft count against flying transports only: where one is now says
-		// little about where it strikes a ship. A cloaked unit is not seen.
+		// Enemy units in live sight. Aircraft count against flying transports only. Cloaked units are not seen.
 		std::unordered_set<DWORD> inSight;
-		std::unordered_set<DWORD> alive;
 
 		for (auto const pTechno : TechnoClass::Array)
 		{
 			if (!pTechno || pTechno->InLimbo || !pTechno->IsAlive || pTechno->WhatAmI() == AbstractType::Building || !isEnemy(pTechno->Owner))
 				continue;
 
-			alive.insert(pTechno->UniqueID);
 			auto const pCell = pTechno->GetCell();
 
 			if ((!airborne && pTechno->WhatAmI() == AbstractType::Aircraft) || !pCell || pTechno->CloakState == CloakState::Cloaked
-				|| !IsCellVisibleToAI(pHouse, pCell))
+				|| !IsCellKnownToAI(pHouse, pCell->MapCoords))
 			{
 				continue;
 			}
@@ -708,14 +711,14 @@ namespace
 			}
 		}
 
-		// Those out of sight, where they were last seen, fading with the time since (the order of the
-		// sightings does not matter: the danger is a sum).
+		// Remembered out-of-sight units fade with age; retire without leaking fog death when LastCoords is currently seen.
 		for (auto const& [uid, sighting] : macro.EnemySightings)
 		{
 			const int age = now - sighting.LastSeenFrame;
 
 			if (!sighting.Type || sighting.LastCoords == CellStruct::Empty || age < 0 || age > OpRouteSightingFrames
-				|| inSight.contains(uid) || !alive.contains(uid) || (!airborne && sighting.Category == EnemyForceCategory::Air))
+				|| inSight.contains(uid) || IsCellKnownToAI(pHouse, sighting.LastCoords)
+				|| (!airborne && sighting.Category == EnemyForceCategory::Air))
 			{
 				continue;
 			}
@@ -1776,8 +1779,10 @@ namespace
 		const int transportZone = flies ? -1
 			: MapClass::Instance.GetMovementZoneType(pTransport->GetMapCoords(), pType->MovementZone, pTransport->OnBridge);
 		std::vector<std::pair<double, CellStruct>> found;
-		// A back door lands by the building it is for, not anywhere around it.
-		const int radius = op.Client == NeuralOpClient::Strike ? BackdoorLandingCandidateCells : OpLandingCandidateCells;
+		// A back door or v2 same-land drop lands by the building it is for, not anywhere around it.
+		const bool tightLanding = op.Client == NeuralOpClient::Strike
+			|| (op.Client == NeuralOpClient::CommanderTask && op.V2SameLandDrop);
+		const int radius = tightLanding ? BackdoorLandingCandidateCells : OpLandingCandidateCells;
 
 		for (int dy = -radius; dy <= radius; dy += 2)
 		{
@@ -2113,7 +2118,8 @@ namespace
 	// false when it needs none (it walks there or crosses on its own), cannot have one (no ground
 	// at either end, no transport of ours or that we can build makes that crossing) or gave up on it
 	// lately (OpRetryFrames).
-	bool RequestTransportOperation(HouseClass* pHouse, NeuralOpClient client, FootClass* pFoot, const CellStruct& target)
+	bool RequestTransportOperationEx(HouseClass* pHouse, NeuralOpClient client, FootClass* pFoot, const CellStruct& target,
+		uint16_t v2TaskId, uint8_t v2TargetNode, uint8_t v2Posture, DWORD v2TargetUid)
 	{
 		if (!TransportOpsEnabled || !pHouse || !pFoot || pFoot->InLimbo || !pFoot->IsAlive || target == CellStruct::Empty)
 			return false;
@@ -2138,7 +2144,7 @@ namespace
 		auto const pType = pFoot->GetTechnoType();
 
 		if (!pType || CrossesWaterAlone(pType) || GetOpCarrier(pFoot) != OpCarrier::None || pFoot->Transporter
-			|| IsPlanMember(pHouse, uid))
+			|| (client != NeuralOpClient::CommanderTask && IsPlanMember(pHouse, uid)))
 		{
 			return false;
 		}
@@ -2202,10 +2208,14 @@ namespace
 
 		NeuralTransportOperation* pOp = nullptr;
 
-		auto const sharesCrossing = [client](NeuralOpClient other)
+		auto const sharesCrossing = [client, v2TaskId](const NeuralTransportOperation& other)
 		{
-			return other == client
-				|| ((other == NeuralOpClient::Wave || other == NeuralOpClient::Economy)
+			if (client == NeuralOpClient::CommanderTask || other.Client == NeuralOpClient::CommanderTask)
+				return other.Client == NeuralOpClient::CommanderTask && client == NeuralOpClient::CommanderTask
+					&& other.V2TaskId == v2TaskId && !other.V2SameLandDrop;
+
+			return other.Client == client
+				|| ((other.Client == NeuralOpClient::Wave || other.Client == NeuralOpClient::Economy)
 					&& (client == NeuralOpClient::Wave || client == NeuralOpClient::Economy));
 		};
 
@@ -2215,7 +2225,7 @@ namespace
 		// (OpJoinStagingCells): far off, another operation of the same crossing boards it where it stands.
 		for (auto& op : macro.TransportOps)
 		{
-			if (!op.Over && sharesCrossing(op.Client) && op.OriginZone == footZone && op.TargetZone == targetZone
+			if (!op.Over && sharesCrossing(op) && op.OriginZone == footZone && op.TargetZone == targetZone
 				&& (op.Staging == CellStruct::Empty || op.Staging.DistanceFrom(footCoords) <= OpJoinStagingCells))
 			{
 				pOp = &op;
@@ -2228,6 +2238,8 @@ namespace
 			auto& op = macro.TransportOps.emplace_back();
 			op.Id = macro.NextTransportOpId++;
 			op.Client = client;
+			op.V2TaskId = v2TaskId;
+			op.V2SameLandDrop = false;
 			op.OriginZone = footZone;
 			op.TargetZone = targetZone;
 			KeepLandCell(op.OriginLand, footLand.Cell, footZone);
@@ -2276,6 +2288,10 @@ namespace
 		member.Client = client;
 		member.Size = std::max(1, static_cast<int>(pType->Size));
 		member.Target = ground;
+		member.V2TaskId = v2TaskId;
+		member.V2TargetNode = v2TargetNode;
+		member.V2Posture = v2Posture;
+		member.V2TargetUid = v2TargetUid;
 		pOp->Members.push_back(member);
 		macro.TransportOpOf[uid] = pOp->Id;
 
@@ -2291,10 +2307,14 @@ namespace
 		return true;
 	}
 
-	// A back door (UpdateBackdoor) asks to take a unit to a landing of its choice by the building target
-	// on the far side of an enemy base, on the unit's own ground or another: an operation of the Strike
-	// client to that landing (a new one, or the one going there). False when the unit cannot be taken.
-	bool RequestStrikeTransport(HouseClass* pHouse, FootClass* pFoot, const CellStruct& landing, const CellStruct& target)
+	bool RequestTransportOperation(HouseClass* pHouse, NeuralOpClient client, FootClass* pFoot, const CellStruct& target)
+	{
+		return RequestTransportOperationEx(pHouse, client, pFoot, target, 0u, 255u, 0u, 0u);
+	}
+
+	// A back door (UpdateBackdoor) or v2 CommanderTask asks to take a unit to a landing of its choice.
+	bool RequestStrikeTransportEx(HouseClass* pHouse, FootClass* pFoot, const CellStruct& landing, const CellStruct& target,
+		NeuralOpClient client, uint16_t v2TaskId, uint8_t v2TargetNode, uint8_t v2Posture, DWORD v2TargetUid)
 	{
 		if (!TransportOpsEnabled || !pHouse || !pFoot || pFoot->InLimbo || !pFoot->IsAlive || landing == CellStruct::Empty
 			|| target == CellStruct::Empty)
@@ -2307,7 +2327,7 @@ namespace
 		auto const pType = pFoot->GetTechnoType();
 
 		if (macro.TransportOpOf.contains(uid) || !pType || CrossesWaterAlone(pType) || GetOpCarrier(pFoot) != OpCarrier::None
-			|| pFoot->Transporter || IsPlanMember(pHouse, uid))
+			|| pFoot->Transporter || (client != NeuralOpClient::CommanderTask && IsPlanMember(pHouse, uid)))
 		{
 			return false;
 		}
@@ -2325,7 +2345,8 @@ namespace
 
 		for (auto& op : macro.TransportOps)
 		{
-			if (!op.Over && op.Client == NeuralOpClient::Strike && op.OriginZone == footZone && op.Landing == landing)
+			if (!op.Over && op.Client == client && op.V2TaskId == v2TaskId
+				&& op.OriginZone == footZone && op.Landing == landing)
 			{
 				pOp = &op;
 				break;
@@ -2336,7 +2357,9 @@ namespace
 		{
 			auto& op = macro.TransportOps.emplace_back();
 			op.Id = macro.NextTransportOpId++;
-			op.Client = NeuralOpClient::Strike;
+			op.Client = client;
+			op.V2TaskId = v2TaskId;
+			op.V2SameLandDrop = (footZone == landingZone);
 			op.OriginZone = footZone;
 			op.TargetZone = landingZone;
 			KeepLandCell(op.OriginLand, footLand.Cell, footZone);
@@ -2347,9 +2370,9 @@ namespace
 			op.LastTransportFrame = now;
 			pOp = &op;
 
-			Debug::Log("[NeuralAI] House %d transport op %d opened for a strike: %s %u at (%d,%d) zone %d -> landing (%d,%d) zone %d by "
-				"(%d,%d), frame %d.\n", pHouse->ArrayIndex, op.Id, pType->ID, uid, pFoot->GetMapCoords().X, pFoot->GetMapCoords().Y, footZone,
-				landing.X, landing.Y, landingZone, target.X, target.Y, now);
+			Debug::Log("[NeuralAI] House %d transport op %d opened for a %s: %s %u at (%d,%d) zone %d -> landing (%d,%d) zone %d by "
+				"(%d,%d), frame %d.\n", pHouse->ArrayIndex, op.Id, OpClientName(client), pType->ID, uid, pFoot->GetMapCoords().X,
+				pFoot->GetMapCoords().Y, footZone, landing.X, landing.Y, landingZone, target.X, target.Y, now);
 		}
 		else
 		{
@@ -2358,9 +2381,13 @@ namespace
 
 		NeuralOpMember member {};
 		member.UniqueID = uid;
-		member.Client = NeuralOpClient::Strike;
+		member.Client = client;
 		member.Size = std::max(1, static_cast<int>(pType->Size));
 		member.Target = target;
+		member.V2TaskId = v2TaskId;
+		member.V2TargetNode = v2TargetNode;
+		member.V2Posture = v2Posture;
+		member.V2TargetUid = v2TargetUid;
 		pOp->Members.push_back(member);
 		macro.TransportOpOf[uid] = pOp->Id;
 
@@ -2372,6 +2399,11 @@ namespace
 		pFoot->ForceMission(Mission::Guard);
 
 		return true;
+	}
+
+	bool RequestStrikeTransport(HouseClass* pHouse, FootClass* pFoot, const CellStruct& landing, const CellStruct& target)
+	{
+		return RequestStrikeTransportEx(pHouse, pFoot, landing, target, NeuralOpClient::Strike, 0u, 255u, 0u, 0u);
 	}
 
 	// Whether the strike operation to this landing from the unit's own ground has room for it in
@@ -2522,6 +2554,13 @@ namespace
 
 		// Its post is where it stands now, not the gathering spot on the land it left.
 		pFoot->SetArchiveTarget(pFoot->GetCell());
+
+		if (member.Client == NeuralOpClient::CommanderTask)
+		{
+			NeuralAIv2::OnTransportMemberDelivered(pHouse, member.V2TaskId, pFoot, op.TargetZone,
+				member.Target, member.V2TargetNode, member.V2Posture, member.V2TargetUid);
+			return;
+		}
 
 		// A back door's engineer enters the building it was carried to while that is still an enemy's
 		// to take; otherwise it is let go to the captures of SpecOps.
@@ -2827,6 +2866,9 @@ namespace
 
 				if (failed)
 					macro.TransportOpRetryUntil[member.UniqueID] = now + OpRetryFrames;
+
+				if (member.Client == NeuralOpClient::CommanderTask)
+					NeuralAIv2::OnTransportMemberReleased(pHouse, member.V2TaskId, member.UniqueID, reason);
 			}
 
 			for (auto const& transport : op.Transports)
@@ -2836,6 +2878,9 @@ namespace
 				if (auto const pTransport = find(transport.UniqueID))
 					wake(pTransport);
 			}
+
+			if (op.Client == NeuralOpClient::CommanderTask)
+				NeuralAIv2::OnTransportOpEnded(pHouse, op.V2TaskId, op.Landed, op.Lost, op.TransportsLost, failed, reason);
 
 			Debug::Log("[NeuralAI] House %d transport op %d (%s) ends: %s after %d frames; %d landed, %d lost, %d released, %d given back "
 				"(%d still aboard), %d joined, %d trips (%d failed), %d transports taken (%d lost), %d interferences, %d route changes of %d "
@@ -3124,8 +3169,13 @@ namespace
 		// members that still wait for a seat go back to the idle army; those aboard are set down as before.
 		bool waveGone = false;
 		int waveGoneReleased = 0;
+		bool v2TaskGone = false;
 
-		if (op.Client == NeuralOpClient::Wave || op.Client == NeuralOpClient::Economy)
+		if (op.Client == NeuralOpClient::CommanderTask)
+		{
+			v2TaskGone = !NeuralAIv2::IsTaskActive(pHouse, op.V2TaskId);
+		}
+		else if (op.Client == NeuralOpClient::Wave || op.Client == NeuralOpClient::Economy)
 		{
 			if (macro.WaveTargetsFrame >= 0 && now - macro.WaveTargetsFrame <= OpWaveTargetFreshFrames)
 			{
@@ -3153,6 +3203,10 @@ namespace
 				{
 					op.Lost++;
 					macro.TransportOpOf.erase(member.UniqueID);
+
+					if (member.Client == NeuralOpClient::CommanderTask)
+						NeuralAIv2::OnTransportMemberReleased(pHouse, member.V2TaskId, member.UniqueID, "lost");
+
 					return true;
 				}
 
@@ -3262,9 +3316,10 @@ namespace
 					return false;
 				}
 
-				// A back door's member stands on that ground from the start: it is delivered once a transport sets
-				// it down by the landing, on the far side of the base under attack.
-				const bool delivered = op.Client == NeuralOpClient::Strike
+				// A back door or v2 same-land drop is delivered once set down by the landing.
+				const bool sameLandDrop = op.Client == NeuralOpClient::Strike
+					|| (op.Client == NeuralOpClient::CommanderTask && op.V2SameLandDrop);
+				const bool delivered = sameLandDrop
 					? wasAboard && pFoot->GetMapCoords().DistanceFrom(op.Landing) <= BackdoorDeliverCells
 					: zone == op.TargetZone || IsSameGroundForFoot(pFoot, member.Target);
 
@@ -3392,6 +3447,17 @@ namespace
 					wake(pFoot);
 					pFoot->SetDestination(nullptr, true);
 					pFoot->QueueMission(Mission::Guard, false);
+					return true;
+				}
+
+				if (v2TaskGone && member.Client == NeuralOpClient::CommanderTask)
+				{
+					op.Released++;
+					macro.TransportOpOf.erase(member.UniqueID);
+					wake(pFoot);
+					pFoot->SetDestination(nullptr, true);
+					pFoot->QueueMission(Mission::Guard, false);
+					NeuralAIv2::OnTransportMemberReleased(pHouse, member.V2TaskId, member.UniqueID, "task ended");
 					return true;
 				}
 
@@ -3843,7 +3909,7 @@ namespace
 
 				const OpCarrier carrier = GetOpCarrier(pFoot);
 
-				if (!IsTransportFreeForOp(pHouse, pFoot, carrier))
+				if (!IsTransportFreeForOp(pHouse, pFoot, carrier, op.V2TaskId))
 					return;
 
 				// It has to make the crossing: from where it stands to the staging beach, and on to the landing.
@@ -6047,7 +6113,9 @@ namespace
 		if (TransportOpsEnabled)
 		{
 			UpdateHarvesterShuttles(pHouse);
-			UpdateBackdoor(pHouse);
+
+			if (!NeuralAIv2::UseV2Commander(pHouse))
+				UpdateBackdoor(pHouse);
 		}
 
 		macro.OpWaitingSizeBySize.fill(0);

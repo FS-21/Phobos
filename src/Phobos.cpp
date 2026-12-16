@@ -1,5 +1,6 @@
 #include "Phobos.h"
 #include <Misc/NeuralAI/NeuralAI.h>
+#include <Misc/NeuralAIv2/V2Lifecycle.h>
 #include <cstring>
 
 #include <commctrl.h>
@@ -102,6 +103,11 @@ void Phobos::CmdLineParse(char** ppArgs, int nNumArgs)
 		}
 
 		NeuralAI::ParseCommandLineArg(pArg);
+
+		if (NeuralAI::HeadlessMode)
+			EngineHeadless::Enabled = true;
+
+		NeuralAIv2::ParseCommandLineArg(pArg);
 	}
 
 	if (foundInclude)
@@ -220,6 +226,7 @@ void Phobos::ExeRun()
 	if (unattendedTraining)
 	{
 		NeuralAI::ParseCommandLineArg("-TRAIN_HEADLESS");
+		EngineHeadless::Enabled = true;
 		char envSlot[16] = {};
 		if (GetEnvironmentVariableA("PHOBOS_TRAIN_SLOT", envSlot, sizeof(envSlot)) > 0)
 		{
@@ -228,6 +235,8 @@ void Phobos::ExeRun()
 			NeuralAI::ParseCommandLineArg(slotArg);
 		}
 	}
+
+	NeuralAIv2::BootstrapEarlyFromProcess();
 
 #ifdef DEBUG
 
@@ -262,6 +271,7 @@ void Phobos::ExeRun()
 
 void Phobos::ExeTerminate()
 {
+	NeuralAIv2::Shutdown();
 	NeuralAI::Shutdown();
 	TheaterTypeClass::UnloadCurrentMixes();
 	Console::Release();
