@@ -24,6 +24,7 @@
     <ClCompile Include="src\Phobos.COM.cpp" />
     <!-- src\Misc\NeuralAIv2 -->
     <ClCompile Include="src\Misc\NeuralAIv2\Hooks.NeuralAIv2.cpp" />
+    <ClCompile Include="src\Misc\NeuralAIv2\V2Backpack.cpp" />
     <ClCompile Include="src\Misc\NeuralAIv2\V2Commander.cpp" />
     <ClCompile Include="src\Misc\NeuralAIv2\V2Events.cpp" />
     <ClCompile Include="src\Misc\NeuralAIv2\V2ForceSummary.cpp" />
@@ -337,6 +338,7 @@
     <ClInclude Include="src\Phobos.COM.h" />
     <ClInclude Include="src\Phobos.CRT.h" />
     <!-- src\Misc\NeuralAIv2 -->
+    <ClInclude Include="src\Misc\NeuralAIv2\V2Backpack.h" />
     <ClInclude Include="src\Misc\NeuralAIv2\V2Bridge.h" />
     <ClInclude Include="src\Misc\NeuralAIv2\V2Commander.h" />
     <ClInclude Include="src\Misc\NeuralAIv2\V2Events.h" />
