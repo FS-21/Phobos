@@ -2272,6 +2272,9 @@ namespace
 
 		UpdateScoutSightBlocks(pHouse, state);
 
+		if (NeuralAIv2::UseV2Commander(pHouse))
+			return;
+
 		std::erase_if(state.Visited, [now](const std::pair<CellStruct, int>& spot) { return now - spot.second > 5400; });
 		std::erase_if(state.LostAt, [now](const std::pair<CellStruct, int>& spot) { return now - spot.second > 8100; });
 		std::erase_if(state.Failed, [now](const std::pair<CellStruct, int>& spot) { return now - spot.second > 27000; });

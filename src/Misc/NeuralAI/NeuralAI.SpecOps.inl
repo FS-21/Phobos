@@ -2350,6 +2350,9 @@ namespace
 
 			state.CaptureType = state.EngineerType ? state.EngineerType : pWeaponCaptureType;
 
+			if (NeuralAIv2::UseV2Commander(pHouse))
+				return;
+
 			const int homeZone = (home != CellStruct::Empty)
 				? MapClass::Instance.GetMovementZoneType(home, MovementZone::Normal, false)
 				: -1;

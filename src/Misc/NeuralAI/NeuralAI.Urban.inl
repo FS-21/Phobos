@@ -671,6 +671,9 @@ namespace
 		UpdateUrbanMemory(pHouse, state);
 		state.LiveFrame = -1;
 
+		if (NeuralAIv2::UseV2Commander(pHouse))
+			return;
+
 		// Who can garrison or clear: owned now or trainable.
 		state.OccupierAvailable = false;
 		state.ClearerAvailable = false;

@@ -1,0 +1,124 @@
+#pragma once
+
+#include "V2Events.h"
+
+#include <vector>
+
+class AbstractClass;
+class AircraftClass;
+class BuildingClass;
+class BuildingTypeClass;
+class CellClass;
+class FootClass;
+class HouseClass;
+class InfantryClass;
+class SuperClass;
+class TechnoClass;
+class TechnoTypeClass;
+
+// Pure Win32/YR headless suppression flag shared by v1 and v2 without coupling their training lifecycles
+namespace EngineHeadless
+{
+	inline bool Enabled = false;
+}
+
+// Entry points invoked from NeuralAI and Hooks.NeuralAI.cpp into modular NeuralAIv2 translation units
+namespace NeuralAIv2
+{
+	inline bool V2HeadlessMode = false;
+	inline int V2TrainSlot = -1;
+
+	// Master gate and process/scenario lifecycle
+	bool UseV2Commander(const HouseClass* pHouse) noexcept;
+	void ParseCommandLineArg(const char* pArg) noexcept;
+	void Initialize() noexcept;
+	void Shutdown() noexcept;
+	void OnScenarioStart() noexcept;
+	void OnScenarioEnd(bool playerWon) noexcept;
+	void OnSavedGameRead(bool succeeded) noexcept;
+	void OnSavedGameLoaded() noexcept;
+	void OnHeadlessFrameTick() noexcept;
+	void OnLogicFrameTick() noexcept;
+
+	// Main per-house v2 strategic tick invoked from NeuralAI::UpdateExpertAI after fog and cache refresh
+	int RunHouseTick(HouseClass* pHouse, int evalDelay) noexcept;
+
+	// Lease and micro isolation guards
+	bool MayOrderUnitFromLegacyHelper(const FootClass* pFoot, CellStruct goal, int8_t legacyPriority, bool boarding) noexcept;
+	bool MayApplyLocalCombatReflex(const HouseClass* pHouse, const FootClass* pFoot) noexcept;
+	bool IsTaskActive(const HouseClass* pHouse, uint16_t taskId) noexcept;
+	uint16_t GetUnitTaskId(const HouseClass* pHouse, DWORD uid) noexcept;
+	bool IsTransportReservedByOtherTask(const HouseClass* pHouse, DWORD transportUid, uint16_t askingTaskId) noexcept;
+	void OnUnitStuckReleased(HouseClass* pHouse, DWORD uid, CellStruct failedDest) noexcept;
+	bool OnUnitReturnedFromRepair(HouseClass* pHouse, FootClass* pFoot) noexcept;
+
+	// Transport operations bridge (NeuralOpClient::CommanderTask)
+	void OnTransportMemberDelivered(HouseClass* pHouse, uint16_t taskId, FootClass* pFoot,
+		int landedZone, CellStruct targetCell, uint8_t targetNodeId, uint8_t posture, DWORD targetUid) noexcept;
+	void OnTransportMemberReleased(HouseClass* pHouse, uint16_t taskId, DWORD uid, const char* pReason) noexcept;
+	void OnTransportOpEnded(HouseClass* pHouse, uint16_t taskId, int landed, int lost,
+		int transportsLost, bool failed, const char* pReason) noexcept;
+
+	// Unified tactical-to-placement directive bridge
+	bool QueryZoneBuildDirective(HouseClass* pHouse, const BuildingTypeClass* pBldType,
+		CellStruct& outAnchor, int& outGroundZone, uint8_t& outKind) noexcept;
+	void NoteZoneBuildDirectivePlaced(HouseClass* pHouse, const BuildingTypeClass* pBldType, CellStruct cell) noexcept;
+	void NoteZoneBuildDirectiveNoRoom(HouseClass* pHouse, const BuildingTypeClass* pBldType) noexcept;
+
+	// Combat, economy, and engine event callbacks
+	void OnTechnoKilled(TechnoClass* pVictim, TechnoClass* pKiller) noexcept;
+	void OnTechnoDestroyed(TechnoClass* pVictim, TechnoClass* pKiller) noexcept;
+	void OnBuildingDamaged(BuildingClass* pBld, TechnoClass* pAttacker, HouseClass* pAttackerHouse) noexcept;
+	void OnBuildingCaptured(BuildingClass* pBld, HouseClass* pOldOwner, HouseClass* pNewOwner) noexcept;
+	void OnBuildingInfiltrated(TechnoClass* pInfiltrator, BuildingClass* pBld) noexcept;
+	void OnTechnoProduced(HouseClass* pHouse, TechnoClass* pTechno) noexcept;
+	void OnHarvestIncome(HouseClass* pHouse, TechnoClass* pGatherer, TechnoClass* pDock, int money) noexcept;
+	void OnMapReshroud(HouseClass* pHouse) noexcept;
+	void OnRevealWarhead(HouseClass* pHouse, const CoordStruct& coords, int radius) noexcept;
+	void OnSuperWeaponLaunched(SuperClass* pSuper, CellStruct cell) noexcept;
+	void OnPathFailure(FootClass* pFoot, CellStruct from, CellStruct to, bool hierarchical) noexcept;
+}
+
+// Thin non-template execution wrappers implemented in NeuralAI.cpp so NeuralAIv2 reuses existing v1 muscles
+namespace NeuralAIv1Muscles
+{
+	// Retained survival and memory-only cache refreshes
+	void RefreshV2MemoryCaches(HouseClass* pHouse) noexcept;
+	void RunSurvivalMicroAndWatchdogs(HouseClass* pHouse) noexcept;
+	void RunTransportOperationsForV2(HouseClass* pHouse) noexcept;
+
+	// Order and safe-route helpers
+	bool IssueMoveOrder(FootClass* pFoot, AbstractClass* pDest, double keepWithinCells) noexcept;
+	void OrderFootToAttackMove(FootClass* pFoot, AbstractClass* pDest) noexcept;
+	void OrderFootAttack(FootClass* pFoot, AbstractClass* pTarget) noexcept;
+	bool OrderFootToEnter(FootClass* pFoot, TechnoClass* pEnterTarget) noexcept;
+	void OrderAircraftAttack(AircraftClass* pAir, AbstractClass* pTarget) noexcept;
+	bool PlanSafeGroundRoute(HouseClass* pHouse, FootClass* pLead, CellStruct goal,
+		std::vector<CellStruct>& outWaypoints, int& outDanger, int& outStraightDanger) noexcept;
+
+	// Transport operation dispatch helpers
+	bool RequestCommanderTransport(HouseClass* pHouse, FootClass* pFoot, CellStruct target,
+		uint16_t taskId, uint8_t targetNode, uint8_t posture, DWORD targetUid) noexcept;
+	bool RequestCommanderStrikeTransport(HouseClass* pHouse, FootClass* pFoot, CellStruct landing, CellStruct target,
+		uint16_t taskId, uint8_t targetNode, uint8_t posture, DWORD targetUid) noexcept;
+	CellStruct FindSafeLandingCell(HouseClass* pHouse, CellStruct nearCell, int targetZone, bool airborne) noexcept;
+	bool CanHouseCarryNow(HouseClass* pHouse, const TechnoTypeClass* pType, CellStruct from, CellStruct to) noexcept;
+
+	// Domain execution and production legality helpers
+	int AirSortieDamageVs(AircraftClass* pAir, TechnoClass* pTarget) noexcept;
+	int AirStrikeRiskAt(HouseClass* pHouse, CellStruct cell) noexcept;
+	bool FlyAircraftHomeSafely(HouseClass* pHouse, AircraftClass* pAir) noexcept;
+	void WaitOnAirPad(HouseClass* pHouse, AircraftClass* pAir) noexcept;
+	bool AssignAirPatrolAround(HouseClass* pHouse, AircraftClass* pAir, CellStruct center) noexcept;
+	CellClass* NearestReachableNavalCell(FootClass* pFoot, CellStruct target) noexcept;
+	bool IsOutOfNavalReach(FootClass* pFoot, CellStruct target, int rangeLeptons) noexcept;
+	bool OrderWallBreach(FootClass* pFoot, CellStruct wallCell) noexcept;
+	bool AdvanceSpyInfiltration(HouseClass* pHouse, InfantryClass* pSpy, BuildingClass* pTarget) noexcept;
+	CellStruct ScoutStandoffCell(HouseClass* pHouse, CellStruct target, CellStruct home) noexcept;
+	void SendScoutHome(HouseClass* pHouse, FootClass* pFoot) noexcept;
+	bool CanBuildUnderHumanRules(HouseClass* pHouse, TechnoTypeClass* pType) noexcept;
+	bool IsProductionBanned(HouseClass* pHouse, int banQueue, int typeIdx) noexcept;
+	void WatchUndeliveredPick(HouseClass* pHouse, TechnoTypeClass* pType, int factories) noexcept;
+	int GetFactoryCategoryCap(HouseClass* pHouse, int category) noexcept;
+	bool SellFactoriesOverDifficultyCap(HouseClass* pHouse) noexcept;
+}

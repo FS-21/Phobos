@@ -2277,7 +2277,7 @@ namespace
 	std::vector<uint8_t> VisionMap;
 	// Cells in sight of the AI and its allies right now.
 	std::vector<uint8_t> CurrentSightMap;
-	std::array<std::vector<uint8_t>, 8> HouseExploredMaps;
+	std::array<std::vector<uint8_t>, 32> HouseExploredMaps;
 	int LastExploredResetFrame = -1;
 
 	int VisionMapFrame = -1;
@@ -2552,14 +2552,14 @@ namespace
 		if (LastExploredResetFrame < 0 || Unsorted::CurrentFrame < LastExploredResetFrame || Unsorted::CurrentFrame <= 15)
 		{
 			for (auto& m : HouseExploredMaps)
-				m.assign(totalCells, 0);
+				m.clear();
 
 			MapShroudStates.fill(NeuralMapShroudState {});
 		}
 
 		LastExploredResetFrame = Unsorted::CurrentFrame;
 
-		auto& explored = HouseExploredMaps[std::clamp(pHouse->ArrayIndex, 0, 7)];
+		auto& explored = HouseExploredMaps[std::clamp(pHouse->ArrayIndex, 0, 31)];
 
 		if (explored.size() != totalCells)
 			explored.assign(totalCells, 0);

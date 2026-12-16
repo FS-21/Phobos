@@ -275,7 +275,8 @@ namespace
 		{
 			if (!pTech || !pTech->IsAlive || pTech->InLimbo || !pTech->Owner || pTech->WhatAmI() == AbstractType::Building
 				|| pTech->Owner == pHouse || pHouse->IsAlliedWith(pTech->Owner) || pTech->Owner->IsNeutral()
-				|| pTech->GetMapCoords().DistanceFrom(cell) > radius || !IsCellVisibleToAI(pHouse, pTech->GetCell()))
+				|| pTech->CloakState == CloakState::Cloaked
+				|| pTech->GetMapCoords().DistanceFrom(cell) > radius || !IsCellKnownToAI(pHouse, pTech->GetMapCoords()))
 			{
 				continue;
 			}
@@ -981,6 +982,9 @@ namespace
 			if (pFoot->GetMapCoords().DistanceFromSquared(threatCenter) > radiusSq)
 				continue;
 
+			if (pFoot->CloakState == CloakState::Cloaked || !IsCellKnownToAI(pHouse, pFoot->GetMapCoords()))
+				continue;
+
 			auto const pTType = pFoot->GetTechnoType();
 
 			if (pFoot->IsInAir() || pFoot->WhatAmI() == AbstractType::Aircraft || (pTType && pTType->JumpJet))
@@ -1410,7 +1414,7 @@ namespace
 						const CellStruct tc { static_cast<short>(homeCenter.X + dx),
 							static_cast<short>(homeCenter.Y + dy) };
 						auto const pC = MapClass::Instance.TryGetCellAt(tc);
-						if (!pC || pC->GetContainedTiberiumValue() <= 0)
+						if (!pC || !IsCellKnownToAI(pHouse, tc) || pC->GetContainedTiberiumValue() <= 0)
 							continue;
 
 						bool nearHub = false;
@@ -1501,7 +1505,7 @@ namespace
 				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Owner)
 					continue;
 
-				if (!pBld->Type->Capturable || !pBld->Owner->IsNeutral())
+				if (!pBld->Type->Capturable || !pBld->Owner->IsNeutral() || !IsCellVisibleToAI(pHouse, pBld->GetCell()))
 					continue;
 
 				const CellStruct bc = pBld->GetMapCoords();

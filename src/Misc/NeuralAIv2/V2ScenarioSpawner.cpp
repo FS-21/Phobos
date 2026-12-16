@@ -1,0 +1,1709 @@
+#include "V2ScenarioSpawner.h"
+
+#include <AircraftClass.h>
+#include <AircraftTypeClass.h>
+#include <BuildingClass.h>
+#include <BuildingTypeClass.h>
+#include <CellClass.h>
+#include <FootClass.h>
+#include <HouseClass.h>
+#include <InfantryClass.h>
+#include <InfantryTypeClass.h>
+#include <MapClass.h>
+#include <RulesClass.h>
+#include <ScenarioClass.h>
+#include <TechnoClass.h>
+#include <UnitClass.h>
+#include <UnitTypeClass.h>
+#include <WarheadTypeClass.h>
+#include <WeaponTypeClass.h>
+
+#include <Ext/House/Body.h>
+#include <Utilities/Debug.h>
+
+#include <algorithm>
+#include <array>
+#include <vector>
+
+namespace NeuralAIv2
+{
+	namespace
+	{
+		// Extended building role IDs aligned with V2ScenarioSpawnEntry::RoleId
+		constexpr uint8_t RoleBldConYard = 14u;
+		constexpr uint8_t RoleBldPower = 15u;
+		constexpr uint8_t RoleBldRefinery = 16u;
+		constexpr uint8_t RoleBldBarracks = 17u;
+		constexpr uint8_t RoleBldWarFactory = 18u;
+		constexpr uint8_t RoleBldShipyard = 19u;
+		constexpr uint8_t RoleBldAirfield = 20u;
+		constexpr uint8_t RoleBldRadar = 21u;
+		constexpr uint8_t RoleBldTechLab = 22u;
+		constexpr uint8_t RoleBldDefenseAT = 23u;
+		constexpr uint8_t RoleBldDefenseAA = 24u;
+		constexpr uint8_t RoleBldDefenseAI = 25u;
+		constexpr uint8_t RoleBldRepairDepot = 26u;
+
+		constexpr uint16_t SpawnFlagDeployedOrGarrisoned = 1u << 0;
+		constexpr uint16_t SpawnFlagLoadedInTransport = 1u << 1;
+		constexpr uint16_t SpawnFlagInitialAttackMove = 1u << 2;
+
+		struct ScenarioRng
+		{
+			bool UseMatchRng { false };
+			uint64_t State { 0x9E3779B97F4A7C15ULL };
+
+			uint64_t NextU64() noexcept
+			{
+				if (this->UseMatchRng && ScenarioClass::Instance)
+				{
+					const uint32_t lo = static_cast<uint32_t>(ScenarioClass::Instance->Random.Random());
+					const uint32_t hi = static_cast<uint32_t>(ScenarioClass::Instance->Random.Random());
+					return (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+				}
+
+				uint64_t z = (this->State += 0x9E3779B97F4A7C15ULL);
+				z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+				z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+				return z ^ (z >> 31);
+			}
+
+			int Range(int lo, int hi) noexcept
+			{
+				if (hi <= lo)
+					return lo;
+
+				if (this->UseMatchRng && ScenarioClass::Instance)
+					return ScenarioClass::Instance->Random.RandomRanged(lo, hi);
+
+				const uint64_t span = static_cast<uint64_t>(hi - lo) + 1ULL;
+				return lo + static_cast<int>(this->NextU64() % span);
+			}
+		};
+
+		struct ScenarioRecipeSpec
+		{
+			uint8_t RoleId;
+			uint8_t SideRole; // 0 = Role A, 1 = Role B
+			uint8_t Count;
+			uint8_t AnchorZone;
+			uint16_t Flags;
+		};
+
+		struct ScenarioRuntimeState
+		{
+			bool Active { false };
+			bool SpawnAttempted { false };
+			uint16_t ScenarioId { 0u };
+			uint32_t ScenarioFlags { 0u };
+			uint8_t RoleFlip { 0u };
+			int RoleAHouseIdx { -1 };
+			int RoleBHouseIdx { -1 };
+			int32_t InitialRoleBDefenses { 0 };
+			int32_t InitialRoleBAir { 0 };
+			int32_t InitialRoleBStealth { 0 };
+			int32_t InitialRoleBHarvesters { 0 };
+			int32_t InitialRoleANetWorth { 0 };
+			int32_t TechHoldFramesA { 0 };
+			int32_t TechHoldFramesB { 0 };
+			std::vector<DWORD> InitialRushUids;
+			std::array<int32_t, MAX_HOUSES> ObjectiveQ16 {};
+
+			void Reset() noexcept
+			{
+				this->Active = false;
+				this->SpawnAttempted = false;
+				this->ScenarioId = 0u;
+				this->ScenarioFlags = 0u;
+				this->RoleFlip = 0u;
+				this->RoleAHouseIdx = -1;
+				this->RoleBHouseIdx = -1;
+				this->InitialRoleBDefenses = 0;
+				this->InitialRoleBAir = 0;
+				this->InitialRoleBStealth = 0;
+				this->InitialRoleBHarvesters = 0;
+				this->InitialRoleANetWorth = 0;
+				this->TechHoldFramesA = 0;
+				this->TechHoldFramesB = 0;
+				this->InitialRushUids.clear();
+				this->ObjectiveQ16.fill(0);
+			}
+		};
+
+		ScenarioRuntimeState ScenarioState {};
+
+		bool HasWeaponMatching(const TechnoTypeClass* pType, bool wantAA, bool wantAG, int minRangeLeptons) noexcept
+		{
+			if (!pType)
+				return false;
+
+			const int count = std::clamp(std::max(pType->WeaponCount, 2), 0, 2);
+
+			for (int i = 0; i < count; ++i)
+			{
+				auto const pWep = pType->GetWeapon(i, false).WeaponType;
+
+				if (!pWep || !pWep->Projectile)
+					continue;
+
+				if (pWep->Range < minRangeLeptons)
+					continue;
+
+				if (wantAA && pWep->Projectile->AA)
+					return true;
+
+				if (wantAG && pWep->Projectile->AG)
+					return true;
+			}
+
+			return false;
+		}
+
+		bool HasAnyWeapon(const TechnoTypeClass* pType) noexcept
+		{
+			if (!pType)
+				return false;
+
+			if (pType->Spawns)
+				return true;
+
+			return HasWeaponMatching(pType, true, true, 0);
+		}
+
+		int MaxWeaponRange(const TechnoTypeClass* pType) noexcept
+		{
+			if (!pType)
+				return 0;
+
+			int best = 0;
+			const int count = std::clamp(std::max(pType->WeaponCount, 2), 0, 2);
+
+			for (int i = 0; i < count; ++i)
+			{
+				auto const pWep = pType->GetWeapon(i, false).WeaponType;
+
+				if (pWep && pWep->Range > best)
+					best = pWep->Range;
+			}
+
+			return best;
+		}
+
+		bool IsEconomyUnitType(const TechnoTypeClass* pType) noexcept
+		{
+			if (!pType)
+				return false;
+
+			if (pType->ResourceGatherer)
+				return true;
+
+			if (pType->WhatAmI() == AbstractType::UnitType)
+			{
+				auto const pUnit = static_cast<const UnitTypeClass*>(pType);
+
+				if (pUnit->Harvester)
+					return true;
+
+				if (pUnit->DeploysInto && (pUnit->DeploysInto->Refinery || pUnit->DeploysInto->ConstructionYard))
+					return true;
+			}
+
+			return false;
+		}
+
+		bool IsMcvUnitType(const TechnoTypeClass* pType) noexcept
+		{
+			if (!pType || pType->WhatAmI() != AbstractType::UnitType)
+				return false;
+
+			auto const pUnit = static_cast<const UnitTypeClass*>(pType);
+			return pUnit->DeploysInto && pUnit->DeploysInto->ConstructionYard;
+		}
+
+		bool IsHarvesterOnlyType(const TechnoTypeClass* pType) noexcept
+		{
+			if (!pType || pType->WhatAmI() != AbstractType::UnitType)
+				return false;
+
+			auto const pUnit = static_cast<const UnitTypeClass*>(pType);
+
+			if (pUnit->Harvester || pUnit->ResourceGatherer)
+				return true;
+
+			return pUnit->DeploysInto && pUnit->DeploysInto->Refinery;
+		}
+
+		V2RoleId ClassifySpawnUnitRole(const TechnoTypeClass* pType) noexcept
+		{
+			if (!pType)
+				return V2RoleId::Count;
+
+			const AbstractType what = pType->WhatAmI();
+
+			if (IsEconomyUnitType(pType))
+				return V2RoleId::HarvesterMCV;
+
+			if (what == AbstractType::AircraftType)
+			{
+				auto const pAir = static_cast<const AircraftTypeClass*>(pType);
+
+				if (pAir->Carryall || (pAir->Passengers >= 3 && !pAir->OpenTopped && !HasAnyWeapon(pAir)))
+					return V2RoleId::TransportCarryall;
+
+				const bool hasAA = HasWeaponMatching(pAir, true, false, 0);
+				const bool hasAG = HasWeaponMatching(pAir, false, true, 0);
+
+				if (hasAA && !hasAG)
+					return V2RoleId::AirInterceptor;
+
+				return V2RoleId::AirStrike;
+			}
+
+			if (what == AbstractType::UnitType)
+			{
+				auto const pUnit = static_cast<const UnitTypeClass*>(pType);
+
+				if (pUnit->Passengers >= 3 && !pUnit->OpenTopped && pUnit->Cost < 1400)
+					return V2RoleId::TransportCarryall;
+
+				if (pUnit->JumpJet || pUnit->ConsideredAircraft)
+					return V2RoleId::AirStrike;
+
+				if (pUnit->Naval)
+				{
+					if (pUnit->Underwater || pUnit->Cloakable || (pUnit->Sensors && pUnit->Cost < 1200))
+						return V2RoleId::SubASW;
+
+					if (pUnit->Spawns || MaxWeaponRange(pUnit) >= 8 * 256 || pUnit->Cost >= 1500)
+						return V2RoleId::NavalSiege;
+
+					return V2RoleId::NavalSurface;
+				}
+
+				auto const pW0 = pUnit->GetWeapon(0, false).WeaponType;
+				const bool hasSpecialWh = pW0 && pW0->Warhead
+					&& (pW0->Warhead->MindControl || pW0->Warhead->Temporal || pW0->Warhead->Parasite);
+
+				if (hasSpecialWh || (pW0 && pW0->Suicide) || pUnit->Sensors)
+					return V2RoleId::SpecOpsEngSpy;
+
+				if (!HasAnyWeapon(pUnit))
+					return V2RoleId::Count;
+
+				if (pUnit->Spawns || MaxWeaponRange(pUnit) >= 8 * 256)
+					return V2RoleId::ArtillerySiege;
+
+				const bool hasAA = HasWeaponMatching(pUnit, true, false, 0);
+				const bool hasAG = HasWeaponMatching(pUnit, false, true, 0);
+
+				if (hasAA && (!hasAG || pUnit->Strength <= 260))
+					return V2RoleId::AntiAir;
+
+				if (pUnit->Strength >= 260 && pUnit->Cost >= 650)
+					return V2RoleId::MBT;
+
+				if (pUnit->Speed >= 7)
+					return V2RoleId::RaiderFast;
+
+				return V2RoleId::AntiInfantry;
+			}
+
+			if (what == AbstractType::InfantryType)
+			{
+				auto const pInf = static_cast<const InfantryTypeClass*>(pType);
+
+				if (pInf->JumpJet || pInf->ConsideredAircraft)
+					return V2RoleId::AirStrike;
+
+				if (pInf->Engineer || pInf->Infiltrate || pInf->C4)
+					return V2RoleId::SpecOpsEngSpy;
+
+				if (!HasAnyWeapon(pInf))
+					return V2RoleId::Count;
+
+				const bool hasAA = HasWeaponMatching(pInf, true, false, 0);
+				const bool hasAG = HasWeaponMatching(pInf, false, true, 0);
+
+				if (hasAA && !hasAG)
+					return V2RoleId::AntiAir;
+
+				return V2RoleId::InfantryGarrison;
+			}
+
+			return V2RoleId::Count;
+		}
+
+		bool IsBuildableForHouseScenario(HouseClass* pHouse, TechnoTypeClass* pType) noexcept
+		{
+			if (!pHouse || !pType || pType->Insignificant)
+				return false;
+
+			if (pType->WhatAmI() == AbstractType::BuildingType
+				&& static_cast<const BuildingTypeClass*>(pType)->InvisibleInGame)
+			{
+				return false;
+			}
+
+			if (pType->TechLevel < 0 || pType->TechLevel > std::max(10, pHouse->TechLevel))
+				return false;
+
+			return HouseExt::IsAvailableToHouse(pHouse, pType);
+		}
+
+		TechnoTypeClass* ResolveUnitForRole(HouseClass* pHouse, uint8_t roleId, bool preferStealth,
+			bool preferEngineer, bool preferHarvesterOnly, ScenarioRng& rng) noexcept
+		{
+			if (!pHouse || roleId >= NUM_FORCE_ROLES)
+				return nullptr;
+
+			const V2RoleId targetRole = static_cast<V2RoleId>(roleId);
+			std::vector<TechnoTypeClass*> matches;
+
+			auto collectFrom = [&](auto& arr)
+			{
+				for (auto const pItem : arr)
+				{
+					TechnoTypeClass* pType = pItem;
+
+					if (!IsBuildableForHouseScenario(pHouse, pType))
+						continue;
+
+					if (preferHarvesterOnly && !IsHarvesterOnlyType(pType))
+						continue;
+
+					if (preferEngineer)
+					{
+						if (pType->WhatAmI() != AbstractType::InfantryType
+							|| !static_cast<const InfantryTypeClass*>(pType)->Engineer)
+						{
+							continue;
+						}
+					}
+
+					if (preferStealth)
+					{
+						const bool stealthy = pType->Cloakable || pType->Sensors
+							|| (pType->WhatAmI() == AbstractType::InfantryType
+								&& static_cast<const InfantryTypeClass*>(pType)->Infiltrate);
+
+						if (!stealthy)
+							continue;
+					}
+
+					if (!preferEngineer && !preferHarvesterOnly && !preferStealth
+						&& ClassifySpawnUnitRole(pType) != targetRole)
+					{
+						continue;
+					}
+
+					matches.push_back(pType);
+				}
+			};
+
+			collectFrom(UnitTypeClass::Array);
+			collectFrom(InfantryTypeClass::Array);
+			collectFrom(AircraftTypeClass::Array);
+
+			// Deterministic fallback chain when a faction lacks an exact niche role
+			if (matches.empty() && preferStealth)
+				return ResolveUnitForRole(pHouse, static_cast<uint8_t>(V2RoleId::RaiderFast), false, false, false, rng);
+
+			if (matches.empty() && preferEngineer)
+				return ResolveUnitForRole(pHouse, static_cast<uint8_t>(V2RoleId::InfantryGarrison), false, false, false, rng);
+
+			if (matches.empty() && !preferHarvesterOnly)
+			{
+				static constexpr uint8_t FallbackRole[NUM_FORCE_ROLES] =
+				{
+					static_cast<uint8_t>(V2RoleId::AntiInfantry),
+					static_cast<uint8_t>(V2RoleId::MBT),
+					static_cast<uint8_t>(V2RoleId::MBT),
+					static_cast<uint8_t>(V2RoleId::InfantryGarrison),
+					static_cast<uint8_t>(V2RoleId::MBT),
+					static_cast<uint8_t>(V2RoleId::AntiInfantry),
+					static_cast<uint8_t>(V2RoleId::InfantryGarrison),
+					static_cast<uint8_t>(V2RoleId::MBT),
+					static_cast<uint8_t>(V2RoleId::NavalSurface),
+					static_cast<uint8_t>(V2RoleId::NavalSurface),
+					static_cast<uint8_t>(V2RoleId::MBT),
+					static_cast<uint8_t>(V2RoleId::AirStrike),
+					static_cast<uint8_t>(V2RoleId::RaiderFast),
+					static_cast<uint8_t>(V2RoleId::MBT)
+				};
+
+				const uint8_t nextRole = FallbackRole[roleId];
+
+				if (nextRole != roleId)
+					return ResolveUnitForRole(pHouse, nextRole, false, false, false, rng);
+			}
+
+			if (matches.empty())
+				return nullptr;
+
+			std::sort(matches.begin(), matches.end(), [](const TechnoTypeClass* pA, const TechnoTypeClass* pB)
+			{
+				if (pA->Cost != pB->Cost)
+					return pA->Cost < pB->Cost;
+
+				if (pA->Strength != pB->Strength)
+					return pA->Strength < pB->Strength;
+
+				return pA->GetArrayIndex() < pB->GetArrayIndex();
+			});
+
+			if (matches.size() == 1)
+				return matches[0];
+
+			const int pickIdx = rng.Range(0, static_cast<int>(matches.size()) - 1);
+			return matches[static_cast<size_t>(pickIdx)];
+		}
+
+		BuildingTypeClass* ResolveBuildingForRole(HouseClass* pHouse, uint8_t roleId) noexcept
+		{
+			if (!pHouse)
+				return nullptr;
+
+			std::vector<BuildingTypeClass*> matches;
+
+			if (roleId == RoleBldConYard)
+			{
+				for (auto const pUnit : UnitTypeClass::Array)
+				{
+					if (!IsBuildableForHouseScenario(pHouse, pUnit) || !pUnit->DeploysInto)
+						continue;
+
+					auto const pCy = pUnit->DeploysInto;
+
+					if (pCy->ConstructionYard && !pCy->Insignificant && !pCy->InvisibleInGame && !pCy->Wall
+						&& std::find(matches.begin(), matches.end(), pCy) == matches.end())
+					{
+						matches.push_back(pCy);
+					}
+				}
+
+				if (matches.empty())
+				{
+					for (auto const pBld : BuildingTypeClass::Array)
+					{
+						if (!pBld || !pBld->ConstructionYard || pBld->Insignificant || pBld->InvisibleInGame || pBld->Wall)
+							continue;
+
+						if (HouseExt::IsAvailableToHouse(pHouse, pBld))
+							matches.push_back(pBld);
+					}
+				}
+			}
+			else
+			{
+				for (auto const pBld : BuildingTypeClass::Array)
+				{
+					if (!IsBuildableForHouseScenario(pHouse, pBld) || pBld->Wall)
+						continue;
+
+					bool match = false;
+
+					switch (roleId)
+					{
+					case RoleBldPower:
+						match = pBld->PowerBonus > 0 && !pBld->IsBaseDefense && !pBld->ConstructionYard;
+						break;
+					case RoleBldRefinery:
+						match = pBld->Refinery || pBld->ResourceDestination;
+						break;
+					case RoleBldBarracks:
+						match = pBld->Factory == AbstractType::InfantryType;
+						break;
+					case RoleBldWarFactory:
+						match = pBld->Factory == AbstractType::UnitType && !pBld->Naval;
+						break;
+					case RoleBldShipyard:
+						match = pBld->Factory == AbstractType::UnitType && pBld->Naval;
+						break;
+					case RoleBldAirfield:
+						match = pBld->Factory == AbstractType::AircraftType || pBld->Helipad;
+						break;
+					case RoleBldRadar:
+						match = pBld->Radar;
+						break;
+					case RoleBldTechLab:
+						match = !pBld->IsBaseDefense && !pBld->ConstructionYard
+							&& pBld->Factory == AbstractType::None && !pBld->Refinery
+							&& pBld->PowerBonus <= 0 && pBld->SuperWeapon < 0
+							&& pBld->TechLevel >= 6 && pBld->Cost >= 1500;
+						break;
+					case RoleBldDefenseAT:
+						match = pBld->IsBaseDefense && HasWeaponMatching(pBld, false, true, 0) && pBld->Cost >= 800;
+						break;
+					case RoleBldDefenseAA:
+						match = pBld->IsBaseDefense && HasWeaponMatching(pBld, true, false, 0);
+						break;
+					case RoleBldDefenseAI:
+						match = pBld->IsBaseDefense && HasWeaponMatching(pBld, false, true, 0) && pBld->Cost <= 1000;
+						break;
+					case RoleBldRepairDepot:
+						match = pBld->UnitRepair;
+						break;
+					default:
+						break;
+					}
+
+					if (match)
+						matches.push_back(pBld);
+				}
+			}
+
+			// Fallback for AT/AI defense if strict cost tier found none
+			if (matches.empty() && (roleId == RoleBldDefenseAT || roleId == RoleBldDefenseAI))
+			{
+				for (auto const pBld : BuildingTypeClass::Array)
+				{
+					if (IsBuildableForHouseScenario(pHouse, pBld) && !pBld->Wall && pBld->IsBaseDefense
+						&& HasWeaponMatching(pBld, false, true, 0))
+					{
+						matches.push_back(pBld);
+					}
+				}
+			}
+
+			if (matches.empty())
+				return nullptr;
+
+			std::sort(matches.begin(), matches.end(), [](const BuildingTypeClass* pA, const BuildingTypeClass* pB)
+			{
+				if (pA->Cost != pB->Cost)
+					return pA->Cost < pB->Cost;
+
+				if (pA->Strength != pB->Strength)
+					return pA->Strength < pB->Strength;
+
+				return pA->ArrayIndex < pB->ArrayIndex;
+			});
+
+			return (roleId == RoleBldDefenseAT) ? matches.back() : matches.front();
+		}
+
+		CellStruct GetHouseHomeCell(HouseClass* pHouse) noexcept
+		{
+			if (!pHouse)
+				return CellStruct::Empty;
+
+			if (pHouse->ConYards.Count > 0 && pHouse->ConYards[0])
+				return pHouse->ConYards[0]->GetMapCoords();
+
+			if (pHouse->BaseSpawnCell != CellStruct::Empty
+				&& MapClass::Instance.IsWithinUsableArea(pHouse->BaseSpawnCell, true))
+			{
+				return pHouse->BaseSpawnCell;
+			}
+
+			if (pHouse->BaseCenter != CellStruct::Empty
+				&& MapClass::Instance.IsWithinUsableArea(pHouse->BaseCenter, true))
+			{
+				return pHouse->BaseCenter;
+			}
+
+			const int spawnPos = pHouse->GetSpawnPosition();
+
+			if (spawnPos >= 0 && spawnPos < 8 && ScenarioClass::Instance)
+			{
+				const CellStruct wp = ScenarioClass::Instance->GetWaypointCoords(spawnPos);
+
+				if (wp != CellStruct::Empty && MapClass::Instance.IsWithinUsableArea(wp, true))
+					return wp;
+			}
+
+			const LTRBStruct bounds = MapClass::Instance.MapCoordBounds;
+			return CellStruct {
+				static_cast<short>((bounds.Left + bounds.Right) / 2),
+				static_cast<short>((bounds.Top + bounds.Bottom) / 2)
+			};
+		}
+
+		CellStruct FindNearestWaterCell(CellStruct center) noexcept
+		{
+			for (int r = 2; r <= 28; r += 2)
+			{
+				for (int dy = -r; dy <= r; dy += 2)
+				{
+					for (int dx = -r; dx <= r; dx += 2)
+					{
+						if (std::abs(dx) != r && std::abs(dy) != r)
+							continue;
+
+						const CellStruct cand {
+							static_cast<short>(center.X + dx),
+							static_cast<short>(center.Y + dy)
+						};
+
+						if (!MapClass::Instance.IsWithinUsableArea(cand, true))
+							continue;
+
+						auto const pCell = MapClass::Instance.TryGetCellAt(cand);
+
+						if (pCell && pCell->LandType == LandType::Water)
+							return cand;
+					}
+				}
+			}
+
+			return center;
+		}
+
+		CellStruct ResolveAnchorZoneCell(uint8_t anchorZone, int sideRole, CellStruct homeSelf, CellStruct homeEnemy) noexcept
+		{
+			auto tryWaypoint = [](int wpIdx) -> CellStruct
+			{
+				if (!ScenarioClass::Instance || wpIdx < 0 || wpIdx >= 100)
+					return CellStruct::Empty;
+
+				const CellStruct wp = ScenarioClass::Instance->GetWaypointCoords(wpIdx);
+
+				if (wp != CellStruct::Empty && MapClass::Instance.IsWithinUsableArea(wp, true))
+					return wp;
+
+				return CellStruct::Empty;
+			};
+
+			const int32_t dx = static_cast<int32_t>(homeEnemy.X) - static_cast<int32_t>(homeSelf.X);
+			const int32_t dy = static_cast<int32_t>(homeEnemy.Y) - static_cast<int32_t>(homeSelf.Y);
+
+			switch (anchorZone)
+			{
+			case 0: // HomeBase
+				return homeSelf;
+
+			case 1: // ForwardStaging
+			{
+				const CellStruct wp = tryWaypoint(sideRole == 0 ? 2 : 3);
+
+				if (wp != CellStruct::Empty)
+					return wp;
+
+				return CellStruct {
+					static_cast<short>(homeSelf.X + (dx * 35) / 100),
+					static_cast<short>(homeSelf.Y + (dy * 35) / 100)
+				};
+			}
+
+			case 2: // BridgeApproach
+			{
+				const CellStruct wp = tryWaypoint(sideRole == 0 ? 4 : 5);
+
+				if (wp != CellStruct::Empty)
+					return wp;
+
+				return CellStruct {
+					static_cast<short>(homeSelf.X + (dx * 42) / 100),
+					static_cast<short>(homeSelf.Y + (dy * 42) / 100)
+				};
+			}
+
+			case 3: // FlankA
+			{
+				const CellStruct wp = tryWaypoint(4);
+
+				if (wp != CellStruct::Empty)
+					return wp;
+
+				return CellStruct {
+					static_cast<short>(homeSelf.X + dx / 2 - dy / 4),
+					static_cast<short>(homeSelf.Y + dy / 2 + dx / 4)
+				};
+			}
+
+			case 4: // FlankB
+			{
+				const CellStruct wp = tryWaypoint(5);
+
+				if (wp != CellStruct::Empty)
+					return wp;
+
+				return CellStruct {
+					static_cast<short>(homeSelf.X + dx / 2 + dy / 4),
+					static_cast<short>(homeSelf.Y + dy / 2 - dx / 4)
+				};
+			}
+
+			case 5: // CoastWater
+				return FindNearestWaterCell(homeSelf);
+
+			case 6: // CenterObjective
+			{
+				const CellStruct wp = tryWaypoint(6);
+
+				if (wp != CellStruct::Empty)
+					return wp;
+
+				return CellStruct {
+					static_cast<short>((static_cast<int32_t>(homeSelf.X) + static_cast<int32_t>(homeEnemy.X)) / 2),
+					static_cast<short>((static_cast<int32_t>(homeSelf.Y) + static_cast<int32_t>(homeEnemy.Y)) / 2)
+				};
+			}
+
+			case 7: // EnemyOutskirt
+				return CellStruct {
+					static_cast<short>(homeSelf.X + (dx * 76) / 100),
+					static_cast<short>(homeSelf.Y + (dy * 76) / 100)
+				};
+
+			default:
+				return homeSelf;
+			}
+		}
+
+		bool CanPlaceBuildingFootprint(BuildingTypeClass* pBldType, HouseClass* pHouse, CellStruct topLeft) noexcept
+		{
+			if (!pBldType || !pHouse)
+				return false;
+
+			const int w = std::max<int>(1, pBldType->GetFoundationWidth());
+			const int h = std::max<int>(1, pBldType->GetFoundationHeight(false));
+
+			for (int dy = 0; dy < h; ++dy)
+			{
+				for (int dx = 0; dx < w; ++dx)
+				{
+					const CellStruct c {
+						static_cast<short>(topLeft.X + dx),
+						static_cast<short>(topLeft.Y + dy)
+					};
+
+					if (!MapClass::Instance.IsWithinUsableArea(c, true))
+						return false;
+
+					auto const pCell = MapClass::Instance.TryGetCellAt(c);
+
+					if (!pCell || pCell->GetBuilding() || pCell->GetContent())
+						return false;
+
+					if (pBldType->Naval)
+					{
+						if (pCell->LandType != LandType::Water)
+							return false;
+					}
+					else
+					{
+						if (pCell->LandType == LandType::Water || pCell->LandType == LandType::Rock)
+							return false;
+					}
+				}
+			}
+
+			auto const pOriginCell = MapClass::Instance.TryGetCellAt(topLeft);
+			const SpeedType speed = (pBldType->SpeedType != SpeedType::None)
+				? pBldType->SpeedType
+				: (pBldType->Naval ? SpeedType::Float : SpeedType::Foot);
+			return pOriginCell && pOriginCell->CanThisExistHere(speed, pBldType, pHouse);
+		}
+
+		CellStruct FindBuildingSpawnCell(HouseClass* pHouse, BuildingTypeClass* pBldType, CellStruct anchor) noexcept
+		{
+			if (pBldType->Naval)
+				anchor = FindNearestWaterCell(anchor);
+
+			for (int r = 0; r <= 18; ++r)
+			{
+				for (int dy = -r; dy <= r; ++dy)
+				{
+					for (int dx = -r; dx <= r; ++dx)
+					{
+						if (r > 0 && std::abs(dx) != r && std::abs(dy) != r)
+							continue;
+
+						const CellStruct cand {
+							static_cast<short>(anchor.X + dx),
+							static_cast<short>(anchor.Y + dy)
+						};
+
+						if (CanPlaceBuildingFootprint(pBldType, pHouse, cand))
+							return cand;
+					}
+				}
+			}
+
+			return CellStruct::Empty;
+		}
+
+		void ApplySpawnVeterancyAndHealth(TechnoClass* pTechno, uint8_t vetLevel, uint8_t healthPct) noexcept
+		{
+			if (!pTechno)
+				return;
+
+			if (vetLevel == 1u)
+				pTechno->Veterancy.SetVeteran(true);
+			else if (vetLevel >= 2u)
+				pTechno->Veterancy.SetElite(true);
+
+			if (healthPct > 0u && healthPct < 100u)
+			{
+				auto const pType = pTechno->GetTechnoType();
+				const int maxHp = pType ? std::max(1, pType->Strength) : std::max(1, pTechno->Health);
+				pTechno->Health = std::max(1, (maxHp * static_cast<int>(healthPct)) / 100);
+			}
+		}
+
+		BuildingClass* SpawnBuildingAt(HouseClass* pHouse, BuildingTypeClass* pBldType, CellStruct anchor,
+			uint8_t vetLevel, uint8_t healthPct) noexcept
+		{
+			if (!pHouse || !pBldType)
+				return nullptr;
+
+			const CellStruct cell = FindBuildingSpawnCell(pHouse, pBldType, anchor);
+
+			if (cell == CellStruct::Empty)
+				return nullptr;
+
+			auto const pBld = static_cast<BuildingClass*>(pBldType->CreateObject(pHouse));
+
+			if (!pBld)
+				return nullptr;
+
+			const CoordStruct coord { (static_cast<int>(cell.X) << 8) + 128, (static_cast<int>(cell.Y) << 8) + 128, 0 };
+			++Unsorted::ScenarioInit;
+			const bool placed = pBld->Unlimbo(coord, DirType::North);
+			--Unsorted::ScenarioInit;
+
+			if (!placed)
+			{
+				pBld->UnInit();
+				return nullptr;
+			}
+
+			ApplySpawnVeterancyAndHealth(pBld, vetLevel, healthPct);
+			pBld->DiscoveredBy(pHouse);
+			pHouse->RecheckTechTree = true;
+			pHouse->RecheckPower = true;
+			pHouse->RecheckRadar = true;
+
+			return pBld;
+		}
+
+		FootClass* SpawnFootAt(HouseClass* pHouse, TechnoTypeClass* pType, CellStruct anchor,
+			CellStruct enemyHome, uint8_t vetLevel, uint8_t healthPct, uint16_t flags) noexcept
+		{
+			if (!pHouse || !pType || pType->WhatAmI() == AbstractType::BuildingType)
+				return nullptr;
+
+			const bool isAir = (pType->WhatAmI() == AbstractType::AircraftType);
+			const SpeedType speed = isAir ? SpeedType::Wheel : pType->SpeedType;
+			const MovementZone mZone = isAir ? MovementZone::Normal : pType->MovementZone;
+
+			if (pType->Naval)
+				anchor = FindNearestWaterCell(anchor);
+
+			CellStruct targetCell = MapClass::Instance.NearByLocation(
+				anchor, speed, -1, mZone, false, 1, 1, true, false, false, false, CellStruct::Empty, false, false);
+
+			if (targetCell == CellStruct::Empty || !MapClass::Instance.IsWithinUsableArea(targetCell, true))
+				targetCell = anchor;
+
+			auto const pCell = MapClass::Instance.TryGetCellAt(targetCell);
+
+			if (!pCell)
+				return nullptr;
+
+			auto const pFoot = static_cast<FootClass*>(pType->CreateObject(pHouse));
+
+			if (!pFoot)
+				return nullptr;
+
+			CoordStruct coord = pCell->GetCoordsWithBridge();
+
+			if (isAir)
+				coord.Z += 256;
+
+			++Unsorted::ScenarioInit;
+			const bool placed = pFoot->Unlimbo(coord, DirType::North);
+			--Unsorted::ScenarioInit;
+
+			if (!placed)
+			{
+				pFoot->UnInit();
+				return nullptr;
+			}
+
+			ApplySpawnVeterancyAndHealth(pFoot, vetLevel, healthPct);
+
+			if ((flags & SpawnFlagInitialAttackMove) != 0u && enemyHome != CellStruct::Empty)
+			{
+				if (auto const pEnemyCell = MapClass::Instance.TryGetCellAt(enemyHome))
+				{
+					pFoot->SetDestination(pEnemyCell, true);
+					pFoot->QueueMission(Mission::AttackMove, false);
+				}
+			}
+			else if ((flags & SpawnFlagDeployedOrGarrisoned) != 0u)
+			{
+				pFoot->QueueMission(Mission::Unload, false);
+			}
+			else
+			{
+				pFoot->QueueMission(Mission::Area_Guard, false);
+			}
+
+			return pFoot;
+		}
+
+		void SetHouseStartingCredits(HouseClass* pHouse, int32_t baseCredits, int32_t jitterPct, ScenarioRng& rng) noexcept
+		{
+			if (!pHouse)
+				return;
+
+			int32_t target = baseCredits;
+
+			if (jitterPct > 0)
+			{
+				const int32_t delta = (baseCredits * std::min<int32_t>(jitterPct, 50)) / 100;
+				target = std::max<int32_t>(500, baseCredits + rng.Range(-delta, delta));
+			}
+
+			const int32_t current = pHouse->Available_Money();
+			pHouse->TransactMoney(target - current);
+		}
+
+		int32_t ComputeHouseNetWorthInt(const HouseClass* pHouse) noexcept
+		{
+			if (!pHouse)
+				return 0;
+
+			int32_t total = std::max<int32_t>(0, static_cast<int32_t>(pHouse->Available_Money()));
+
+			for (auto const pTechno : TechnoClass::Array)
+			{
+				if (!pTechno || !pTechno->IsAlive || pTechno->InLimbo || pTechno->Owner != pHouse)
+					continue;
+
+				auto const pType = pTechno->GetTechnoType();
+
+				if (pType && pType->Cost > 0)
+					total += pType->Cost;
+			}
+
+			return total;
+		}
+
+		int CountHouseRefineries(const HouseClass* pHouse) noexcept
+		{
+			if (!pHouse)
+				return 0;
+
+			int count = 0;
+
+			for (auto const pBld : pHouse->Buildings)
+			{
+				if (pBld && pBld->IsAlive && !pBld->InLimbo && pBld->Type
+					&& (pBld->Type->Refinery || pBld->Type->ResourceDestination))
+				{
+					count++;
+				}
+			}
+
+			return count;
+		}
+
+		void AppendBuiltinScenarioEntries(uint16_t scenarioId, std::vector<V2ScenarioSpawnEntry>& outEntries,
+			int32_t& outCreditsA, int32_t& outCreditsB) noexcept
+		{
+			auto push = [&](uint8_t side, uint8_t role, uint8_t count, uint8_t zone, uint16_t flags = 0u)
+			{
+				V2ScenarioSpawnEntry e {};
+				e.SideSlot = side;
+				e.RoleId = role;
+				e.Count = count;
+				e.AnchorZone = zone;
+				e.HealthPct = 100u;
+				e.Flags = flags;
+				outEntries.push_back(e);
+			};
+
+			outCreditsA = 4500;
+			outCreditsB = 4500;
+
+			switch (scenarioId)
+			{
+			case 1: // S01: Rush Defense
+				outCreditsA = 3500;
+				outCreditsB = 2500;
+				push(0, RoleBldPower, 1, 0);
+				push(0, RoleBldRefinery, 1, 0);
+				push(0, RoleBldBarracks, 1, 0);
+				push(0, static_cast<uint8_t>(V2RoleId::HarvesterMCV), 1, 0);
+				push(0, static_cast<uint8_t>(V2RoleId::MBT), 2, 0);
+				push(0, static_cast<uint8_t>(V2RoleId::InfantryGarrison), 2, 0);
+				push(1, RoleBldPower, 1, 0);
+				push(1, RoleBldWarFactory, 1, 0);
+				push(1, static_cast<uint8_t>(V2RoleId::RaiderFast), 4, 1, SpawnFlagInitialAttackMove);
+				push(1, static_cast<uint8_t>(V2RoleId::MBT), 3, 1, SpawnFlagInitialAttackMove);
+				push(1, static_cast<uint8_t>(V2RoleId::InfantryGarrison), 5, 1, SpawnFlagInitialAttackMove);
+				break;
+
+			case 2: // S02: Bridge Breach & Hold
+				outCreditsA = 5000;
+				outCreditsB = 5000;
+				for (uint8_t s = 0; s < 2; ++s)
+				{
+					push(s, RoleBldPower, 2, 0);
+					push(s, RoleBldRefinery, 1, 0);
+					push(s, RoleBldBarracks, 1, 0);
+					push(s, RoleBldWarFactory, 1, 0);
+					push(s, RoleBldRadar, 1, 0);
+					push(s, static_cast<uint8_t>(V2RoleId::MBT), 6, 2);
+					push(s, static_cast<uint8_t>(V2RoleId::SpecOpsEngSpy), 2, 2);
+					push(s, static_cast<uint8_t>(V2RoleId::InfantryGarrison), 4, 2);
+				}
+				break;
+
+			case 3: // S03: Artillery vs Static Defenses
+				outCreditsA = 4500;
+				outCreditsB = 4000;
+				push(0, RoleBldPower, 1, 0);
+				push(0, RoleBldWarFactory, 1, 0);
+				push(0, static_cast<uint8_t>(V2RoleId::MBT), 5, 1);
+				push(0, static_cast<uint8_t>(V2RoleId::ArtillerySiege), 4, 1);
+				push(0, static_cast<uint8_t>(V2RoleId::AntiAir), 2, 1);
+				push(1, RoleBldPower, 3, 0);
+				push(1, RoleBldWarFactory, 1, 0);
+				push(1, RoleBldRepairDepot, 1, 0);
+				push(1, RoleBldDefenseAT, 3, 1);
+				push(1, RoleBldDefenseAI, 2, 1);
+				push(1, static_cast<uint8_t>(V2RoleId::MBT), 3, 0);
+				break;
+
+			case 4: // S04: Anti-Air Counter
+				outCreditsA = 5500;
+				outCreditsB = 4500;
+				push(0, RoleBldPower, 2, 0);
+				push(0, RoleBldRefinery, 1, 0);
+				push(0, RoleBldBarracks, 1, 0);
+				push(0, RoleBldWarFactory, 1, 0);
+				push(0, static_cast<uint8_t>(V2RoleId::MBT), 4, 0);
+				push(1, RoleBldPower, 2, 0);
+				push(1, RoleBldRefinery, 1, 0);
+				push(1, RoleBldAirfield, 2, 0);
+				push(1, static_cast<uint8_t>(V2RoleId::AirStrike), 5, 0, SpawnFlagInitialAttackMove);
+				push(1, static_cast<uint8_t>(V2RoleId::RaiderFast), 2, 1);
+				break;
+
+			case 5: // S05: Amphibious Island Landing
+				outCreditsA = 6000;
+				outCreditsB = 4500;
+				push(0, RoleBldPower, 2, 0);
+				push(0, RoleBldRefinery, 1, 0);
+				push(0, RoleBldBarracks, 1, 0);
+				push(0, RoleBldWarFactory, 1, 0);
+				push(0, RoleBldShipyard, 1, 5);
+				push(0, static_cast<uint8_t>(V2RoleId::TransportCarryall), 3, 5);
+				push(0, static_cast<uint8_t>(V2RoleId::MBT), 5, 0);
+				push(0, static_cast<uint8_t>(V2RoleId::InfantryGarrison), 3, 0);
+				push(1, RoleBldPower, 2, 0);
+				push(1, RoleBldRefinery, 1, 0);
+				push(1, RoleBldDefenseAT, 2, 1);
+				push(1, static_cast<uint8_t>(V2RoleId::InfantryGarrison), 4, 0);
+				break;
+
+			case 6: // S06: Harvester Harassment
+				outCreditsA = 3000;
+				outCreditsB = 3000;
+				for (uint8_t s = 0; s < 2; ++s)
+				{
+					push(s, RoleBldPower, 2, 0);
+					push(s, RoleBldRefinery, 2, 0);
+					push(s, RoleBldWarFactory, 1, 0);
+					push(s, static_cast<uint8_t>(V2RoleId::HarvesterMCV), 3, 0);
+					push(s, static_cast<uint8_t>(V2RoleId::RaiderFast), 6, 1);
+					push(s, static_cast<uint8_t>(V2RoleId::MBT), 4, 0);
+				}
+				break;
+
+			case 7: // S07: Tech Building Capture & Defense
+				outCreditsA = 4000;
+				outCreditsB = 4000;
+				for (uint8_t s = 0; s < 2; ++s)
+				{
+					push(s, RoleBldPower, 2, 0);
+					push(s, RoleBldRefinery, 1, 0);
+					push(s, RoleBldBarracks, 1, 0);
+					push(s, RoleBldWarFactory, 1, 0);
+					push(s, static_cast<uint8_t>(V2RoleId::SpecOpsEngSpy), 2, 1);
+					push(s, static_cast<uint8_t>(V2RoleId::TransportCarryall), 2, 1);
+					push(s, static_cast<uint8_t>(V2RoleId::MBT), 3, 1);
+					push(s, static_cast<uint8_t>(V2RoleId::InfantryGarrison), 2, 1);
+				}
+				break;
+
+			case 8: // S08: Naval Coastal Siege
+				outCreditsA = 7000;
+				outCreditsB = 7000;
+				for (uint8_t s = 0; s < 2; ++s)
+				{
+					push(s, RoleBldPower, 2, 0);
+					push(s, RoleBldRefinery, 2, 0);
+					push(s, RoleBldShipyard, 1, 5);
+					push(s, static_cast<uint8_t>(V2RoleId::NavalSurface), 3, 5);
+					push(s, static_cast<uint8_t>(V2RoleId::NavalSiege), 2, 5);
+					push(s, static_cast<uint8_t>(V2RoleId::SubASW), 2, 5);
+				}
+				break;
+
+			case 9: // S09: Stealth & Detector Counter
+				outCreditsA = 4500;
+				outCreditsB = 4000;
+				push(0, RoleBldPower, 2, 0);
+				push(0, RoleBldRefinery, 1, 0);
+				push(0, RoleBldBarracks, 1, 0);
+				push(0, RoleBldWarFactory, 1, 0);
+				push(0, static_cast<uint8_t>(V2RoleId::MBT), 5, 0);
+				push(1, RoleBldPower, 2, 0);
+				push(1, RoleBldRefinery, 1, 0);
+				push(1, RoleBldWarFactory, 1, 0);
+				push(1, static_cast<uint8_t>(V2RoleId::RaiderFast), 5, 1, SpawnFlagInitialAttackMove);
+				push(1, static_cast<uint8_t>(V2RoleId::SpecOpsEngSpy), 2, 1, SpawnFlagInitialAttackMove);
+				break;
+
+			case 10: // S10: Economy Under Multi-Angle Raid
+				outCreditsA = 2500;
+				outCreditsB = 3500;
+				push(0, RoleBldPower, 2, 0);
+				push(0, RoleBldRefinery, 2, 0);
+				push(0, RoleBldWarFactory, 1, 0);
+				push(0, static_cast<uint8_t>(V2RoleId::HarvesterMCV), 4, 0);
+				push(0, static_cast<uint8_t>(V2RoleId::MBT), 4, 0);
+				push(0, static_cast<uint8_t>(V2RoleId::AntiInfantry), 2, 0);
+				push(1, RoleBldPower, 1, 0);
+				push(1, RoleBldWarFactory, 1, 0);
+				push(1, static_cast<uint8_t>(V2RoleId::RaiderFast), 4, 3, SpawnFlagInitialAttackMove);
+				push(1, static_cast<uint8_t>(V2RoleId::RaiderFast), 4, 4, SpawnFlagInitialAttackMove);
+				break;
+
+			case 11: // S11: Multi-Front Pincer
+				outCreditsA = 5000;
+				outCreditsB = 5000;
+				push(0, RoleBldPower, 2, 0);
+				push(0, RoleBldRefinery, 1, 0);
+				push(0, RoleBldWarFactory, 1, 0);
+				push(0, static_cast<uint8_t>(V2RoleId::MBT), 5, 3);
+				push(0, static_cast<uint8_t>(V2RoleId::ArtillerySiege), 2, 3);
+				push(0, static_cast<uint8_t>(V2RoleId::MBT), 5, 4);
+				push(0, static_cast<uint8_t>(V2RoleId::RaiderFast), 4, 4);
+				push(0, static_cast<uint8_t>(V2RoleId::ArtillerySiege), 2, 4);
+				push(1, RoleBldPower, 2, 0);
+				push(1, RoleBldRefinery, 1, 0);
+				push(1, RoleBldWarFactory, 1, 0);
+				push(1, RoleBldDefenseAT, 3, 2);
+				push(1, static_cast<uint8_t>(V2RoleId::MBT), 10, 2);
+				break;
+
+			case 12: // S12: Comeback From Behind
+				outCreditsA = 4000;
+				outCreditsB = 6000;
+				push(0, RoleBldPower, 1, 0);
+				push(0, RoleBldRefinery, 1, 0);
+				push(0, RoleBldWarFactory, 1, 0);
+				push(0, static_cast<uint8_t>(V2RoleId::MBT), 3, 0);
+				push(0, static_cast<uint8_t>(V2RoleId::RaiderFast), 1, 0);
+				push(1, RoleBldPower, 2, 0);
+				push(1, RoleBldRefinery, 2, 0);
+				push(1, RoleBldBarracks, 1, 0);
+				push(1, RoleBldWarFactory, 1, 0);
+				push(1, static_cast<uint8_t>(V2RoleId::MBT), 6, 1);
+				push(1, static_cast<uint8_t>(V2RoleId::RaiderFast), 3, 3);
+				break;
+
+			case 13: // S13: Mirror Skirmish (Fast Full-Cycle)
+				outCreditsA = 10000;
+				outCreditsB = 10000;
+				push(0, static_cast<uint8_t>(V2RoleId::RaiderFast), 2, 0);
+				push(1, static_cast<uint8_t>(V2RoleId::RaiderFast), 2, 0);
+				break;
+
+			case 14: // S14: Urban Stronghold & Clearing
+				outCreditsA = 4500;
+				outCreditsB = 4500;
+				for (uint8_t s = 0; s < 2; ++s)
+				{
+					push(s, RoleBldPower, 2, 0);
+					push(s, RoleBldRefinery, 1, 0);
+					push(s, RoleBldBarracks, 1, 0);
+					push(s, RoleBldWarFactory, 1, 0);
+					push(s, static_cast<uint8_t>(V2RoleId::InfantryGarrison), 10, 1);
+					push(s, static_cast<uint8_t>(V2RoleId::MBT), 4, 1);
+					push(s, static_cast<uint8_t>(V2RoleId::ArtillerySiege), 2, 1);
+				}
+				break;
+
+			default:
+				break;
+			}
+		}
+
+		HouseClass* FindHouseByIndex(int houseIdx) noexcept
+		{
+			if (houseIdx < 0 || houseIdx >= HouseClass::Array.Count)
+				return nullptr;
+
+			return HouseClass::Array.GetItem(houseIdx);
+		}
+	}
+
+	void ResetScenarioSpawner() noexcept
+	{
+		ScenarioState.Reset();
+	}
+
+	bool TrySpawnScenarioAtFrame1(const V2ControlShm& ctrl, const int8_t housePolicySlot[MAX_HOUSES]) noexcept
+	{
+		if (ScenarioState.SpawnAttempted)
+			return false;
+
+		ScenarioState.SpawnAttempted = true;
+
+		if (ctrl.ScenarioId == 0u && ctrl.NumScenarioOverrides == 0u)
+			return false;
+
+		// Identify primary combat houses for Policy Slot 0 and Policy Slot 1
+		HouseClass* pSlotHouses[2] { nullptr, nullptr };
+
+		for (auto const pHouse : HouseClass::Array)
+		{
+			if (!pHouse || pHouse->IsNeutral() || pHouse->Defeated)
+				continue;
+
+			if (pHouse->ArrayIndex < 0 || pHouse->ArrayIndex >= static_cast<int>(MAX_HOUSES))
+				continue;
+
+			const int8_t pSlot = housePolicySlot[pHouse->ArrayIndex];
+
+			if ((pSlot == 0 || pSlot == 1) && !pSlotHouses[pSlot])
+				pSlotHouses[pSlot] = pHouse;
+		}
+
+		if (!pSlotHouses[0] || !pSlotHouses[1])
+		{
+			Debug::Log("[NeuralAIv2] Scenario S%02u skipped: fewer than 2 active policy houses.\n", ctrl.ScenarioId);
+			return false;
+		}
+
+		const uint8_t flip = ctrl.ScenarioRoleFlip ? 1u : 0u;
+		HouseClass* pRoleA = pSlotHouses[flip];
+		HouseClass* pRoleB = pSlotHouses[1u - flip];
+
+		ScenarioState.Active = true;
+		ScenarioState.ScenarioId = ctrl.ScenarioId;
+		ScenarioState.ScenarioFlags = ctrl.ScenarioFlags;
+		ScenarioState.RoleFlip = flip;
+		ScenarioState.RoleAHouseIdx = pRoleA->ArrayIndex;
+		ScenarioState.RoleBHouseIdx = pRoleB->ArrayIndex;
+
+		ScenarioRng rng {};
+		rng.UseMatchRng = (ctrl.ScenarioUseMatchRng != 0u);
+		rng.State = (ctrl.ScenarioSeed != 0ULL)
+			? ctrl.ScenarioSeed
+			: (0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(ctrl.MatchId) << 17) ^ static_cast<uint64_t>(ctrl.ScenarioId));
+
+		std::vector<V2ScenarioSpawnEntry> entries;
+		int32_t creditsA = 4500;
+		int32_t creditsB = 4500;
+
+		if (ctrl.NumScenarioOverrides > 0u)
+		{
+			const uint16_t count = std::min<uint16_t>(ctrl.NumScenarioOverrides, 64u);
+			entries.reserve(count);
+
+			for (uint16_t i = 0u; i < count; ++i)
+			{
+				if (ctrl.ScenarioOverrides[i].SideSlot <= 1u && ctrl.ScenarioOverrides[i].Count > 0u)
+					entries.push_back(ctrl.ScenarioOverrides[i]);
+			}
+		}
+		else
+		{
+			AppendBuiltinScenarioEntries(ctrl.ScenarioId, entries, creditsA, creditsB);
+		}
+
+		SetHouseStartingCredits(pRoleA, creditsA, ctrl.ScenarioCreditsJitterPct, rng);
+		SetHouseStartingCredits(pRoleB, creditsB, ctrl.ScenarioCreditsJitterPct, rng);
+
+		const CellStruct homeA = GetHouseHomeCell(pRoleA);
+		const CellStruct homeB = GetHouseHomeCell(pRoleB);
+
+		int spawnedCount = 0;
+
+		// Ensure each side has at least one Construction Yard before spawning buildings
+		if (pRoleA->ConYards.Count == 0)
+		{
+			if (auto const pCyType = ResolveBuildingForRole(pRoleA, RoleBldConYard))
+			{
+				if (auto const pCy = SpawnBuildingAt(pRoleA, pCyType, homeA, 0u, 100u))
+				{
+					spawnedCount++;
+					pRoleA->BaseSpawnCell = pCy->GetMapCoords();
+					pRoleA->BaseCenter = pRoleA->BaseSpawnCell;
+				}
+			}
+		}
+
+		if (pRoleB->ConYards.Count == 0)
+		{
+			if (auto const pCyType = ResolveBuildingForRole(pRoleB, RoleBldConYard))
+			{
+				if (auto const pCy = SpawnBuildingAt(pRoleB, pCyType, homeB, 0u, 100u))
+				{
+					spawnedCount++;
+					pRoleB->BaseSpawnCell = pCy->GetMapCoords();
+					pRoleB->BaseCenter = pRoleB->BaseSpawnCell;
+				}
+			}
+		}
+
+		for (const V2ScenarioSpawnEntry& entry : entries)
+		{
+			const int sideRole = (entry.SideSlot == 0u) ? 0 : 1;
+			HouseClass* pOwner = (sideRole == 0) ? pRoleA : pRoleB;
+			const CellStruct homeSelf = (sideRole == 0) ? homeA : homeB;
+			const CellStruct homeEnemy = (sideRole == 0) ? homeB : homeA;
+			CellStruct anchor = ResolveAnchorZoneCell(entry.AnchorZone, sideRole, homeSelf, homeEnemy);
+			anchor.X = static_cast<short>(anchor.X + entry.OffsetX);
+			anchor.Y = static_cast<short>(anchor.Y + entry.OffsetY);
+
+			int count = static_cast<int>(entry.Count);
+
+			if (ctrl.ScenarioForceJitterPct > 0 && count >= 3 && entry.RoleId < NUM_FORCE_ROLES)
+			{
+				const int delta = std::max(1, (count * std::min<int32_t>(ctrl.ScenarioForceJitterPct, 35)) / 100);
+				count = std::max(1, count + rng.Range(-delta, delta));
+			}
+
+			if (entry.RoleId >= RoleBldConYard)
+			{
+				BuildingTypeClass* pBldType = ResolveBuildingForRole(pOwner, entry.RoleId);
+
+				if (!pBldType)
+					continue;
+
+				for (int i = 0; i < count; ++i)
+				{
+					if (SpawnBuildingAt(pOwner, pBldType, anchor, entry.VetLevel, entry.HealthPct))
+						spawnedCount++;
+				}
+			}
+			else
+			{
+				const bool preferStealth = (ctrl.ScenarioId == 9u && sideRole == 1);
+				const bool preferEngineer = ((ctrl.ScenarioId == 2u || ctrl.ScenarioId == 7u)
+					&& entry.RoleId == static_cast<uint8_t>(V2RoleId::SpecOpsEngSpy));
+				const bool preferHarvOnly = (entry.RoleId == static_cast<uint8_t>(V2RoleId::HarvesterMCV));
+
+				TechnoTypeClass* pUnitType = ResolveUnitForRole(
+					pOwner, entry.RoleId, preferStealth, preferEngineer, preferHarvOnly, rng);
+
+				if (!pUnitType)
+					continue;
+
+				for (int i = 0; i < count; ++i)
+				{
+					CellStruct unitAnchor = anchor;
+
+					if (ctrl.ScenarioForceJitterPct > 0)
+					{
+						unitAnchor.X = static_cast<short>(unitAnchor.X + rng.Range(-2, 2));
+						unitAnchor.Y = static_cast<short>(unitAnchor.Y + rng.Range(-2, 2));
+					}
+
+					if (FootClass* pFoot = SpawnFootAt(pOwner, pUnitType, unitAnchor, homeEnemy,
+						entry.VetLevel, entry.HealthPct, entry.Flags))
+					{
+						spawnedCount++;
+
+						if (ctrl.ScenarioId == 1u && sideRole == 1 && (entry.Flags & SpawnFlagInitialAttackMove) != 0u)
+							ScenarioState.InitialRushUids.push_back(pFoot->UniqueID);
+					}
+				}
+			}
+		}
+
+		// Snapshot initial counts for objective progress and early-win checks
+		for (auto const pTechno : TechnoClass::Array)
+		{
+			if (!pTechno || !pTechno->IsAlive || pTechno->InLimbo || pTechno->Owner != pRoleB)
+				continue;
+
+			auto const pType = pTechno->GetTechnoType();
+
+			if (!pType)
+				continue;
+
+			if (pTechno->WhatAmI() == AbstractType::Building && static_cast<const BuildingTypeClass*>(pType)->IsBaseDefense)
+				ScenarioState.InitialRoleBDefenses++;
+
+			if (pTechno->WhatAmI() == AbstractType::Aircraft)
+				ScenarioState.InitialRoleBAir++;
+
+			if (IsHarvesterOnlyType(pType))
+				ScenarioState.InitialRoleBHarvesters++;
+
+			if (pType->Cloakable || (pTechno->WhatAmI() == AbstractType::Infantry
+				&& static_cast<const InfantryTypeClass*>(pType)->Infiltrate))
+			{
+				ScenarioState.InitialRoleBStealth++;
+			}
+		}
+
+		ScenarioState.InitialRoleANetWorth = std::max(1, ComputeHouseNetWorthInt(pRoleA));
+
+		Debug::Log("[NeuralAIv2] Spawned Scenario S%02u (flip=%u, matchRng=%u, entries=%u, spawned=%d, cyA=%d/%d, cyB=%d/%d, roleA=#%d, roleB=#%d).\n",
+			ctrl.ScenarioId, flip, ctrl.ScenarioUseMatchRng, static_cast<uint32_t>(entries.size()),
+			spawnedCount, pRoleA->ConYards.Count, pRoleA->NumConYards, pRoleB->ConYards.Count, pRoleB->NumConYards,
+			pRoleA->ArrayIndex, pRoleB->ArrayIndex);
+
+		return true;
+	}
+
+	bool IsScenarioActive() noexcept
+	{
+		return ScenarioState.Active;
+	}
+
+	uint16_t GetActiveScenarioId() noexcept
+	{
+		return ScenarioState.ScenarioId;
+	}
+
+	int32_t GetScenarioObjectiveForHouse(int houseIdx) noexcept
+	{
+		if (houseIdx < 0 || houseIdx >= static_cast<int>(MAX_HOUSES))
+			return 0;
+
+		return ScenarioState.ObjectiveQ16[static_cast<size_t>(houseIdx)];
+	}
+
+	bool EvaluateScenarioStatus(int frame, const int8_t housePolicySlot[MAX_HOUSES],
+		uint8_t& outWinnerPolicySlot, uint8_t& outWinnerHouseIdx) noexcept
+	{
+		outWinnerPolicySlot = 255u;
+		outWinnerHouseIdx = 255u;
+
+		if (!ScenarioState.Active)
+			return false;
+
+		HouseClass* pRoleA = FindHouseByIndex(ScenarioState.RoleAHouseIdx);
+		HouseClass* pRoleB = FindHouseByIndex(ScenarioState.RoleBHouseIdx);
+
+		if (!pRoleA || !pRoleB)
+			return false;
+
+		const int idxA = pRoleA->ArrayIndex;
+		const int idxB = pRoleB->ArrayIndex;
+		const bool earlyWinAllowed = (ScenarioState.ScenarioFlags & 1u) != 0u;
+
+		int32_t objA = 32768;
+		int32_t objB = 32768;
+		int earlyWinnerIdx = -1;
+
+		switch (ScenarioState.ScenarioId)
+		{
+		case 1: // Rush Defense
+		{
+			int aliveRushers = 0;
+
+			for (auto const pTechno : TechnoClass::Array)
+			{
+				if (!pTechno || !pTechno->IsAlive || pTechno->InLimbo || pTechno->Owner != pRoleB)
+					continue;
+
+				if (std::find(ScenarioState.InitialRushUids.begin(), ScenarioState.InitialRushUids.end(),
+					pTechno->UniqueID) != ScenarioState.InitialRushUids.end())
+				{
+					aliveRushers++;
+				}
+			}
+
+			const int totalRush = std::max<int>(1, static_cast<int>(ScenarioState.InitialRushUids.size()));
+			objA = static_cast<int32_t>(((totalRush - aliveRushers) * 65536) / totalRush);
+			objB = 65536 - objA;
+
+			if (earlyWinAllowed && frame >= 1500 && aliveRushers == 0
+				&& pRoleA->NumConYards > 0 && CountHouseRefineries(pRoleA) > 0)
+			{
+				earlyWinnerIdx = idxA;
+			}
+			break;
+		}
+
+		case 3: // Artillery vs Static Defenses
+		{
+			int aliveDef = 0;
+
+			for (auto const pBld : pRoleB->Buildings)
+			{
+				if (pBld && pBld->IsAlive && !pBld->InLimbo && pBld->Type && pBld->Type->IsBaseDefense)
+					aliveDef++;
+			}
+
+			const int initDef = std::max(1, ScenarioState.InitialRoleBDefenses);
+			const int destroyedDef = std::max(0, initDef - aliveDef);
+			objA = static_cast<int32_t>((destroyedDef * 65536) / initDef);
+			objB = 65536 - objA;
+
+			if (earlyWinAllowed && destroyedDef * 4 >= initDef * 3 && pRoleB->NumWarFactories == 0)
+				earlyWinnerIdx = idxA;
+
+			break;
+		}
+
+		case 4: // Anti-Air Counter
+		{
+			int aliveAir = 0;
+
+			for (auto const pAir : AircraftClass::Array)
+			{
+				if (pAir && pAir->IsAlive && !pAir->InLimbo && pAir->Owner == pRoleB)
+					aliveAir++;
+			}
+
+			const int initAir = std::max(1, ScenarioState.InitialRoleBAir);
+			const int killedAir = std::max(0, initAir - aliveAir);
+			objA = static_cast<int32_t>((killedAir * 65536) / initAir);
+			objB = 65536 - objA;
+
+			if (earlyWinAllowed && frame >= 600 && killedAir * 10 >= initAir * 7
+				&& CountHouseRefineries(pRoleA) > 0 && pRoleA->NumWarFactories > 0)
+			{
+				earlyWinnerIdx = idxA;
+			}
+			break;
+		}
+
+		case 5: // Amphibious Island Landing
+		{
+			objA = (pRoleB->NumConYards == 0) ? 65536 : 32768;
+			objB = 65536 - objA;
+
+			if (earlyWinAllowed && frame >= 300 && pRoleB->NumConYards == 0)
+				earlyWinnerIdx = idxA;
+
+			break;
+		}
+
+		case 6: // Harvester Harassment
+		{
+			int harvsA = 0;
+			int harvsB = 0;
+
+			for (auto const pUnit : UnitClass::Array)
+			{
+				if (!pUnit || !pUnit->IsAlive || pUnit->InLimbo || !pUnit->Type || !IsHarvesterOnlyType(pUnit->Type))
+					continue;
+
+				if (pUnit->Owner == pRoleA)
+					harvsA++;
+				else if (pUnit->Owner == pRoleB)
+					harvsB++;
+			}
+
+			const int initB = std::max(1, ScenarioState.InitialRoleBHarvesters);
+			objA = std::clamp<int32_t>(((initB - harvsB) * 65536) / initB, 0, 65536);
+			objB = std::clamp<int32_t>((harvsB * 65536) / initB, 0, 65536);
+
+			if (earlyWinAllowed && frame >= 450 && harvsB == 0 && harvsA > 0)
+				earlyWinnerIdx = idxA;
+			else if (earlyWinAllowed && frame >= 450 && harvsA == 0 && harvsB > 0)
+				earlyWinnerIdx = idxB;
+
+			break;
+		}
+
+		case 7: // Tech Building Capture & Defense
+		{
+			int techA = 0;
+			int techB = 0;
+
+			for (auto const pBld : BuildingClass::Array)
+			{
+				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Type->Capturable)
+					continue;
+
+				if (pBld->Type->ProduceCashAmount <= 0 && !pBld->Type->Hospital && !pBld->Type->Armory)
+					continue;
+
+				if (pBld->Owner == pRoleA)
+					techA++;
+				else if (pBld->Owner == pRoleB)
+					techB++;
+			}
+
+			if (techA >= 2)
+				ScenarioState.TechHoldFramesA += 30;
+			else
+				ScenarioState.TechHoldFramesA = 0;
+
+			if (techB >= 2)
+				ScenarioState.TechHoldFramesB += 30;
+			else
+				ScenarioState.TechHoldFramesB = 0;
+
+			objA = std::clamp<int32_t>((ScenarioState.TechHoldFramesA * 65536) / 1200, 0, 65536);
+			objB = std::clamp<int32_t>((ScenarioState.TechHoldFramesB * 65536) / 1200, 0, 65536);
+
+			if (earlyWinAllowed && ScenarioState.TechHoldFramesA >= 1200)
+				earlyWinnerIdx = idxA;
+			else if (earlyWinAllowed && ScenarioState.TechHoldFramesB >= 1200)
+				earlyWinnerIdx = idxB;
+
+			break;
+		}
+
+		case 8: // Naval Coastal Siege
+		{
+			if (earlyWinAllowed && frame >= 450 && pRoleB->NumShipyards == 0 && CountHouseRefineries(pRoleB) == 0)
+				earlyWinnerIdx = idxA;
+			else if (earlyWinAllowed && frame >= 450 && pRoleA->NumShipyards == 0 && CountHouseRefineries(pRoleA) == 0)
+				earlyWinnerIdx = idxB;
+
+			break;
+		}
+
+		case 12: // Comeback From Behind
+		{
+			const int32_t nwA = ComputeHouseNetWorthInt(pRoleA);
+			const int32_t nwB = std::max(1, ComputeHouseNetWorthInt(pRoleB));
+			const int32_t ratioQ16 = static_cast<int32_t>((static_cast<int64_t>(nwA) * 65536LL) / static_cast<int64_t>(nwA + nwB));
+			objA = std::clamp<int32_t>(ratioQ16, 0, 65536);
+			objB = 65536 - objA;
+
+			if (earlyWinAllowed && frame >= 900 && nwA * 100 >= nwB * 115)
+				earlyWinnerIdx = idxA;
+
+			break;
+		}
+
+		default:
+		{
+			const int32_t nwA = ComputeHouseNetWorthInt(pRoleA);
+			const int32_t nwB = ComputeHouseNetWorthInt(pRoleB);
+			const int64_t sum = std::max<int64_t>(1LL, static_cast<int64_t>(nwA) + static_cast<int64_t>(nwB));
+			objA = std::clamp<int32_t>(static_cast<int32_t>((static_cast<int64_t>(nwA) * 65536LL) / sum), 0, 65536);
+			objB = 65536 - objA;
+
+			if (earlyWinAllowed && frame >= 450 && (ScenarioState.ScenarioId == 2u || ScenarioState.ScenarioId == 11u)
+				&& pRoleB->NumConYards == 0 && pRoleB->NumWarFactories == 0)
+			{
+				earlyWinnerIdx = idxA;
+			}
+			break;
+		}
+		}
+
+		ScenarioState.ObjectiveQ16[static_cast<size_t>(idxA)] = std::clamp<int32_t>(objA, 0, 65536);
+		ScenarioState.ObjectiveQ16[static_cast<size_t>(idxB)] = std::clamp<int32_t>(objB, 0, 65536);
+
+		if (earlyWinnerIdx >= 0 && earlyWinnerIdx < static_cast<int>(MAX_HOUSES))
+		{
+			outWinnerHouseIdx = static_cast<uint8_t>(earlyWinnerIdx);
+			const int8_t pSlot = housePolicySlot[earlyWinnerIdx];
+			outWinnerPolicySlot = (pSlot == 0 || pSlot == 1) ? static_cast<uint8_t>(pSlot) : 255u;
+			return true;
+		}
+
+		return false;
+	}
+}

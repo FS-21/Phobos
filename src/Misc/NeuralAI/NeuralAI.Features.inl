@@ -240,6 +240,25 @@ void NeuralAI::ExtractFogFilteredFeatures(HouseClass* pHouse, std::array<int8_t,
 			}
 			else if (isEnemyH && pSuper->IsPresent)
 			{
+				bool superKnown = pSuper->Type->ShowTimer;
+
+				if (!superKnown)
+				{
+					for (auto const pBld : BuildingClass::Array)
+					{
+						if (pBld && !pBld->InLimbo && pBld->IsAlive && pBld->Owner == pOtherHouse
+							&& pBld->Type && pBld->Type->HasSuperWeapon(pSuper->Type->ArrayIndex)
+							&& knownEnemyBuildingIds.count(pBld->UniqueID) > 0)
+						{
+							superKnown = true;
+							break;
+						}
+					}
+				}
+
+				if (!superKnown)
+					continue;
+
 				const int left = pSuper->RechargeTimer.GetTimeLeft();
 
 				if (pSuper->IsReady || (left > 0 && left <= 900))
@@ -390,33 +409,20 @@ void NeuralAI::ExtractFogFilteredFeatures(HouseClass* pHouse, std::array<int8_t,
 			continue;
 
 		const int ownerIdx = std::clamp(pOwner->ArrayIndex, 0, 7);
-		const bool spyInfiltrated = (pExt->NeuralAI_InfiltratedEnemyMask & (1 << ownerIdx)) != 0;
-
-		const bool cellVisibleToAI = IsCellVisibleToAI(pHouse, pCell) || spyInfiltrated;
+		const int ownerBit = (pOwner->ArrayIndex >= 0 && pOwner->ArrayIndex < 32) ? static_cast<int>(1u << pOwner->ArrayIndex) : 0;
+		const bool isBuilding = (pTechno->WhatAmI() == AbstractType::Building);
+		const bool cellKnown = IsCellKnownToAI(pHouse, cellCoords);
+		const bool cellVisibleToAI = isBuilding
+			? (cellKnown || knownEnemyBuildingIds.count(pTechno->UniqueID) > 0)
+			: (cellKnown && pTechno->CloakState != CloakState::Cloaked);
 
 		if (!cellVisibleToAI)
-		{
-			if (auto const pHiddenTType = pTechno->GetTechnoType())
-			{
-				const bool isHiddenThreat = (pTechno->CloakState != CloakState::Uncloaked || pTechno->Disguised
-					|| pHiddenTType->Cloakable || pHiddenTType->CanDisguise || pHiddenTType->PermaDisguise);
-
-				if (isHiddenThreat
-					&& (pOwner->OwnedBuildings == 0
-						|| (Unsorted::CurrentFrame > 5400
-							&& (Unsorted::CurrentFrame - NeuralAI::LastCombatFrame) >= 3600)))
-				{
-					visibleEnemyStealthUnits += 2;
-				}
-			}
-
 			continue;
-		}
 
-		pExt->NeuralAI_ScoutedEnemyMask |= (1 << ownerIdx);
+		pExt->NeuralAI_ScoutedEnemyMask |= ownerBit;
 
 		// An enemy in sight (DetectionNeedOf: not blind).
-		if (IsCellVisibleToAI(pHouse, pCell) && pTechno->CloakState != CloakState::Cloaked)
+		if (cellKnown && pTechno->CloakState != CloakState::Cloaked)
 			GetMacroState(pHouse).LastEnemySeenFrame = Unsorted::CurrentFrame;
 
 		// Aircraft plus JumpJet / Fly vehicles and infantry (Rocketeers, Siege Choppers...).
@@ -426,7 +432,7 @@ void NeuralAI::ExtractFogFilteredFeatures(HouseClass* pHouse, std::array<int8_t,
 		if (IsAirborneThreatTechno(pTechno) || AircraftSpawnOf(pTechno->GetTechnoType()))
 			RecordAirThreatSighting(pHouse, pTechno);
 
-		if (pTechno->WhatAmI() == AbstractType::Building && IsCellVisibleToAI(pHouse, pCell))
+		if (isBuilding && cellKnown)
 		{
 			// Only real sight: "WhoLastHurtMe" visibility must not leak a whole base.
 			GetMacroState(pHouse).SeenEnemyBuildings.insert(pTechno->UniqueID);
@@ -820,7 +826,7 @@ void NeuralAI::ExtractFogFilteredFeatures(HouseClass* pHouse, std::array<int8_t,
 					uncolonizedIslandLandCells++;
 				}
 
-				if (pCell->GetContainedTiberiumValue() <= 0)
+				if (!IsCellKnownToAI(pHouse, tc) || pCell->GetContainedTiberiumValue() <= 0)
 					continue;
 
 				if (minSameZoneYardDist <= 14)
@@ -944,6 +950,7 @@ void NeuralAI::ExtractFogFilteredFeatures(HouseClass* pHouse, std::array<int8_t,
 	features[54] = ClampInt8(GetMacroState(pHouse).DefensePressure / 6);
 
 	int aliveEnemyHouses = 0;
+
 	for (auto const pOther : HouseClass::Array)
 	{
 		if (!pOther || pOther == pHouse || pOther->IsNeutral() || NeuralAI::IsSpectatorHouse(pOther) || pOther->Defeated
@@ -951,19 +958,17 @@ void NeuralAI::ExtractFogFilteredFeatures(HouseClass* pHouse, std::array<int8_t,
 		{
 			continue;
 		}
+
 		aliveEnemyHouses++;
-		const int otherIdx = std::clamp(pOther->ArrayIndex, 0, 7);
-		if ((pExt->NeuralAI_ScoutedEnemyMask & (1 << otherIdx)) != 0
-			&& pOther->SideIndex >= 0 && pOther->SideIndex < 32)
-		{
-			features[172 + pOther->SideIndex] = 100;
-		}
 	}
+
 	features[55] = ClampInt8(aliveEnemyHouses * 25);
 
-	// 140..171: Own SideIndex One-Hot (0..31, resolves Allies=0 dead input & Nod/CABAL=127 collision, +22 future factions)
-	// 172..203: Scouted Enemy SideIndex One-Hot (0..31, fog-fair, populated above once enemy is seen)
-	if (pHouse->SideIndex >= 0 && pHouse->SideIndex < 32)
+	// 140..145: Non-overlapping Own SideIndex One-Hot (0..5) before EconomyInputs at 146..207;
+	// full 32-side own and scouted-enemy one-hots live disjointly in NeuralAIv2 SitIn[112..175].
+	static_assert(140 + 6 <= NeuralEconomyInputFirst, "Own SideIndex slice must not overlap EconomyInputs");
+
+	if (pHouse->SideIndex >= 0 && pHouse->SideIndex < 6)
 		features[140 + pHouse->SideIndex] = 100;
 
 	// Ore expansion is on a disconnected island!

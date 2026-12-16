@@ -1,0 +1,1946 @@
+#include "V2Primitives.h"
+
+#include <Misc/NeuralAI/NeuralAI.h>
+
+#include <AircraftClass.h>
+#include <AircraftTypeClass.h>
+#include <BuildingClass.h>
+#include <BuildingTypeClass.h>
+#include <CellClass.h>
+#include <FootClass.h>
+#include <GameModeOptionsClass.h>
+#include <HouseClass.h>
+#include <InfantryClass.h>
+#include <InfantryTypeClass.h>
+#include <MapClass.h>
+#include <SuperClass.h>
+#include <SuperWeaponTypeClass.h>
+#include <TechnoClass.h>
+#include <TechnoTypeClass.h>
+#include <UnitClass.h>
+#include <UnitTypeClass.h>
+#include <Unsorted.h>
+#include <Ext/SWType/Body.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <unordered_map>
+#include <vector>
+
+namespace NeuralAIv2
+{
+	namespace
+	{
+		constexpr uint16_t RoleBit(V2RoleId role) noexcept
+		{
+			return static_cast<uint16_t>(1u << static_cast<uint8_t>(role));
+		}
+
+		inline bool HealthBelowPercent(const TechnoClass* pTechno, int pct) noexcept
+		{
+			if (!pTechno)
+				return false;
+
+			const TechnoTypeClass* const pType = pTechno->GetTechnoType();
+			const int maxHp = pType ? std::max(1, pType->Strength) : 1;
+			return static_cast<int64_t>(pTechno->Health) * 100LL < static_cast<int64_t>(maxHp) * pct;
+		}
+
+		constexpr uint16_t GroundCombatRoles =
+			RoleBit(V2RoleId::MBT)
+			| RoleBit(V2RoleId::RaiderFast)
+			| RoleBit(V2RoleId::AntiInfantry)
+			| RoleBit(V2RoleId::AntiAir)
+			| RoleBit(V2RoleId::ArtillerySiege)
+			| RoleBit(V2RoleId::InfantryGarrison);
+
+		constexpr uint16_t AssaultRoles = GroundCombatRoles | RoleBit(V2RoleId::SpecOpsEngSpy);
+		constexpr uint16_t HarassRoles =
+			RoleBit(V2RoleId::RaiderFast)
+			| RoleBit(V2RoleId::MBT)
+			| RoleBit(V2RoleId::AntiInfantry)
+			| RoleBit(V2RoleId::InfantryGarrison)
+			| RoleBit(V2RoleId::AirStrike);
+		constexpr uint16_t DefendRoles =
+			GroundCombatRoles
+			| RoleBit(V2RoleId::NavalSurface)
+			| RoleBit(V2RoleId::NavalSiege)
+			| RoleBit(V2RoleId::SubASW)
+			| RoleBit(V2RoleId::AirInterceptor);
+		constexpr uint16_t RetreatRoles =
+			GroundCombatRoles
+			| RoleBit(V2RoleId::SpecOpsEngSpy)
+			| RoleBit(V2RoleId::NavalSurface)
+			| RoleBit(V2RoleId::NavalSiege)
+			| RoleBit(V2RoleId::SubASW)
+			| RoleBit(V2RoleId::AirStrike)
+			| RoleBit(V2RoleId::AirInterceptor);
+		constexpr uint16_t ScoutRoles =
+			RoleBit(V2RoleId::RaiderFast)
+			| RoleBit(V2RoleId::InfantryGarrison)
+			| RoleBit(V2RoleId::SpecOpsEngSpy)
+			| RoleBit(V2RoleId::SubASW)
+			| RoleBit(V2RoleId::AirStrike)
+			| RoleBit(V2RoleId::AirInterceptor)
+			| RoleBit(V2RoleId::TransportCarryall);
+		constexpr uint16_t NavalRoles =
+			RoleBit(V2RoleId::NavalSurface)
+			| RoleBit(V2RoleId::NavalSiege)
+			| RoleBit(V2RoleId::SubASW);
+		constexpr uint16_t AirRoles =
+			RoleBit(V2RoleId::AirStrike)
+			| RoleBit(V2RoleId::AirInterceptor);
+		constexpr uint16_t ExpandRoles =
+			RoleBit(V2RoleId::HarvesterMCV)
+			| RoleBit(V2RoleId::MBT)
+			| RoleBit(V2RoleId::AntiAir)
+			| RoleBit(V2RoleId::InfantryGarrison);
+
+		inline int ManhattanDist(CellStruct a, CellStruct b) noexcept
+		{
+			return std::abs(static_cast<int>(a.X) - static_cast<int>(b.X))
+				+ std::abs(static_cast<int>(a.Y) - static_cast<int>(b.Y));
+		}
+
+		inline bool IsHostileHouse(const HouseClass* pHouse, const HouseClass* pOther) noexcept
+		{
+			return pHouse && pOther && pOther != pHouse && !pHouse->IsAlliedWith(pOther) && !pOther->IsNeutral();
+		}
+
+		inline bool IsSelfWaterCrosser(const TechnoTypeClass* pType) noexcept
+		{
+			if (!pType)
+				return false;
+
+			return pType->Naval
+				|| pType->MovementZone == MovementZone::Amphibious
+				|| pType->MovementZone == MovementZone::AmphibiousDestroyer
+				|| pType->MovementZone == MovementZone::AmphibiousCrusher
+				|| pType->MovementZone == MovementZone::Fly
+				|| pType->SpeedType == SpeedType::Hover
+				|| pType->SpeedType == SpeedType::Winged
+				|| pType->JumpJet
+				|| pType->Teleporter;
+		}
+
+		inline bool IsDeployerVehicle(const FootClass* pFoot) noexcept
+		{
+			if (!pFoot || pFoot->WhatAmI() != AbstractType::Unit)
+				return false;
+
+			auto const pUnit = static_cast<const UnitClass*>(pFoot);
+			return pUnit->Type && pUnit->Type->DeploysInto != nullptr && !pUnit->Type->Harvester
+				&& !pUnit->Type->ResourceGatherer;
+		}
+
+		inline bool IsHarvesterUnit(const FootClass* pFoot) noexcept
+		{
+			if (!pFoot || pFoot->WhatAmI() != AbstractType::Unit)
+				return false;
+
+			auto const pUnit = static_cast<const UnitClass*>(pFoot);
+			return pUnit->Type && (pUnit->Type->Harvester || pUnit->Type->Weeder || pUnit->Type->ResourceGatherer);
+		}
+
+		inline bool IsReadyCombatSuperweapon(const HouseClass* pHouse, const SuperClass* pSuper) noexcept
+		{
+			if (!pHouse || !pSuper || !pSuper->IsReady || !pSuper->Type || !pSuper->CanFire())
+				return false;
+
+			if (NeuralAI::PracticeBlocksSuperWeapons(pHouse))
+				return false;
+
+			if (!GameModeOptionsClass::Instance.SWAllowed && pSuper->Type->DisableableFromShell)
+				return false;
+
+			if (pSuper->Type->Type == SuperWeaponType::ChronoWarp)
+				return false;
+
+			if (auto const pExt = SWTypeExt::Fetch(pSuper->Type))
+			{
+				if (pExt->SW_AutoFire || !pExt->SW_AllowAI)
+					return false;
+
+				if (!pExt->LimboDelivery_Types.empty() || !pExt->LimboKill_IDs.empty() || !pExt->Convert_Pairs.empty())
+					return false;
+			}
+
+			return true;
+		}
+
+		bool HasReadyNonAutoFireSW(const HouseClass* pHouse) noexcept
+		{
+			if (!pHouse)
+				return false;
+
+			for (auto const pSuper : pHouse->Supers)
+			{
+				if (IsReadyCombatSuperweapon(pHouse, pSuper))
+					return true;
+			}
+
+			return false;
+		}
+
+		bool IsAircraftReadyForSortie(const AircraftClass* pAir) noexcept
+		{
+			if (!pAir || !pAir->Type || !pAir->IsAlive || pAir->InLimbo || pAir->Type->Spawned)
+				return false;
+
+			if (pAir->Type->Ammo > 0 && pAir->Ammo < pAir->Type->Ammo)
+				return false;
+
+			return pAir->Ammo != 0;
+		}
+
+		int32_t UnitValueEstimate(const TechnoTypeClass* pType) noexcept
+		{
+			if (!pType)
+				return 0;
+
+			const int32_t combatVal = GetCombatValueV2(pType, false);
+			const int32_t costVal = pType->Cost > 0 ? pType->Cost : 100;
+			return combatVal > costVal ? combatVal : costVal;
+		}
+
+		CellStruct SafeNodeCell(const V2SpatialGraph& graph, uint8_t nodeId) noexcept
+		{
+			if (nodeId >= graph.NodeCount)
+				return CellStruct::Empty;
+
+			auto const& meta = graph.NodeMeta[nodeId];
+			return CellStruct { meta.CellX, meta.CellY };
+		}
+
+		void EmitTaskEvent(HouseClass* pHouse, const V2TacticalTask& task) noexcept
+		{
+			if (!pHouse || task.Primitive == V2PrimitiveId::NoOp)
+				return;
+
+			NeuralTacticalEvent ev {};
+			ev.Frame = static_cast<uint32_t>(Unsorted::CurrentFrame > 0 ? Unsorted::CurrentFrame : 0);
+			ev.EventKind = static_cast<uint8_t>(task.Primitive);
+			ev.NodeIndex = task.TargetNodeId;
+			ev.TargetOwner = task.TargetOwner;
+			ev.PrimaryRole = task.PrimaryRole;
+			ev.ValueCommitted = task.ValueCommitted;
+			ev.ValueKilled = task.ValueKilled;
+			ev.ValueLost = task.ValueLost;
+			ev.OutcomeFlags = task.OutcomeFlags;
+			ev.TaskId = task.TaskId;
+
+			if ((ev.OutcomeFlags & (OutcomeSuccess | OutcomePartial | OutcomeFailed)) == 0u)
+			{
+				if (task.State == V2TaskState::Completed)
+					ev.OutcomeFlags |= (task.ValueKilled >= task.ValueLost) ? OutcomeSuccess : OutcomePartial;
+				else
+					ev.OutcomeFlags |= (task.ValueKilled > 0) ? OutcomePartial : OutcomeFailed;
+			}
+
+			RecordTacticalEvent(pHouse, ev, task.AnchorCell);
+		}
+
+		void TerminateTask(HouseClass* pHouse, V2TacticalTask& task, V2TaskState finalState, uint16_t extraFlags) noexcept
+		{
+			task.State = finalState;
+			task.OutcomeFlags |= extraFlags;
+			EmitTaskEvent(pHouse, task);
+			ReleaseAllTaskMembers(pHouse, task);
+		}
+
+		void EnforceActiveTaskCapacity(HouseClass* pHouse, V2HouseRuntimeState& state) noexcept
+		{
+			if (state.ActiveTasks.size() < V2MaxActiveTasks)
+				return;
+
+			int victimIdx = -1;
+			int32_t oldestFrame = INT32_MAX;
+			bool victimUrgent = true;
+
+			for (size_t i = 0; i < state.ActiveTasks.size(); ++i)
+			{
+				auto const& t = state.ActiveTasks[i];
+				const bool urgent = t.Primitive == V2PrimitiveId::RetreatAndRegroup
+					|| (t.Primitive == V2PrimitiveId::DefendOrInterceptZone
+						&& t.Posture == static_cast<uint8_t>(V2Posture::HoldOrSpecial));
+
+				if (victimIdx < 0 || (victimUrgent && !urgent)
+					|| (victimUrgent == urgent && t.CreatedFrame < oldestFrame))
+				{
+					victimIdx = static_cast<int>(i);
+					oldestFrame = t.CreatedFrame;
+					victimUrgent = urgent;
+				}
+			}
+
+			if (victimIdx >= 0)
+			{
+				auto& victim = state.ActiveTasks[static_cast<size_t>(victimIdx)];
+				TerminateTask(pHouse, victim, V2TaskState::Aborted, OutcomePartial);
+				state.ActiveTasks.erase(state.ActiveTasks.begin() + victimIdx);
+			}
+		}
+
+		struct RecruitCandidate
+		{
+			FootClass* Foot { nullptr };
+			uint8_t RoleId { 0u };
+			int Tier { 0 };
+			int Dist { 0 };
+			DWORD Uid { 0u };
+			int32_t Value { 0 };
+		};
+
+		std::vector<RecruitCandidate> RecruitUnitsForTask(HouseClass* pHouse, V2HouseRuntimeState& state,
+			V2PrimitiveId primitive, uint16_t roleMask, uint8_t forceFrac, CellStruct targetCell,
+			bool allowPreemptRoutine)
+		{
+			std::vector<RecruitCandidate> pool;
+
+			if (!pHouse || roleMask == 0u)
+				return pool;
+
+			for (auto const pFoot : FootClass::Array)
+			{
+				if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->InLimbo
+					|| pFoot->Transporter || pFoot->IsMindControlled() || pFoot->Deactivated || pFoot->IsUnderEMP())
+				{
+					continue;
+				}
+
+				if (IsFootLeavingFactory(pFoot))
+					continue;
+
+				auto const pType = pFoot->GetTechnoType();
+
+				if (!pType)
+					continue;
+
+				const V2RoleId role = GetCachedRoleId(pType);
+
+				if ((roleMask & RoleBit(role)) == 0u)
+					continue;
+
+				if (role == V2RoleId::HarvesterMCV && IsHarvesterUnit(pFoot))
+					continue;
+
+				if (primitive == V2PrimitiveId::ExpandOrFortifyZone && role == V2RoleId::HarvesterMCV
+					&& !IsDeployerVehicle(pFoot))
+				{
+					continue;
+				}
+
+				if (primitive == V2PrimitiveId::AirStrikeZone)
+				{
+					auto const pAir = abstract_cast<AircraftClass*>(pFoot);
+
+					if (!pAir || !IsAircraftReadyForSortie(pAir))
+						continue;
+				}
+
+				if (primitive == V2PrimitiveId::NavalStrikeZone
+					&& NeuralAIv1Muscles::IsOutOfNavalReach(pFoot, targetCell, INT32_MAX))
+				{
+					continue;
+				}
+
+				int tier = 0;
+
+				if (auto const* const pLease = FindUnitLeaseConst(state, pFoot->UniqueID))
+				{
+					if (pLease->TaskId != V2TaskNone)
+					{
+						if (pLease->Mode == V2LeaseMode::TransportOp
+							|| (pLease->Flags & V2LeaseFlag_InRepairDetour) != 0u)
+						{
+							continue;
+						}
+
+						if (!allowPreemptRoutine || pLease->Priority > V2TaskPriority::RoutineTask)
+							continue;
+
+						if (primitive == V2PrimitiveId::DefendOrInterceptZone
+							&& ManhattanDist(pFoot->GetMapCoords(), targetCell) > 45)
+						{
+							continue;
+						}
+
+						tier = 1;
+					}
+				}
+
+				RecruitCandidate cand {};
+				cand.Foot = pFoot;
+				cand.RoleId = static_cast<uint8_t>(role);
+				cand.Tier = tier;
+				cand.Dist = ManhattanDist(pFoot->GetMapCoords(), targetCell);
+				cand.Uid = pFoot->UniqueID;
+				cand.Value = UnitValueEstimate(pType);
+				pool.push_back(cand);
+			}
+
+			std::sort(pool.begin(), pool.end(), [](const RecruitCandidate& a, const RecruitCandidate& b)
+			{
+				if (a.Tier != b.Tier)
+					return a.Tier < b.Tier;
+
+				if (a.Dist != b.Dist)
+					return a.Dist < b.Dist;
+
+				return a.Uid < b.Uid;
+			});
+
+			if (pool.empty())
+				return pool;
+
+			const int fracNum = std::clamp(static_cast<int>(forceFrac) + 1, 1, 4);
+			size_t keepCount = static_cast<size_t>((static_cast<int>(pool.size()) * fracNum + 3) / 4);
+
+			if (keepCount < 1u)
+				keepCount = 1u;
+
+			if (primitive == V2PrimitiveId::ScoutZone && forceFrac == static_cast<uint8_t>(V2ForceFrac::Pct25))
+				keepCount = 1u;
+
+			if (keepCount < pool.size())
+				pool.resize(keepCount);
+
+			return pool;
+		}
+
+		TechnoClass* FindBestEnemyInNode(const HouseClass* pHouse, CellStruct anchorCell, int radiusCells,
+			bool preferEco, bool preferKeyBuilding, bool requireAirborne) noexcept
+		{
+			TechnoClass* pBest = nullptr;
+			int32_t bestScore = -1;
+			DWORD bestUid = 0u;
+
+			for (auto const pTech : TechnoClass::Array)
+			{
+				if (!pTech || !pTech->IsAlive || pTech->InLimbo || !IsHostileHouse(pHouse, pTech->Owner))
+					continue;
+
+				const CellStruct cell = pTech->GetMapCoords();
+
+				if (ManhattanDist(cell, anchorCell) > radiusCells)
+					continue;
+
+				const bool isBuilding = pTech->WhatAmI() == AbstractType::Building;
+
+				if (isBuilding)
+				{
+					auto const pBld = static_cast<const BuildingClass*>(pTech);
+
+					if (!IsEnemyBuildingKnownToV2(pHouse, pBld))
+						continue;
+				}
+				else
+				{
+					if (pTech->CloakState == CloakState::Cloaked || !IsCellKnownToV2(pHouse, cell))
+						continue;
+				}
+
+				if (requireAirborne && (isBuilding || !pTech->IsInAir()))
+					continue;
+
+				auto const pType = pTech->GetTechnoType();
+
+				if (!pType)
+					continue;
+
+				int32_t score = UnitValueEstimate(pType);
+
+				if (preferEco)
+				{
+					if (auto const pUnit = abstract_cast<const UnitClass*>(pTech))
+					{
+						if (pUnit->Type && (pUnit->Type->Harvester || pUnit->Type->ResourceGatherer))
+							score += 4000;
+					}
+					else if (isBuilding)
+					{
+						auto const pBT = static_cast<const BuildingTypeClass*>(pType);
+
+						if (pBT->Refinery || pBT->ResourceDestination || pBT->ProduceCashAmount > 0)
+							score += 3200;
+					}
+				}
+
+				if (preferKeyBuilding && isBuilding)
+				{
+					auto const pBT = static_cast<const BuildingTypeClass*>(pType);
+
+					if (pBT->ConstructionYard)
+						score += 6000;
+					else if (pBT->SuperWeapon != -1)
+						score += 5500;
+					else if (pBT->Factory != AbstractType::None)
+						score += 3500;
+					else if (pBT->PowerBonus > pBT->PowerDrain)
+						score += 2000;
+				}
+
+				const int dist = ManhattanDist(cell, anchorCell);
+				score -= dist * 16;
+
+				if (!pBest || score > bestScore || (score == bestScore && pTech->UniqueID < bestUid))
+				{
+					pBest = pTech;
+					bestScore = score;
+					bestUid = pTech->UniqueID;
+				}
+			}
+
+			return pBest;
+		}
+
+		BuildingClass* FindSpecOpsBuildingInNode(const HouseClass* pHouse, CellStruct anchorCell,
+			uint8_t posture) noexcept
+		{
+			BuildingClass* pBest = nullptr;
+			int32_t bestScore = -1;
+			DWORD bestUid = 0u;
+
+			for (auto const pBld : BuildingClass::Array)
+			{
+				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || pBld->Type->Insignificant)
+					continue;
+
+				const CellStruct cell = pBld->GetMapCoords();
+
+				if (ManhattanDist(cell, anchorCell) > 18)
+					continue;
+
+				const bool neutral = !pBld->Owner || pBld->Owner->IsNeutral();
+				const bool hostile = IsHostileHouse(pHouse, pBld->Owner);
+
+				if (!neutral && !hostile)
+					continue;
+
+				if (hostile && !IsEnemyBuildingKnownToV2(pHouse, pBld))
+					continue;
+
+				if (neutral && !IsCellExploredByV2(pHouse, cell))
+					continue;
+
+				int32_t score = -1;
+
+				if (posture == static_cast<uint8_t>(V2Posture::Standard))
+				{
+					if (!pBld->Type->Capturable)
+						continue;
+
+					score = pBld->Type->ProduceCashAmount > 0 ? 5000 : (neutral ? 3000 : 2500);
+
+					if (pBld->Type->ConstructionYard)
+						score += 4000;
+				}
+				else if (posture == static_cast<uint8_t>(V2Posture::Cautious))
+				{
+					if (!hostile || !pBld->Type->Spyable)
+						continue;
+
+					score = 1500;
+
+					if (pBld->Type->PowerBonus > pBld->Type->PowerDrain)
+						score += 2500;
+					else if (pBld->Type->Refinery || pBld->Type->ResourceDestination)
+						score += 2200;
+					else if (pBld->Type->Radar || pBld->Type->SpySat)
+						score += 2000;
+					else if (pBld->Type->Factory != AbstractType::None)
+						score += 1800;
+				}
+				else
+				{
+					if (!hostile)
+						continue;
+
+					score = pBld->Type->Cost > 0 ? pBld->Type->Cost : 600;
+
+					if (pBld->Type->SuperWeapon != -1)
+						score += 5000;
+					else if (pBld->Type->ConstructionYard)
+						score += 4500;
+					else if (pBld->Type->Factory != AbstractType::None)
+						score += 2500;
+				}
+
+				score -= ManhattanDist(cell, anchorCell) * 20;
+
+				if (score > bestScore || (score == bestScore && pBld->UniqueID < bestUid))
+				{
+					pBest = pBld;
+					bestScore = score;
+					bestUid = pBld->UniqueID;
+				}
+			}
+
+			return pBest;
+		}
+
+		BuildingClass* FindOpenUrbanGarrisonNear(const HouseClass* pHouse, CellStruct anchorCell) noexcept
+		{
+			BuildingClass* pBest = nullptr;
+			int bestDist = 9999;
+			DWORD bestUid = 0u;
+
+			for (auto const pBld : BuildingClass::Array)
+			{
+				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Type->CanBeOccupied)
+					continue;
+
+				if (pBld->Owner && !pBld->Owner->IsNeutral() && pBld->Owner != pHouse)
+					continue;
+
+				const int maxOcc = std::clamp(pBld->Type->MaxNumberOccupants, 1, 10);
+
+				if (pBld->Occupants.Count >= maxOcc)
+					continue;
+
+				if (HealthBelowPercent(pBld, 45))
+					continue;
+
+				const int dist = ManhattanDist(pBld->GetMapCoords(), anchorCell);
+
+				if (dist > 10)
+					continue;
+
+				if (!pBest || dist < bestDist || (dist == bestDist && pBld->UniqueID < bestUid))
+				{
+					pBest = pBld;
+					bestDist = dist;
+					bestUid = pBld->UniqueID;
+				}
+			}
+
+			return pBest;
+		}
+
+		void IssueMemberGroundOrTransportOrder(HouseClass* pHouse, V2TacticalTask& task, FootClass* pFoot,
+			CellStruct goalCell, bool useSafeMoveOnly, bool requestBackdoorStrike) noexcept
+		{
+			if (!pHouse || !pFoot || !pFoot->IsAlive || pFoot->InLimbo || goalCell == CellStruct::Empty)
+				return;
+
+			auto const pType = pFoot->GetTechnoType();
+
+			if (!pType)
+				return;
+
+			V2SyncArchiveTarget(pFoot, task.AnchorCell);
+			const int footZone = MapClass::Instance.GetMovementZoneType(pFoot->GetMapCoords(), MovementZone::Normal, pFoot->OnBridge);
+			const int goalZone = MapClass::Instance.GetMovementZoneType(goalCell, MovementZone::Normal, false);
+			const bool needsCrossing = !IsSelfWaterCrosser(pType) && footZone > 1 && goalZone > 1 && footZone != goalZone;
+
+			if (requestBackdoorStrike && !IsSelfWaterCrosser(pType))
+			{
+				const CellStruct landing = NeuralAIv1Muscles::FindSafeLandingCell(pHouse, goalCell, goalZone, true);
+
+				if (landing != CellStruct::Empty
+					&& NeuralAIv1Muscles::RequestCommanderStrikeTransport(pHouse, pFoot, landing, goalCell,
+						task.TaskId, task.TargetNodeId, task.Posture, task.FocusTargetUid))
+				{
+					SetUnitLeaseMode(pHouse, pFoot->UniqueID, V2LeaseMode::TransportOp, V2TaskPriority::TransportOp, landing);
+					return;
+				}
+			}
+
+			if (needsCrossing)
+			{
+				if (NeuralAIv1Muscles::RequestCommanderTransport(pHouse, pFoot, goalCell,
+					task.TaskId, task.TargetNodeId, task.Posture, task.FocusTargetUid))
+				{
+					SetUnitLeaseMode(pHouse, pFoot->UniqueID, V2LeaseMode::TransportOp, V2TaskPriority::TransportOp, goalCell);
+					return;
+				}
+			}
+
+			if (CellClass* const pCell = MapClass::Instance.TryGetCellAt(goalCell))
+			{
+				if (useSafeMoveOnly)
+					NeuralAIv1Muscles::IssueMoveOrder(pFoot, pCell, 2.0);
+				else
+					NeuralAIv1Muscles::OrderFootToAttackMove(pFoot, pCell);
+			}
+		}
+
+		bool DispatchSuperweaponStrike(HouseClass* pHouse, V2TacticalTask& task, const V2SpatialGraph& graph) noexcept
+		{
+			if (!pHouse || task.TargetNodeId >= graph.NodeCount)
+				return false;
+
+			SuperClass* pChosen = nullptr;
+			SuperClass* pChronoWarp = pHouse->FindSuperWeapon(SuperWeaponType::ChronoWarp);
+			const auto posture = static_cast<V2Posture>(task.Posture);
+
+			for (auto const pSuper : pHouse->Supers)
+			{
+				if (!IsReadyCombatSuperweapon(pHouse, pSuper))
+					continue;
+
+				const SuperWeaponType swt = pSuper->Type->Type;
+
+				if (posture == V2Posture::HoldOrSpecial)
+				{
+					if (swt == SuperWeaponType::IronCurtain || swt == SuperWeaponType::ForceShield)
+					{
+						pChosen = pSuper;
+						break;
+					}
+				}
+				else if (posture == V2Posture::Cautious)
+				{
+					if (swt == SuperWeaponType::PsychicReveal || swt == SuperWeaponType::SpyPlane)
+					{
+						pChosen = pSuper;
+						break;
+					}
+				}
+				else if (posture == V2Posture::Aggressive)
+				{
+					if (swt == SuperWeaponType::ChronoSphere && pChronoWarp)
+					{
+						pChosen = pSuper;
+						break;
+					}
+				}
+
+				if (!pChosen && swt != SuperWeaponType::ChronoSphere
+					&& swt != SuperWeaponType::IronCurtain && swt != SuperWeaponType::ForceShield)
+				{
+					pChosen = pSuper;
+				}
+			}
+
+			if (!pChosen)
+				return false;
+
+			CellStruct targetCell = task.AnchorCell;
+
+			if (posture == V2Posture::Standard || posture == V2Posture::Aggressive)
+			{
+				if (TechnoClass* const pKeyEnemy = FindBestEnemyInNode(pHouse, task.AnchorCell, 16, false, true, false))
+					targetCell = pKeyEnemy->GetMapCoords();
+			}
+
+			if (targetCell == CellStruct::Empty || !MapClass::Instance.CoordinatesLegal(targetCell))
+				return false;
+
+			if (pChosen->Type->Type == SuperWeaponType::ChronoSphere && pChronoWarp)
+			{
+				const CellStruct srcCell = SafeNodeCell(graph, 0u);
+
+				if (srcCell == CellStruct::Empty)
+					return false;
+
+				pChosen->Launch(srcCell, false);
+				pChronoWarp->Launch(targetCell, false);
+			}
+			else
+			{
+				pChosen->Launch(targetCell, false);
+			}
+
+			task.State = V2TaskState::Executing;
+			task.StateEnteredFrame = Unsorted::CurrentFrame;
+			task.MaxDurationFrames = 240;
+
+			if (pChosen->Type->Type == SuperWeaponType::PsychicReveal || pChosen->Type->Type == SuperWeaponType::SpyPlane)
+				task.OutcomeFlags |= OutcomeIntelRevealed | OutcomeSuccess;
+
+			return true;
+		}
+	}
+
+	bool PrimitiveRequiresUnits(V2PrimitiveId primitive) noexcept
+	{
+		switch (primitive)
+		{
+		case V2PrimitiveId::NoOp:
+		case V2PrimitiveId::ExpandOrFortifyZone:
+		case V2PrimitiveId::SuperweaponStrikeZone:
+			return false;
+		default:
+			return true;
+		}
+	}
+
+	void BuildTacticalLegalityMasks(const HouseClass* pHouse, const V2SpatialGraph& graph,
+		const V2OwnForceSummary& force, V2TacticalLegalityMasks& outMasks) noexcept
+	{
+		outMasks = V2TacticalLegalityMasks {};
+		outMasks.LegalPrimitiveMask = 1u;
+
+		if (!pHouse || graph.NodeCount == 0u)
+			return;
+
+		for (uint8_t r = 0u; r < NUM_FORCE_ROLES; ++r)
+		{
+			auto const& acc = force.Roles[r];
+			const int32_t idleCount = acc.StateCount[static_cast<size_t>(V2CommitState::Idle)];
+			const int32_t taskCount = acc.StateCount[static_cast<size_t>(V2CommitState::InV2Task)]
+				+ acc.StateCount[static_cast<size_t>(V2CommitState::Engaged)];
+
+			if (idleCount > 0)
+				outMasks.RoleHasEligibleUnitMask |= static_cast<uint16_t>(1u << r);
+
+			if (idleCount + taskCount > 0)
+				outMasks.RoleHasPreemptableMask |= static_cast<uint16_t>(1u << r);
+		}
+
+		outMasks.HasReadySuperweapon = HasReadyNonAutoFireSW(pHouse);
+		outMasks.HasAnyTransport = force.OwnTransportCapacity > 0
+			|| force.Roles[static_cast<size_t>(V2RoleId::TransportCarryall)].TotalCount > 0;
+		outMasks.HasOwnMcvOrDeployer = force.OwnMcvs > 0;
+
+		const uint8_t nCount = graph.NodeCount <= MAX_SPATIAL_NODES ? graph.NodeCount : MAX_SPATIAL_NODES;
+		const uint32_t allNodesMask = (nCount >= 32u) ? 0xFFFFFFFFu : ((1u << nCount) - 1u);
+		const uint32_t nonHomeNodesMask = allNodesMask & ~1u;
+
+		const bool hasGround = (outMasks.RoleHasEligibleUnitMask & GroundCombatRoles) != 0u;
+		const bool hasHarass = (outMasks.RoleHasEligibleUnitMask & HarassRoles) != 0u;
+		const bool hasDefend = (outMasks.RoleHasPreemptableMask & DefendRoles) != 0u;
+		const bool hasRetreat = (outMasks.RoleHasPreemptableMask & RetreatRoles) != 0u;
+		const bool hasScout = (outMasks.RoleHasEligibleUnitMask & ScoutRoles) != 0u;
+		const bool hasAir = (outMasks.RoleHasEligibleUnitMask & AirRoles) != 0u;
+		const bool hasNaval = (outMasks.RoleHasEligibleUnitMask & NavalRoles) != 0u;
+		const bool hasSpecOps = (outMasks.RoleHasEligibleUnitMask & RoleBit(V2RoleId::SpecOpsEngSpy)) != 0u;
+
+		uint32_t attackNodes = 0u;
+		uint32_t harassNodes = 0u;
+		uint32_t defendNodes = allNodesMask;
+		uint32_t retreatNodes = 1u;
+		uint32_t scoutNodes = 0u;
+		uint32_t assaultNodes = 0u;
+		uint32_t airNodes = 0u;
+		uint32_t navalNodes = 0u;
+		uint32_t specOpsNodes = 0u;
+		uint32_t expandNodes = 0u;
+		uint32_t swNodes = 0u;
+
+		for (uint8_t n = 0u; n < nCount; ++n)
+		{
+			const uint32_t bit = 1u << n;
+			auto const& meta = graph.NodeMeta[n];
+			auto const& stats = graph.NodeStats[n];
+			const uint16_t edgeFromHome = graph.EdgeMatrix[0][n];
+			const bool hasEnemy = stats.EnemyBuildingCost > 0 || stats.EnemyGroundArmyVal > 0
+				|| stats.EnemyNavalVal > 0 || stats.EnemyAirVal > 0
+				|| (meta.AnchorFlags & AnchorEnemyBase) != 0u;
+			const bool groundReach = (edgeFromHome & (EdgeBit::SameGroundZone | EdgeBit::IntactBridge)) != 0u;
+			const bool waterCross = (edgeFromHome & (EdgeBit::UsefulWaterCrossing | EdgeBit::BrokenBridge)) != 0u;
+
+			if (n > 0u && (hasEnemy || (meta.AnchorFlags & (AnchorFrontline | AnchorBridge | AnchorOreField)) != 0u))
+				attackNodes |= bit;
+
+			if (n > 0u && (stats.EnemyEcoVal > 0 || (meta.AnchorFlags & (AnchorOreField | AnchorEnemyBase | AnchorTechBuilding)) != 0u))
+				harassNodes |= bit;
+
+			if (stats.OwnBuildingCost > 0 || stats.OwnConYardOrMcvCount > 0 || n == 0u)
+				retreatNodes |= bit;
+
+			if (n > 0u && (stats.IntelStalenessQ10 >= 256 || stats.VisionStateQ10 < 1024
+				|| (meta.AnchorFlags & AnchorUnscoutedSt) != 0u))
+			{
+				scoutNodes |= bit;
+			}
+
+			if (n > 0u && (waterCross || (outMasks.HasAnyTransport && hasEnemy)))
+				assaultNodes |= bit;
+
+			if (hasEnemy || stats.OwnUnderAttackUrgency > 0)
+				airNodes |= bit;
+
+			if (meta.WaterZone > 0 || (meta.AnchorFlags & AnchorNavalOrIsland) != 0u || stats.EnemyNavalVal > 0)
+				navalNodes |= bit;
+
+			if (stats.NeutralTechScore > 0 || stats.EnemyBuildingCost > 0
+				|| (meta.AnchorFlags & (AnchorTechBuilding | AnchorBridge | AnchorEnemyBase)) != 0u)
+			{
+				specOpsNodes |= bit;
+			}
+
+			if (stats.OwnBuildingCost > 0 || (meta.AnchorFlags & (AnchorOreField | AnchorNavalOrIsland | AnchorFrontline)) != 0u)
+				expandNodes |= bit;
+
+			if (hasEnemy || stats.OwnBuildingCost > 0 || stats.IntelStalenessQ10 >= 512)
+				swNodes |= bit;
+
+			(void)groundReach;
+		}
+
+		if (attackNodes == 0u)
+			attackNodes = nonHomeNodesMask;
+
+		if (scoutNodes == 0u)
+			scoutNodes = nonHomeNodesMask;
+
+		if (hasGround && attackNodes != 0u)
+		{
+			outMasks.LegalPrimitiveMask |= static_cast<uint16_t>(1u << static_cast<uint8_t>(V2PrimitiveId::AttackZone));
+			outMasks.LegalNodeMaskByPrim[static_cast<size_t>(V2PrimitiveId::AttackZone)] = attackNodes;
+		}
+
+		if (hasHarass && harassNodes != 0u)
+		{
+			outMasks.LegalPrimitiveMask |= static_cast<uint16_t>(1u << static_cast<uint8_t>(V2PrimitiveId::HarassEcoZone));
+			outMasks.LegalNodeMaskByPrim[static_cast<size_t>(V2PrimitiveId::HarassEcoZone)] = harassNodes;
+		}
+
+		if (hasDefend && defendNodes != 0u)
+		{
+			outMasks.LegalPrimitiveMask |= static_cast<uint16_t>(1u << static_cast<uint8_t>(V2PrimitiveId::DefendOrInterceptZone));
+			outMasks.LegalNodeMaskByPrim[static_cast<size_t>(V2PrimitiveId::DefendOrInterceptZone)] = defendNodes;
+		}
+
+		if (hasRetreat && retreatNodes != 0u)
+		{
+			outMasks.LegalPrimitiveMask |= static_cast<uint16_t>(1u << static_cast<uint8_t>(V2PrimitiveId::RetreatAndRegroup));
+			outMasks.LegalNodeMaskByPrim[static_cast<size_t>(V2PrimitiveId::RetreatAndRegroup)] = retreatNodes;
+		}
+
+		if (hasScout && scoutNodes != 0u)
+		{
+			outMasks.LegalPrimitiveMask |= static_cast<uint16_t>(1u << static_cast<uint8_t>(V2PrimitiveId::ScoutZone));
+			outMasks.LegalNodeMaskByPrim[static_cast<size_t>(V2PrimitiveId::ScoutZone)] = scoutNodes;
+		}
+
+		if (((outMasks.RoleHasEligibleUnitMask & AssaultRoles) != 0u || outMasks.HasOwnMcvOrDeployer)
+			&& outMasks.HasAnyTransport && assaultNodes != 0u)
+		{
+			outMasks.LegalPrimitiveMask |= static_cast<uint16_t>(1u << static_cast<uint8_t>(V2PrimitiveId::AmphibiousOrAirborneAssaultZone));
+			outMasks.LegalNodeMaskByPrim[static_cast<size_t>(V2PrimitiveId::AmphibiousOrAirborneAssaultZone)] = assaultNodes;
+		}
+
+		if (hasAir && airNodes != 0u)
+		{
+			outMasks.LegalPrimitiveMask |= static_cast<uint16_t>(1u << static_cast<uint8_t>(V2PrimitiveId::AirStrikeZone));
+			outMasks.LegalNodeMaskByPrim[static_cast<size_t>(V2PrimitiveId::AirStrikeZone)] = airNodes;
+		}
+
+		if (hasNaval && navalNodes != 0u)
+		{
+			outMasks.LegalPrimitiveMask |= static_cast<uint16_t>(1u << static_cast<uint8_t>(V2PrimitiveId::NavalStrikeZone));
+			outMasks.LegalNodeMaskByPrim[static_cast<size_t>(V2PrimitiveId::NavalStrikeZone)] = navalNodes;
+		}
+
+		if (hasSpecOps && specOpsNodes != 0u)
+		{
+			outMasks.LegalPrimitiveMask |= static_cast<uint16_t>(1u << static_cast<uint8_t>(V2PrimitiveId::SpecOpsZone));
+			outMasks.LegalNodeMaskByPrim[static_cast<size_t>(V2PrimitiveId::SpecOpsZone)] = specOpsNodes;
+		}
+
+		if (expandNodes != 0u && (pHouse->ConYards.Count > 0 || outMasks.HasOwnMcvOrDeployer))
+		{
+			outMasks.LegalPrimitiveMask |= static_cast<uint16_t>(1u << static_cast<uint8_t>(V2PrimitiveId::ExpandOrFortifyZone));
+			outMasks.LegalNodeMaskByPrim[static_cast<size_t>(V2PrimitiveId::ExpandOrFortifyZone)] = expandNodes;
+		}
+
+		if (outMasks.HasReadySuperweapon && swNodes != 0u)
+		{
+			outMasks.LegalPrimitiveMask |= static_cast<uint16_t>(1u << static_cast<uint8_t>(V2PrimitiveId::SuperweaponStrikeZone));
+			outMasks.LegalNodeMaskByPrim[static_cast<size_t>(V2PrimitiveId::SuperweaponStrikeZone)] = swNodes;
+		}
+	}
+
+	uint16_t ComputeLegalRoleMask(const HouseClass* pHouse, const V2SpatialGraph& graph,
+		const V2OwnForceSummary& force, const V2TacticalLegalityMasks& baseMasks,
+		V2PrimitiveId primitive, uint8_t targetNodeId) noexcept
+	{
+		(void)pHouse;
+		(void)graph;
+		(void)force;
+		(void)targetNodeId;
+
+		const uint16_t idleRoles = baseMasks.RoleHasEligibleUnitMask;
+		const uint16_t preemptRoles = baseMasks.RoleHasPreemptableMask;
+
+		switch (primitive)
+		{
+		case V2PrimitiveId::AttackZone:
+			return static_cast<uint16_t>(idleRoles & (AssaultRoles | RoleBit(V2RoleId::AirStrike)));
+		case V2PrimitiveId::HarassEcoZone:
+			return static_cast<uint16_t>(idleRoles & HarassRoles);
+		case V2PrimitiveId::DefendOrInterceptZone:
+			return static_cast<uint16_t>(preemptRoles & DefendRoles);
+		case V2PrimitiveId::RetreatAndRegroup:
+			return static_cast<uint16_t>(preemptRoles & RetreatRoles);
+		case V2PrimitiveId::ScoutZone:
+			return static_cast<uint16_t>(idleRoles & ScoutRoles);
+		case V2PrimitiveId::AmphibiousOrAirborneAssaultZone:
+			return static_cast<uint16_t>(idleRoles & (AssaultRoles | RoleBit(V2RoleId::HarvesterMCV)));
+		case V2PrimitiveId::AirStrikeZone:
+			return static_cast<uint16_t>(idleRoles & AirRoles);
+		case V2PrimitiveId::NavalStrikeZone:
+			return static_cast<uint16_t>(idleRoles & NavalRoles);
+		case V2PrimitiveId::SpecOpsZone:
+			return static_cast<uint16_t>(idleRoles & AssaultRoles);
+		case V2PrimitiveId::ExpandOrFortifyZone:
+			return static_cast<uint16_t>(idleRoles & ExpandRoles);
+		case V2PrimitiveId::SuperweaponStrikeZone:
+		case V2PrimitiveId::NoOp:
+		default:
+			return 0u;
+		}
+	}
+
+	uint8_t ComputeLegalForceFracMask(V2PrimitiveId primitive, uint16_t roleMask) noexcept
+	{
+		if (primitive == V2PrimitiveId::NoOp || primitive == V2PrimitiveId::SuperweaponStrikeZone)
+			return 0x01u;
+
+		if (primitive == V2PrimitiveId::ExpandOrFortifyZone && roleMask == 0u)
+			return 0x01u;
+
+		return 0x0Fu;
+	}
+
+	uint8_t ComputeLegalPostureMask(const HouseClass* pHouse, const V2SpatialGraph& graph,
+		V2PrimitiveId primitive, uint8_t targetNodeId) noexcept
+	{
+		(void)pHouse;
+		(void)graph;
+		(void)targetNodeId;
+
+		if (primitive == V2PrimitiveId::NoOp)
+			return 0x01u;
+
+		return 0x0Fu;
+	}
+
+	uint16_t ExecuteTacticalAction(HouseClass* pHouse, const V2SpatialGraph& graph,
+		const V2OwnForceSummary& force, V2TacticalAction& inOutAction) noexcept
+	{
+		(void)force;
+		inOutAction.IssuedTaskId = V2TaskNone;
+		const auto primitive = static_cast<V2PrimitiveId>(inOutAction.PrimitiveId);
+
+		if (!pHouse || primitive == V2PrimitiveId::NoOp || inOutAction.TargetNodeId >= graph.NodeCount)
+			return V2TaskNone;
+
+		auto* const pState = GetHouseTaskState(pHouse);
+
+		if (!pState)
+			return V2TaskNone;
+
+		if (PrimitiveRequiresUnits(primitive) && inOutAction.RoleMask == 0u)
+			return V2TaskNone;
+
+		const CellStruct anchorCell = SafeNodeCell(graph, inOutAction.TargetNodeId);
+
+		if (anchorCell == CellStruct::Empty)
+			return V2TaskNone;
+
+		const bool allowPreempt = primitive == V2PrimitiveId::RetreatAndRegroup
+			|| (primitive == V2PrimitiveId::DefendOrInterceptZone
+				&& inOutAction.Posture == static_cast<uint8_t>(V2Posture::HoldOrSpecial));
+		const V2TaskPriority taskPrio = allowPreempt ? V2TaskPriority::UrgentTask : V2TaskPriority::RoutineTask;
+
+		std::vector<RecruitCandidate> recruits;
+
+		if (inOutAction.RoleMask != 0u)
+		{
+			recruits = RecruitUnitsForTask(pHouse, *pState, primitive, inOutAction.RoleMask,
+				inOutAction.ForceFrac, anchorCell, allowPreempt);
+		}
+
+		if (PrimitiveRequiresUnits(primitive) && recruits.empty())
+			return V2TaskNone;
+
+		EnforceActiveTaskCapacity(pHouse, *pState);
+
+		V2TacticalTask task {};
+		task.TaskId = AllocateTaskId(*pState);
+		task.Primitive = primitive;
+		task.TargetNodeId = inOutAction.TargetNodeId;
+		task.Posture = inOutAction.Posture;
+		task.RoleMask = inOutAction.RoleMask;
+		task.State = V2TaskState::Moving;
+		task.TargetOwner = graph.NodeMeta[inOutAction.TargetNodeId].PrimaryOwner;
+		task.AnchorCell = anchorCell;
+		task.StagingCell = SafeNodeCell(graph, 0u);
+		task.TargetGroundZone = graph.NodeMeta[inOutAction.TargetNodeId].GroundZone;
+		task.CreatedFrame = Unsorted::CurrentFrame;
+		task.StateEnteredFrame = Unsorted::CurrentFrame;
+		task.LastProgressFrame = Unsorted::CurrentFrame;
+		task.MaxDurationFrames = (primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone) ? 7200
+			: ((primitive == V2PrimitiveId::SpecOpsZone) ? 5400
+				: ((primitive == V2PrimitiveId::ScoutZone || primitive == V2PrimitiveId::RetreatAndRegroup) ? 1800 : 3600));
+
+		V2LeaseMode initialMode = V2LeaseMode::Transit;
+
+		if (primitive == V2PrimitiveId::AirStrikeZone)
+			initialMode = V2LeaseMode::AirSortie;
+		else if (primitive == V2PrimitiveId::SpecOpsZone)
+			initialMode = V2LeaseMode::EnterOrDeploy;
+
+		int32_t maxRoleVal = -1;
+		std::array<int32_t, NUM_FORCE_ROLES> roleValSum {};
+
+		for (auto const& r : recruits)
+		{
+			if (AttachUnitToTask(pHouse, task, r.Foot, taskPrio, initialMode, r.RoleId, r.Value))
+			{
+				task.ValueCommitted += r.Value;
+				roleValSum[r.RoleId] += r.Value;
+
+				if (roleValSum[r.RoleId] > maxRoleVal)
+				{
+					maxRoleVal = roleValSum[r.RoleId];
+					task.PrimaryRole = r.RoleId;
+				}
+			}
+		}
+
+		task.InitialMemberCount = static_cast<int32_t>(task.MemberUids.size());
+
+		if (PrimitiveRequiresUnits(primitive) && task.MemberUids.empty())
+			return V2TaskNone;
+
+		// Primitive-specific initial order dispatch
+		switch (primitive)
+		{
+		case V2PrimitiveId::AttackZone:
+		{
+			if (task.Posture == static_cast<uint8_t>(V2Posture::Cautious) && !recruits.empty())
+			{
+				int danger = 0;
+				int straightDanger = 0;
+				NeuralAIv1Muscles::PlanSafeGroundRoute(pHouse, recruits[0].Foot, anchorCell,
+					task.RouteWaypoints, danger, straightDanger);
+			}
+
+			const CellStruct firstGoal = !task.RouteWaypoints.empty() ? task.RouteWaypoints[0] : anchorCell;
+
+			for (auto const& r : recruits)
+				IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot, firstGoal, false, false);
+
+			break;
+		}
+		case V2PrimitiveId::HarassEcoZone:
+		{
+			if (!recruits.empty())
+			{
+				int danger = 0;
+				int straightDanger = 0;
+				NeuralAIv1Muscles::PlanSafeGroundRoute(pHouse, recruits[0].Foot, anchorCell,
+					task.RouteWaypoints, danger, straightDanger);
+			}
+
+			TechnoClass* const pEco = FindBestEnemyInNode(pHouse, anchorCell, 16, true, false, false);
+
+			if (pEco)
+				task.FocusTargetUid = pEco->UniqueID;
+
+			const CellStruct goal = !task.RouteWaypoints.empty() ? task.RouteWaypoints[0]
+				: (pEco ? pEco->GetMapCoords() : anchorCell);
+
+			for (auto const& r : recruits)
+			{
+				if (auto* const pAir = abstract_cast<AircraftClass*>(r.Foot))
+				{
+					if (pEco)
+						NeuralAIv1Muscles::OrderAircraftAttack(pAir, pEco);
+				}
+				else
+				{
+					IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot, goal, false, false);
+				}
+			}
+
+			break;
+		}
+		case V2PrimitiveId::DefendOrInterceptZone:
+		{
+			BuildingClass* const pUrban = (task.Posture == static_cast<uint8_t>(V2Posture::Cautious))
+				? FindOpenUrbanGarrisonNear(pHouse, anchorCell)
+				: nullptr;
+			int urbanSlots = pUrban ? std::clamp(pUrban->Type->MaxNumberOccupants - pUrban->Occupants.Count, 0, 10) : 0;
+
+			for (auto const& r : recruits)
+			{
+				if (auto* const pAir = abstract_cast<AircraftClass*>(r.Foot))
+				{
+					if (TechnoClass* const pAirThreat = FindBestEnemyInNode(pHouse, anchorCell, 22, false, false, true))
+						NeuralAIv1Muscles::OrderAircraftAttack(pAir, pAirThreat);
+					else
+						NeuralAIv1Muscles::AssignAirPatrolAround(pHouse, pAir, anchorCell);
+
+					continue;
+				}
+
+				if (pUrban && urbanSlots > 0 && r.Foot->WhatAmI() == AbstractType::Infantry)
+				{
+					auto const pInf = static_cast<InfantryClass*>(r.Foot);
+
+					if (pInf->Type && pInf->Type->Occupier && NeuralAIv1Muscles::OrderFootToEnter(pInf, pUrban))
+					{
+						SetUnitLeaseMode(pHouse, pInf->UniqueID, V2LeaseMode::EnterOrDeploy, taskPrio, pUrban->GetMapCoords());
+						--urbanSlots;
+						continue;
+					}
+				}
+
+				IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot, anchorCell, false, false);
+			}
+
+			break;
+		}
+		case V2PrimitiveId::RetreatAndRegroup:
+		{
+			for (auto const& r : recruits)
+			{
+				if (auto* const pAir = abstract_cast<AircraftClass*>(r.Foot))
+				{
+					if (!NeuralAIv1Muscles::FlyAircraftHomeSafely(pHouse, pAir))
+						NeuralAIv1Muscles::WaitOnAirPad(pHouse, pAir);
+
+					continue;
+				}
+
+				r.Foot->ClearMegaMissionData();
+				r.Foot->SetTarget(nullptr);
+				V2SyncArchiveTarget(r.Foot, anchorCell);
+
+				if (CellClass* const pCell = MapClass::Instance.TryGetCellAt(anchorCell))
+					NeuralAIv1Muscles::IssueMoveOrder(r.Foot, pCell, 3.0);
+			}
+
+			break;
+		}
+		case V2PrimitiveId::ScoutZone:
+		{
+			const CellStruct homeCell = SafeNodeCell(graph, 0u);
+			const CellStruct standoff = (task.Posture == static_cast<uint8_t>(V2Posture::Cautious) && homeCell != CellStruct::Empty)
+				? NeuralAIv1Muscles::ScoutStandoffCell(pHouse, anchorCell, homeCell)
+				: anchorCell;
+			const CellStruct goal = standoff != CellStruct::Empty ? standoff : anchorCell;
+
+			for (auto const& r : recruits)
+				IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot, goal, true, false);
+
+			break;
+		}
+		case V2PrimitiveId::AmphibiousOrAirborneAssaultZone:
+		{
+			const bool backdoor = task.Posture == static_cast<uint8_t>(V2Posture::Aggressive);
+
+			for (auto const& r : recruits)
+				IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot, anchorCell, false, backdoor);
+
+			if (task.Posture == static_cast<uint8_t>(V2Posture::HoldOrSpecial))
+			{
+				ZoneBuildDirective dir {};
+				dir.TaskId = task.TaskId;
+				dir.TargetNodeId = task.TargetNodeId;
+				dir.Kind = V2BuildDirectiveKind::ExpandBase;
+				dir.Priority = 2u;
+				dir.AnchorCell = anchorCell;
+				dir.GroundZone = task.TargetGroundZone;
+				dir.CreatedFrame = Unsorted::CurrentFrame;
+				dir.UntilFrame = Unsorted::CurrentFrame + 3600;
+				dir.BuildingsWanted = 2u;
+				SetZoneBuildDirective(pHouse, dir);
+			}
+
+			break;
+		}
+		case V2PrimitiveId::AirStrikeZone:
+		{
+			std::unordered_map<DWORD, int32_t> damageAssigned;
+			const bool alphaSnipe = task.Posture == static_cast<uint8_t>(V2Posture::Aggressive);
+			const bool capPatrol = task.Posture == static_cast<uint8_t>(V2Posture::HoldOrSpecial);
+			const bool aaSafeOnly = task.Posture == static_cast<uint8_t>(V2Posture::Cautious);
+			TechnoClass* const pPrimary = FindBestEnemyInNode(pHouse, anchorCell, 18, false, true, capPatrol);
+
+			for (auto const& r : recruits)
+			{
+				auto* const pAir = abstract_cast<AircraftClass*>(r.Foot);
+
+				if (!pAir)
+					continue;
+
+				if (capPatrol && !pPrimary)
+				{
+					NeuralAIv1Muscles::AssignAirPatrolAround(pHouse, pAir, anchorCell);
+					continue;
+				}
+
+				TechnoClass* pTarget = pPrimary;
+
+				if (!alphaSnipe && pTarget && damageAssigned[pTarget->UniqueID] >= pTarget->Health + pTarget->Health / 4)
+				{
+					if (TechnoClass* const pAlt = FindBestEnemyInNode(pHouse, anchorCell, 18, true, false, false))
+						pTarget = pAlt;
+				}
+
+				if (pTarget && (!aaSafeOnly || NeuralAIv1Muscles::AirStrikeRiskAt(pHouse, pTarget->GetMapCoords()) == 0))
+				{
+					NeuralAIv1Muscles::OrderAircraftAttack(pAir, pTarget);
+					damageAssigned[pTarget->UniqueID] += NeuralAIv1Muscles::AirSortieDamageVs(pAir, pTarget);
+					task.FocusTargetUid = pTarget->UniqueID;
+				}
+				else
+				{
+					NeuralAIv1Muscles::WaitOnAirPad(pHouse, pAir);
+				}
+			}
+
+			task.State = V2TaskState::Executing;
+			break;
+		}
+		case V2PrimitiveId::NavalStrikeZone:
+		{
+			TechnoClass* const pCoastal = (task.Posture == static_cast<uint8_t>(V2Posture::Aggressive))
+				? FindBestEnemyInNode(pHouse, anchorCell, 16, false, true, false)
+				: nullptr;
+
+			for (auto const& r : recruits)
+			{
+				if (pCoastal && r.RoleId == static_cast<uint8_t>(V2RoleId::NavalSiege))
+				{
+					NeuralAIv1Muscles::OrderFootAttack(r.Foot, pCoastal);
+					continue;
+				}
+
+				if (CellClass* const pNavalCell = NeuralAIv1Muscles::NearestReachableNavalCell(r.Foot, anchorCell))
+				{
+					V2SyncArchiveTarget(r.Foot, pNavalCell->MapCoords);
+					NeuralAIv1Muscles::OrderFootToAttackMove(r.Foot, pNavalCell);
+				}
+			}
+
+			break;
+		}
+		case V2PrimitiveId::SpecOpsZone:
+		{
+			BuildingClass* const pSpecTarget = FindSpecOpsBuildingInNode(pHouse, anchorCell, task.Posture);
+
+			if (pSpecTarget)
+				task.FocusTargetUid = pSpecTarget->UniqueID;
+
+			for (auto const& r : recruits)
+			{
+				if (r.RoleId == static_cast<uint8_t>(V2RoleId::SpecOpsEngSpy) && pSpecTarget)
+				{
+					if (auto* const pInf = abstract_cast<InfantryClass*>(r.Foot))
+					{
+						if (task.Posture == static_cast<uint8_t>(V2Posture::Cautious) && pInf->Type && pInf->Type->Infiltrate)
+						{
+							NeuralAIv1Muscles::AdvanceSpyInfiltration(pHouse, pInf, pSpecTarget);
+							continue;
+						}
+
+						const int infZone = MapClass::Instance.GetMovementZoneType(pInf->GetMapCoords(), MovementZone::Normal, pInf->OnBridge);
+						const int bldZone = MapClass::Instance.GetMovementZoneType(pSpecTarget->GetMapCoords(), MovementZone::Normal, false);
+
+						if (infZone > 1 && bldZone > 1 && infZone != bldZone)
+						{
+							IssueMemberGroundOrTransportOrder(pHouse, task, pInf, pSpecTarget->GetMapCoords(), true, false);
+							continue;
+						}
+
+						if (NeuralAIv1Muscles::OrderFootToEnter(pInf, pSpecTarget))
+							continue;
+					}
+
+					NeuralAIv1Muscles::OrderFootAttack(r.Foot, pSpecTarget);
+				}
+				else
+				{
+					IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot,
+						pSpecTarget ? pSpecTarget->GetMapCoords() : anchorCell, false, false);
+				}
+			}
+
+			break;
+		}
+		case V2PrimitiveId::ExpandOrFortifyZone:
+		{
+			ZoneBuildDirective dir {};
+			dir.TaskId = task.TaskId;
+			dir.TargetNodeId = task.TargetNodeId;
+			dir.AnchorCell = anchorCell;
+			dir.GroundZone = task.TargetGroundZone;
+			dir.CreatedFrame = Unsorted::CurrentFrame;
+			dir.UntilFrame = Unsorted::CurrentFrame + 2700;
+			dir.Priority = 2u;
+
+			if (task.Posture == static_cast<uint8_t>(V2Posture::Standard))
+			{
+				dir.Kind = V2BuildDirectiveKind::ExpandBase;
+				dir.BuildingsWanted = 1u;
+			}
+			else if (task.Posture == static_cast<uint8_t>(V2Posture::Aggressive))
+			{
+				dir.Kind = V2BuildDirectiveKind::ForwardFactory;
+				dir.BuildingsWanted = 1u;
+			}
+			else if (task.Posture == static_cast<uint8_t>(V2Posture::Cautious))
+			{
+				const bool needsAA = graph.NodeStats[task.TargetNodeId].EnemyAirVal > graph.NodeStats[task.TargetNodeId].OwnAADefVal;
+				dir.Kind = needsAA ? V2BuildDirectiveKind::FortifyAA : V2BuildDirectiveKind::FortifyGround;
+				dir.BuildingsWanted = 2u;
+			}
+			else
+			{
+				const bool isNavalNode = graph.NodeMeta[task.TargetNodeId].WaterZone > 0
+					&& (graph.NodeMeta[task.TargetNodeId].AnchorFlags & AnchorNavalOrIsland) != 0u;
+				dir.Kind = isNavalNode ? V2BuildDirectiveKind::NavalYard : V2BuildDirectiveKind::ForwardRepair;
+				dir.BuildingsWanted = 1u;
+			}
+
+			SetZoneBuildDirective(pHouse, dir);
+
+			for (auto const& r : recruits)
+			{
+				if (IsDeployerVehicle(r.Foot))
+				{
+					if (ManhattanDist(r.Foot->GetMapCoords(), anchorCell) <= 5)
+					{
+						r.Foot->SetDestination(nullptr, true);
+						r.Foot->QueueMission(Mission::Unload, true);
+						SetUnitLeaseMode(pHouse, r.Foot->UniqueID, V2LeaseMode::EnterOrDeploy, taskPrio, anchorCell);
+					}
+					else
+					{
+						IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot, anchorCell, true, false);
+					}
+				}
+				else
+				{
+					IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot, anchorCell, false, false);
+				}
+			}
+
+			task.State = recruits.empty() ? V2TaskState::Executing : V2TaskState::Moving;
+			break;
+		}
+		case V2PrimitiveId::SuperweaponStrikeZone:
+		{
+			if (!DispatchSuperweaponStrike(pHouse, task, graph))
+			{
+				ReleaseAllTaskMembers(pHouse, task);
+				return V2TaskNone;
+			}
+
+			break;
+		}
+		default:
+			ReleaseAllTaskMembers(pHouse, task);
+			return V2TaskNone;
+		}
+
+		inOutAction.IssuedTaskId = task.TaskId;
+		pState->ActiveTasks.push_back(std::move(task));
+		return inOutAction.IssuedTaskId;
+	}
+
+	void TickAllActiveTasks(HouseClass* pHouse, const V2SpatialGraph& graph) noexcept
+	{
+		auto* const pState = GetHouseTaskState(pHouse);
+
+		if (!pState)
+			return;
+
+		ClearSpatialActiveTaskPresence(pHouse);
+		PruneExpiredBuildDirectives(pHouse);
+
+		if (pState->ActiveTasks.empty())
+			return;
+
+		const int32_t now = Unsorted::CurrentFrame;
+		std::unordered_map<DWORD, FootClass*> liveFoots;
+
+		for (auto const pFoot : FootClass::Array)
+		{
+			if (pFoot && pFoot->Owner == pHouse && pFoot->IsAlive && pFoot->Health > 0)
+				liveFoots[pFoot->UniqueID] = pFoot;
+		}
+
+		for (auto& task : pState->ActiveTasks)
+		{
+			if (task.State == V2TaskState::Completed || task.State == V2TaskState::Aborted)
+				continue;
+
+			if (task.TargetNodeId < graph.NodeCount)
+			{
+				const CellStruct freshAnchor = SafeNodeCell(graph, task.TargetNodeId);
+
+				if (freshAnchor != CellStruct::Empty)
+				{
+					task.AnchorCell = freshAnchor;
+					task.TargetGroundZone = graph.NodeMeta[task.TargetNodeId].GroundZone;
+				}
+			}
+
+			// Prune dead members while preserving units inside transports or deployed buildings
+			int32_t aliveCount = 0;
+			int32_t inZoneCount = 0;
+			int32_t inTransitCount = 0;
+			int32_t airStillFlying = 0;
+			int32_t commitPower = 0;
+
+			std::erase_if(task.MemberUids, [&](DWORD uid)
+			{
+				auto const it = liveFoots.find(uid);
+
+				if (it == liveFoots.end())
+				{
+					auto const* const pLease = FindUnitLeaseConst(*pState, uid);
+
+					if (pLease && pLease->Mode == V2LeaseMode::TransportOp)
+						return false;
+
+					pState->Leases.UnitLeases.erase(uid);
+					return true;
+				}
+
+				return false;
+			});
+
+			for (const DWORD uid : task.MemberUids)
+			{
+				auto const it = liveFoots.find(uid);
+
+				if (it == liveFoots.end())
+				{
+					++inTransitCount;
+					continue;
+				}
+
+				FootClass* const pFoot = it->second;
+				++aliveCount;
+				commitPower += UnitValueEstimate(pFoot->GetTechnoType());
+
+				auto* const pLease = FindUnitLease(*pState, uid);
+
+				if (!pLease)
+					continue;
+
+				pLease->AnchorCell = task.AnchorCell;
+
+				if (pLease->Mode == V2LeaseMode::TransportOp || (pLease->Flags & V2LeaseFlag_InRepairDetour) != 0u)
+				{
+					++inTransitCount;
+					continue;
+				}
+
+				if (pFoot->InLimbo)
+				{
+					++inTransitCount;
+					continue;
+				}
+
+				const int distToAnchor = ManhattanDist(pFoot->GetMapCoords(), task.AnchorCell);
+
+				if (distToAnchor <= 10)
+					++inZoneCount;
+
+				if (task.Primitive == V2PrimitiveId::AirStrikeZone)
+				{
+					if (auto* const pAir = abstract_cast<AircraftClass*>(pFoot))
+					{
+						if (pAir->IsInAir())
+						{
+							++airStillFlying;
+
+							if (pAir->Ammo == 0)
+								NeuralAIv1Muscles::FlyAircraftHomeSafely(pHouse, pAir);
+						}
+					}
+
+					continue;
+				}
+
+				if (task.Primitive == V2PrimitiveId::ScoutZone)
+				{
+					if (distToAnchor <= 6 || IsCellInSightOfV2(pHouse, task.AnchorCell))
+					{
+						task.OutcomeFlags |= OutcomeIntelRevealed | OutcomeSuccess;
+						NeuralAIv1Muscles::SendScoutHome(pHouse, pFoot);
+						task.State = V2TaskState::Completed;
+					}
+					else if (task.Posture == static_cast<uint8_t>(V2Posture::Cautious) && HealthBelowPercent(pFoot, 55))
+					{
+						NeuralAIv1Muscles::SendScoutHome(pHouse, pFoot);
+						task.State = V2TaskState::Aborted;
+					}
+
+					continue;
+				}
+
+				if (task.Primitive == V2PrimitiveId::ExpandOrFortifyZone && IsDeployerVehicle(pFoot))
+				{
+					if (distToAnchor <= 6)
+					{
+						pFoot->SetDestination(nullptr, true);
+						pFoot->QueueMission(Mission::Unload, true);
+					}
+					else if (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard)
+					{
+						IssueMemberGroundOrTransportOrder(pHouse, task, pFoot, task.AnchorCell, true, false);
+					}
+
+					continue;
+				}
+
+				// Advance multi-waypoint safe route when squad reaches current leg
+				if (!task.RouteWaypoints.empty() && task.WaypointCursor < task.RouteWaypoints.size())
+				{
+					const CellStruct wp = task.RouteWaypoints[task.WaypointCursor];
+
+					if (ManhattanDist(pFoot->GetMapCoords(), wp) <= 6)
+					{
+						++task.WaypointCursor;
+						const CellStruct nextGoal = task.WaypointCursor < task.RouteWaypoints.size()
+							? task.RouteWaypoints[task.WaypointCursor]
+							: task.AnchorCell;
+						IssueMemberGroundOrTransportOrder(pHouse, task, pFoot, nextGoal, false, false);
+						continue;
+					}
+				}
+
+				// Transition arrived units into ZoneHold with synced ArchiveTarget (ZERO 3-cell lease expiry!)
+				const bool isHoldPrimitive = task.Primitive == V2PrimitiveId::DefendOrInterceptZone
+					|| task.Primitive == V2PrimitiveId::RetreatAndRegroup
+					|| (task.Primitive == V2PrimitiveId::AttackZone && task.Posture == static_cast<uint8_t>(V2Posture::HoldOrSpecial))
+					|| (task.Primitive == V2PrimitiveId::NavalStrikeZone && task.Posture == static_cast<uint8_t>(V2Posture::HoldOrSpecial));
+
+				if (isHoldPrimitive && distToAnchor <= 8)
+				{
+					if (pLease->Mode != V2LeaseMode::ZoneHold)
+					{
+						pLease->Mode = V2LeaseMode::ZoneHold;
+						V2SyncArchiveTarget(pFoot, task.AnchorCell);
+						pFoot->QueueMission(Mission::Area_Guard, false);
+					}
+				}
+				else if (distToAnchor > 10 && !pFoot->Target
+					&& (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard))
+				{
+					const bool moveOnly = task.Primitive == V2PrimitiveId::RetreatAndRegroup;
+					IssueMemberGroundOrTransportOrder(pHouse, task, pFoot, task.AnchorCell, moveOnly, false);
+				}
+			}
+
+			if (task.TargetNodeId < graph.NodeCount && commitPower > 0)
+				NoteSpatialActiveTaskPresence(pHouse, task.TargetNodeId, commitPower);
+
+			const int32_t elapsed = now - task.CreatedFrame;
+
+			if (task.State == V2TaskState::Completed || task.State == V2TaskState::Aborted)
+				continue;
+
+			if (elapsed < 0 || elapsed >= task.MaxDurationFrames)
+			{
+				const bool timedSuccess = task.Primitive == V2PrimitiveId::DefendOrInterceptZone
+					|| task.Primitive == V2PrimitiveId::SuperweaponStrikeZone
+					|| task.ValueKilled > task.ValueLost;
+				task.State = timedSuccess ? V2TaskState::Completed : V2TaskState::Aborted;
+				continue;
+			}
+
+			if (PrimitiveRequiresUnits(task.Primitive) && aliveCount == 0 && inTransitCount == 0)
+			{
+				task.State = V2TaskState::Aborted;
+				continue;
+			}
+
+			if (task.Primitive == V2PrimitiveId::AirStrikeZone && elapsed >= 90 && airStillFlying == 0)
+			{
+				task.State = V2TaskState::Completed;
+				continue;
+			}
+
+			if (task.Primitive == V2PrimitiveId::RetreatAndRegroup && aliveCount > 0 && inZoneCount * 5 >= aliveCount * 4)
+			{
+				task.OutcomeFlags |= OutcomeSuccess;
+				task.State = V2TaskState::Completed;
+				continue;
+			}
+
+			if (inZoneCount > 0 && task.State == V2TaskState::Moving)
+			{
+				task.State = V2TaskState::Executing;
+				task.StateEnteredFrame = now;
+				task.LastProgressFrame = now;
+			}
+
+			if ((task.Primitive == V2PrimitiveId::AttackZone || task.Primitive == V2PrimitiveId::HarassEcoZone
+				|| task.Primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone)
+				&& task.State == V2TaskState::Executing && now - task.StateEnteredFrame >= 180)
+			{
+				const bool nodeHasEnemy = task.TargetNodeId < graph.NodeCount
+					&& (graph.NodeStats[task.TargetNodeId].EnemyBuildingCost > 0
+						|| graph.NodeStats[task.TargetNodeId].EnemyGroundArmyVal > 0);
+
+				if (!nodeHasEnemy && task.Posture != static_cast<uint8_t>(V2Posture::HoldOrSpecial))
+				{
+					task.OutcomeFlags |= OutcomeSuccess;
+					task.State = V2TaskState::Completed;
+				}
+			}
+		}
+
+		// Finalize and erase terminal tasks cleanly
+		std::erase_if(pState->ActiveTasks, [pHouse](V2TacticalTask& task)
+		{
+			if (task.State == V2TaskState::Completed || task.State == V2TaskState::Aborted)
+			{
+				TerminateTask(pHouse, task, task.State, 0u);
+				return true;
+			}
+
+			return false;
+		});
+	}
+
+	// V2Bridge.h transport-op callbacks (NeuralOpClient::CommanderTask)
+
+	void OnTransportMemberDelivered(HouseClass* pHouse, uint16_t taskId, FootClass* pFoot,
+		int landedZone, CellStruct targetCell, uint8_t targetNodeId, uint8_t posture, DWORD targetUid) noexcept
+	{
+		(void)landedZone;
+		(void)targetNodeId;
+
+		if (!pHouse || !pFoot || !pFoot->IsAlive || pFoot->InLimbo)
+			return;
+
+		auto* const pState = GetHouseTaskState(pHouse);
+
+		if (!pState)
+			return;
+
+		auto* const pTask = FindActiveTask(*pState, taskId);
+
+		if (!pTask)
+		{
+			DetachUnitFromTask(pHouse, pFoot->UniqueID, taskId);
+			V2SyncArchiveTarget(pFoot, pFoot->GetMapCoords());
+			pFoot->QueueMission(Mission::Guard, false);
+			return;
+		}
+
+		pTask->LandedCount++;
+		pTask->LastProgressFrame = Unsorted::CurrentFrame;
+		const CellStruct goalCell = targetCell != CellStruct::Empty ? targetCell : pTask->AnchorCell;
+
+		SetUnitLeaseMode(pHouse, pFoot->UniqueID, V2LeaseMode::Transit, V2TaskPriority::RoutineTask, goalCell);
+		V2SyncArchiveTarget(pFoot, pTask->AnchorCell);
+
+		if (pTask->Primitive == V2PrimitiveId::SpecOpsZone && targetUid != 0u)
+		{
+			for (auto const pBld : BuildingClass::Array)
+			{
+				if (pBld && pBld->UniqueID == targetUid && pBld->IsAlive && !pBld->InLimbo)
+				{
+					if (auto* const pInf = abstract_cast<InfantryClass*>(pFoot))
+					{
+						if (posture == static_cast<uint8_t>(V2Posture::Cautious) && pInf->Type && pInf->Type->Infiltrate)
+						{
+							NeuralAIv1Muscles::AdvanceSpyInfiltration(pHouse, pInf, pBld);
+							return;
+						}
+
+						if (NeuralAIv1Muscles::OrderFootToEnter(pInf, pBld))
+							return;
+					}
+
+					NeuralAIv1Muscles::OrderFootAttack(pFoot, pBld);
+					return;
+				}
+			}
+		}
+
+		if (IsDeployerVehicle(pFoot))
+		{
+			pFoot->SetDestination(nullptr, true);
+			pFoot->QueueMission(Mission::Unload, true);
+			return;
+		}
+
+		if (CellClass* const pCell = MapClass::Instance.TryGetCellAt(goalCell))
+			NeuralAIv1Muscles::OrderFootToAttackMove(pFoot, pCell);
+	}
+
+	void OnTransportMemberReleased(HouseClass* pHouse, uint16_t taskId, DWORD uid, const char* pReason) noexcept
+	{
+		(void)pReason;
+		auto* const pState = GetHouseTaskState(pHouse);
+
+		if (!pState)
+			return;
+
+		if (auto* const pTask = FindActiveTask(*pState, taskId))
+			pTask->OutcomeFlags |= OutcomeAbortedPath;
+
+		DetachUnitFromTask(pHouse, uid, taskId);
+	}
+
+	void OnTransportOpEnded(HouseClass* pHouse, uint16_t taskId, int landed, int lost,
+		int transportsLost, bool failed, const char* pReason) noexcept
+	{
+		(void)lost;
+		(void)pReason;
+		auto* const pState = GetHouseTaskState(pHouse);
+
+		if (!pState)
+			return;
+
+		auto* const pTask = FindActiveTask(*pState, taskId);
+
+		if (!pTask)
+			return;
+
+		if (transportsLost > 0)
+			pTask->OutcomeFlags |= OutcomeTransportLost;
+
+		if (failed && landed == 0)
+		{
+			pTask->OutcomeFlags |= OutcomeAbortedPath | OutcomeFailed;
+			pTask->State = V2TaskState::Aborted;
+		}
+	}
+
+	// Internal event notifications called by V2Lifecycle fan-out
+
+	void NotifyPrimitivesTechnoKilled(TechnoClass* pVictim, TechnoClass* pKiller) noexcept
+	{
+		if (!pVictim)
+			return;
+
+		const int32_t victimVal = UnitValueEstimate(pVictim->GetTechnoType());
+
+		if (pKiller && pKiller->Owner && UseV2Commander(pKiller->Owner))
+		{
+			if (auto* const pState = GetHouseTaskState(pKiller->Owner))
+			{
+				if (auto const* const pLease = FindUnitLeaseConst(*pState, pKiller->UniqueID))
+				{
+					if (auto* const pTask = FindActiveTask(*pState, pLease->TaskId))
+					{
+						pTask->ValueKilled += victimVal;
+						pTask->LastProgressFrame = Unsorted::CurrentFrame;
+					}
+				}
+			}
+		}
+
+		if (pVictim->Owner && UseV2Commander(pVictim->Owner))
+		{
+			if (auto* const pState = GetHouseTaskState(pVictim->Owner))
+			{
+				if (auto const* const pLease = FindUnitLeaseConst(*pState, pVictim->UniqueID))
+				{
+					if (auto* const pTask = FindActiveTask(*pState, pLease->TaskId))
+					{
+						pTask->ValueLost += victimVal;
+
+						if (pKiller)
+						{
+							if (pVictim->WhatAmI() == AbstractType::Aircraft)
+								pTask->OutcomeFlags |= OutcomeStoppedByAA;
+							else if (pKiller->WhatAmI() == AbstractType::Building)
+								pTask->OutcomeFlags |= OutcomeStoppedByDefense;
+							else if (pKiller->CloakState == CloakState::Cloaked)
+								pTask->OutcomeFlags |= OutcomeStoppedByStealth;
+							else
+								pTask->OutcomeFlags |= OutcomeStoppedByArmy;
+						}
+					}
+				}
+
+				DetachUnitFromTask(pVictim->Owner, pVictim->UniqueID);
+			}
+		}
+	}
+
+	void NotifyPrimitivesTechnoDestroyed(TechnoClass* pVictim, TechnoClass* pKiller) noexcept
+	{
+		NotifyPrimitivesTechnoKilled(pVictim, pKiller);
+	}
+
+	void NotifyPrimitivesBuildingDamaged(BuildingClass* pBld, TechnoClass* pAttacker, HouseClass* pAttackerHouse) noexcept
+	{
+		(void)pBld;
+		(void)pAttacker;
+		(void)pAttackerHouse;
+	}
+
+	void NotifyPrimitivesBuildingCaptured(BuildingClass* pBld, HouseClass* pOldOwner, HouseClass* pNewOwner) noexcept
+	{
+		(void)pOldOwner;
+
+		if (!pBld || !pNewOwner || !UseV2Commander(pNewOwner))
+			return;
+
+		auto* const pState = GetHouseTaskState(pNewOwner);
+
+		if (!pState)
+			return;
+
+		for (auto& task : pState->ActiveTasks)
+		{
+			if (task.Primitive == V2PrimitiveId::SpecOpsZone
+				&& (task.FocusTargetUid == pBld->UniqueID || ManhattanDist(pBld->GetMapCoords(), task.AnchorCell) <= 16))
+			{
+				task.ValueKilled += UnitValueEstimate(pBld->Type);
+				task.OutcomeFlags |= OutcomeSuccess;
+				task.State = V2TaskState::Completed;
+				return;
+			}
+		}
+	}
+
+	void NotifyPrimitivesBuildingInfiltrated(TechnoClass* pInfiltrator, BuildingClass* pBld) noexcept
+	{
+		if (!pInfiltrator || !pInfiltrator->Owner || !pBld || !UseV2Commander(pInfiltrator->Owner))
+			return;
+
+		auto* const pState = GetHouseTaskState(pInfiltrator->Owner);
+
+		if (!pState)
+			return;
+
+		if (auto const* const pLease = FindUnitLeaseConst(*pState, pInfiltrator->UniqueID))
+		{
+			if (auto* const pTask = FindActiveTask(*pState, pLease->TaskId))
+			{
+				pTask->ValueKilled += UnitValueEstimate(pBld->Type);
+				pTask->OutcomeFlags |= OutcomeSuccess;
+				pTask->State = V2TaskState::Completed;
+			}
+		}
+	}
+
+	void NotifyPrimitivesSuperWeaponLaunched(SuperClass* pSuper, CellStruct cell) noexcept
+	{
+		(void)pSuper;
+		(void)cell;
+	}
+
+	void NotifyPrimitivesPathFailure(FootClass* pFoot, CellStruct from, CellStruct to, bool hierarchical) noexcept
+	{
+		(void)from;
+		(void)to;
+
+		if (!pFoot || !pFoot->Owner || !UseV2Commander(pFoot->Owner))
+			return;
+
+		auto* const pState = GetHouseTaskState(pFoot->Owner);
+
+		if (!pState)
+			return;
+
+		if (auto const* const pLease = FindUnitLeaseConst(*pState, pFoot->UniqueID))
+		{
+			if (auto* const pTask = FindActiveTask(*pState, pLease->TaskId))
+			{
+				if (hierarchical)
+					pTask->OutcomeFlags |= OutcomeAbortedPath;
+			}
+		}
+	}
+}

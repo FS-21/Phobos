@@ -1,6 +1,26 @@
 // NeuralAI.State.inl: Per-house macro state, ferry / air records, match style, attack sectors and known enemy buildings.
 // Part of NeuralAI.cpp (included in order; one translation unit).
 
+// Forward declarations for modular NeuralAIv2 bridge calls without including NeuralAIv2 headers in NeuralAI.cpp
+namespace NeuralAIv2
+{
+	bool UseV2Commander(const HouseClass* pHouse) noexcept;
+	int RunHouseTick(HouseClass* pHouse, int evalDelay) noexcept;
+	bool MayOrderUnitFromLegacyHelper(const FootClass* pFoot, CellStruct goal, int8_t legacyPriority, bool boarding) noexcept;
+	bool MayApplyLocalCombatReflex(const HouseClass* pHouse, const FootClass* pFoot) noexcept;
+	bool IsTaskActive(const HouseClass* pHouse, uint16_t taskId) noexcept;
+	bool IsTransportReservedByOtherTask(const HouseClass* pHouse, DWORD transportUid, uint16_t askingTaskId) noexcept;
+	void OnTransportMemberDelivered(HouseClass* pHouse, uint16_t taskId, FootClass* pFoot,
+		int landedZone, CellStruct targetCell, uint8_t targetNodeId, uint8_t posture, DWORD targetUid) noexcept;
+	void OnTransportMemberReleased(HouseClass* pHouse, uint16_t taskId, DWORD uid, const char* pReason) noexcept;
+	void OnTransportOpEnded(HouseClass* pHouse, uint16_t taskId, int landed, int lost,
+		int transportsLost, bool failed, const char* pReason) noexcept;
+	bool QueryZoneBuildDirective(HouseClass* pHouse, const BuildingTypeClass* pBldType,
+		CellStruct& outAnchor, int& outGroundZone, uint8_t& outKind) noexcept;
+	void NoteZoneBuildDirectivePlaced(HouseClass* pHouse, const BuildingTypeClass* pBldType, CellStruct cell) noexcept;
+	void NoteZoneBuildDirectiveNoRoom(HouseClass* pHouse, const BuildingTypeClass* pBldType) noexcept;
+}
+
 namespace
 {
 	enum class NeuralThreatCategory : int
@@ -696,7 +716,8 @@ namespace
 		Team,
 		Economy,
 		Strike,
-		Shuttle
+		Shuttle,
+		CommanderTask
 	};
 
 	// What a harvester of a shuttle operation does between its rides (UpdateHarvesterShuttles): it
@@ -747,6 +768,10 @@ namespace
 		CellStruct HoldCell { CellStruct::Empty };
 		// Times a transport set it down on its own land before reaching the landing.
 		int ShortSetDowns { 0 };
+		uint16_t V2TaskId { 0u };
+		uint8_t V2TargetNode { 255u };
+		uint8_t V2Posture { 0u };
+		DWORD V2TargetUid { 0u };
 	};
 
 	// A surface on the way of a planned route (PlanOpRoute): the ground of a cell or, with Deck, the deck
@@ -902,6 +927,8 @@ namespace
 		int ShuttleCredits { 0 };
 		// Since when the shuttle waits to end for its transports to set their loads down (-1: not waiting).
 		int LoadDropWaitSince { -1 };
+		uint16_t V2TaskId { 0u };
+		bool V2SameLandDrop { false };
 		bool Over { false };
 		const char* EndReason { "" };
 		std::vector<NeuralOpMember> Members;
@@ -6616,6 +6643,12 @@ namespace
 		if (!pFoot || !pFoot->Owner || pFoot->Owner->ArrayIndex < 0 || pFoot->Owner->ArrayIndex >= 32)
 			return true;
 
+		if (NeuralAIv2::UseV2Commander(pFoot->Owner))
+		{
+			return NeuralAIv2::MayOrderUnitFromLegacyHelper(pFoot, goal,
+				static_cast<int8_t>(CurrentOrderPriority), boarding);
+		}
+
 		// A vehicle its war factory still unloads takes no order of ours, whatever its priority.
 		if (IsLeavingItsFactory(pFoot))
 		{
@@ -6742,6 +6775,9 @@ namespace
 	void NoteOrderLease(TechnoClass* pTechno, const char* file, int line)
 	{
 		if (!pTechno || !pTechno->Owner || pTechno->Owner->ArrayIndex < 0 || pTechno->Owner->ArrayIndex >= 32)
+			return;
+
+		if (NeuralAIv2::UseV2Commander(pTechno->Owner))
 			return;
 
 		const AbstractType kind = pTechno->WhatAmI();
