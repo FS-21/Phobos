@@ -16,6 +16,7 @@
 #include <BuildingClass.h>
 #include <BuildingTypeClass.h>
 #include <Ext/House/Body.h>
+#include <FactoryClass.h>
 #include <HouseClass.h>
 #include <InfantryClass.h>
 #include <InfantryTypeClass.h>
@@ -368,6 +369,24 @@ namespace NeuralAIv2
 
 				if (pType && pType->Cost > 0)
 					nw[static_cast<size_t>(hIdx)] += pType->Cost;
+			}
+
+			for (auto const pFac : FactoryClass::Array)
+			{
+				if (!pFac || !pFac->Owner || !pFac->Object || !pFac->Object->InLimbo
+					|| pFac->OriginalBalance <= 0)
+				{
+					continue;
+				}
+
+				const int hIdx = pFac->Owner->ArrayIndex;
+
+				if (hIdx < 0 || hIdx >= static_cast<int>(V2MaxHouses))
+					continue;
+
+				const int32_t paid = std::clamp<int32_t>(pFac->OriginalBalance - pFac->Balance,
+					0, pFac->OriginalBalance);
+				nw[static_cast<size_t>(hIdx)] += paid;
 			}
 
 			const int32_t ownNw = nw[static_cast<size_t>(pHouse->ArrayIndex)];
@@ -867,10 +886,10 @@ namespace NeuralAIv2
 							break;
 
 						const V2CandEntry& cand = qList.Entries[static_cast<size_t>(ci)];
-						const uint8_t roleSlot = (ci == 0 || !cand.Type)
+						const uint8_t roleSlot = (!cand.Type || cand.EngineTypeIdx < 0)
 							? static_cast<uint8_t>(V2BackpackProdRoleWaitSave)
 							: std::min<uint8_t>(14u, static_cast<uint8_t>(GetCachedRoleId(cand.Type)));
-						const uint16_t typeBucket = (ci == 0 || !cand.Type || !cand.Type->ID[0])
+						const uint16_t typeBucket = (!cand.Type || cand.EngineTypeIdx < 0 || !cand.Type->ID[0])
 							? static_cast<uint16_t>(0xFFFFu)
 							: ComputeBackpackTypeHash512(cand.Type->ID);
 						int32_t biasQ10 = static_cast<int32_t>(GetBackpackProdRoleBiasQ10(bpkCtx, q, roleSlot));
@@ -900,16 +919,16 @@ namespace NeuralAIv2
 
 				if (bpkActive && IsBackpackLearningEnabled())
 				{
-					const uint8_t pickedRole = (chosenCand == 0 || !picked.Type)
+					const uint8_t pickedRole = (!picked.Type || picked.EngineTypeIdx < 0)
 						? static_cast<uint8_t>(V2BackpackProdRoleWaitSave)
 						: std::min<uint8_t>(14u, static_cast<uint8_t>(GetCachedRoleId(picked.Type)));
-					const uint16_t pickedBucket = (chosenCand == 0 || !picked.Type || !picked.Type->ID[0])
+					const uint16_t pickedBucket = (!picked.Type || picked.EngineTypeIdx < 0 || !picked.Type->ID[0])
 						? static_cast<uint16_t>(0xFFFFu)
 						: ComputeBackpackTypeHash512(picked.Type->ID);
 					RecordBackpackProdPick(houseIdx, bpkCtx, q, pickedRole, pickedBucket);
 				}
 
-				NoteHistoryPick(pHouse, q, picked.Type, picked.EngineTypeIdx, chosenCand == 0, INVALID_NODE);
+				NoteHistoryPick(pHouse, q, picked.Type, picked.EngineTypeIdx, picked.EngineTypeIdx < 0, INVALID_NODE);
 			}
 
 			PublishV2ProductionPicks(pHouse, prodDec);

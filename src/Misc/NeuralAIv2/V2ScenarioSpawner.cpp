@@ -5,6 +5,7 @@
 #include <BuildingClass.h>
 #include <BuildingTypeClass.h>
 #include <CellClass.h>
+#include <FactoryClass.h>
 #include <FootClass.h>
 #include <HouseClass.h>
 #include <InfantryClass.h>
@@ -977,6 +978,19 @@ namespace NeuralAIv2
 
 				if (pType && pType->Cost > 0)
 					total += pType->Cost;
+			}
+
+			for (auto const pFac : FactoryClass::Array)
+			{
+				if (!pFac || pFac->Owner != pHouse || !pFac->Object || !pFac->Object->InLimbo
+					|| pFac->OriginalBalance <= 0)
+				{
+					continue;
+				}
+
+				const int32_t paid = std::clamp<int32_t>(pFac->OriginalBalance - pFac->Balance,
+					0, pFac->OriginalBalance);
+				total += paid;
 			}
 
 			return total;

@@ -106,9 +106,12 @@ namespace NeuralAIv2
 		// select top (maxReal) by (InProductionNow DESC, OwnsNativeSide DESC, Cost DESC, ArrayIndex ASC),
 		// then emit selected entries in strict ascending ArrayIndex order.
 		void FinalizeQueueCandidates(V2QueueCandList& qList, std::vector<V2CandEntry>& rawReal,
-			uint16_t maxTotalCands, uint8_t& inOutPoolOffset) noexcept
+			uint16_t maxTotalCands, uint8_t& inOutPoolOffset, bool allowWait = true) noexcept
 		{
-			const size_t maxReal = maxTotalCands > 1u ? static_cast<size_t>(maxTotalCands - 1u) : 0u;
+			const bool includeWait = allowWait || rawReal.empty();
+			const size_t maxReal = includeWait
+				? (maxTotalCands > 1u ? static_cast<size_t>(maxTotalCands - 1u) : 0u)
+				: static_cast<size_t>(maxTotalCands);
 
 			if (rawReal.size() > maxReal)
 			{
@@ -136,14 +139,16 @@ namespace NeuralAIv2
 			qList.PoolOffset = inOutPoolOffset;
 			qList.Count = 0u;
 
-			// Candidate 0 is ALWAYS Wait/Save (EngineTypeIdx = -1)
-			V2CandEntry waitEntry {};
-			waitEntry.EngineTypeIdx = -1;
-			waitEntry.Type = nullptr;
-			waitEntry.IsInProgress = false;
-			waitEntry.OwnsNativeSide = true;
-			waitEntry.Cost = 0;
-			qList.Entries[qList.Count++] = waitEntry;
+			if (includeWait)
+			{
+				V2CandEntry waitEntry {};
+				waitEntry.EngineTypeIdx = -1;
+				waitEntry.Type = nullptr;
+				waitEntry.IsInProgress = false;
+				waitEntry.OwnsNativeSide = true;
+				waitEntry.Cost = 0;
+				qList.Entries[qList.Count++] = waitEntry;
+			}
 
 			for (auto const& item : rawReal)
 			{
@@ -566,14 +571,23 @@ namespace NeuralAIv2
 						refineryLegal.push_back(entry);
 				}
 
+				int minPowerCost = INT32_MAX;
+
+				for (auto const& e : powerLegal)
+				{
+					if (e.Cost < minPowerCost)
+						minPowerCost = e.Cost;
+				}
+
 				// Hard Blackout Shield: during actual blackout, restrict Q0 to power-positive buildings if legal
 				if (outPool.InBlackout && !powerLegal.empty())
 				{
+					const bool allowWait = !(money >= minPowerCost || hasActiveIncome);
 					q0.Open = true;
 					q0.LayerALocked = false;
 					outPool.LayerAMask |= (1u << 0);
 					outPool.OpenMask |= (1u << 0);
-					FinalizeQueueCandidates(q0, powerLegal, QUEUE_MAX_CANDS[0], poolCursor);
+					FinalizeQueueCandidates(q0, powerLegal, QUEUE_MAX_CANDS[0], poolCursor, allowWait);
 				}
 				else if (activeBldInProg >= 0)
 				{
@@ -586,17 +600,25 @@ namespace NeuralAIv2
 					&& minRefCost < INT32_MAX && static_cast<int64_t>(money) < static_cast<int64_t>(minRefCost) + 600LL
 					&& !refineryLegal.empty())
 				{
+					const bool allowWait = !(money >= minRefCost);
 					q0.Open = true;
 					q0.LayerALocked = false;
 					outPool.LayerAMask |= (1u << 0);
 					outPool.OpenMask |= (1u << 0);
-					FinalizeQueueCandidates(q0, refineryLegal, QUEUE_MAX_CANDS[0], poolCursor);
+					FinalizeQueueCandidates(q0, refineryLegal, QUEUE_MAX_CANDS[0], poolCursor, allowWait);
 				}
 				else if (!allLegal.empty())
 				{
+					const bool zeroIncNoWait = !outPool.InBlackout && !hasActiveIncome && ownedRefineries == 0
+						&& ((hasLegalRefinery && money >= minRefCost)
+							|| (!hasLegalRefinery && !powerLegal.empty() && money >= minPowerCost));
+
+					if (zeroIncNoWait)
+						outPool.LayerAMask |= (1u << 0);
+
 					q0.Open = true;
 					outPool.OpenMask |= (1u << 0);
-					FinalizeQueueCandidates(q0, allLegal, QUEUE_MAX_CANDS[0], poolCursor);
+					FinalizeQueueCandidates(q0, allLegal, QUEUE_MAX_CANDS[0], poolCursor, !zeroIncNoWait);
 				}
 			}
 		}
@@ -688,6 +710,7 @@ namespace NeuralAIv2
 
 			std::vector<V2CandEntry> vehLegal;
 			std::vector<V2CandEntry> shipLegal;
+			bool hasHarvInVehLegal = false;
 
 			if (scanQ2 || scanQ3)
 			{
@@ -723,8 +746,9 @@ namespace NeuralAIv2
 						continue;
 
 					const int cost = std::max(0, pUnit->GetActualCost(pHouse));
-					const bool isEcoRec = pUnit->Harvester || pUnit->ResourceGatherer || pUnit->Weeder
-						|| pUnit->Enslaves != nullptr || isMcv;
+					const bool isHarvUnit = pUnit->Harvester || pUnit->ResourceGatherer || pUnit->Weeder
+						|| pUnit->Enslaves != nullptr;
+					const bool isEcoRec = isHarvUnit || isMcv;
 
 					if (!hasActiveIncome && !isInProg && !isEcoRec)
 					{
@@ -746,9 +770,16 @@ namespace NeuralAIv2
 					entry.Cost = cost;
 
 					if (isNaval)
+					{
 						shipLegal.push_back(entry);
+					}
 					else
+					{
 						vehLegal.push_back(entry);
+
+						if (isHarvUnit)
+							hasHarvInVehLegal = true;
+					}
 				}
 			}
 
@@ -771,9 +802,15 @@ namespace NeuralAIv2
 
 					if (!vehLegal.empty())
 					{
+						const bool harvRecNoWait = !hasActiveIncome && ownedRefineries > 0 && ownedHarvesters == 0
+							&& hasHarvInVehLegal && minHarvCost < INT32_MAX && money >= minHarvCost;
+
+						if (harvRecNoWait)
+							outPool.LayerAMask |= (1u << 2);
+
 						q2.Open = true;
 						outPool.OpenMask |= (1u << 2);
-						FinalizeQueueCandidates(q2, vehLegal, QUEUE_MAX_CANDS[2], poolCursor);
+						FinalizeQueueCandidates(q2, vehLegal, QUEUE_MAX_CANDS[2], poolCursor, !harvRecNoWait);
 					}
 					else if (ecoReserveCost > 0)
 					{
