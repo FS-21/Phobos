@@ -65,5 +65,6 @@ namespace NeuralAIv2
 	void SetZoneBuildDirective(HouseClass* pHouse, const ZoneBuildDirective& directive) noexcept;
 	void PruneExpiredBuildDirectives(HouseClass* pHouse) noexcept;
 	bool HasActiveBuildDirectiveForNode(const HouseClass* pHouse, uint8_t nodeId, V2BuildDirectiveKind& outKind) noexcept;
+	bool HasAnyActiveBuildDirective(const HouseClass* pHouse) noexcept;
 	bool BuildingMatchesZoneDirective(const HouseClass* pHouse, const BuildingTypeClass* pBldType) noexcept;
 }
