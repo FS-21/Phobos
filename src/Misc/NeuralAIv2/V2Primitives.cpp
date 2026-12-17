@@ -499,6 +499,13 @@ namespace NeuralAIv2
 			if (primitive == V2PrimitiveId::ScoutZone && forceFrac == static_cast<uint8_t>(V2ForceFrac::Pct25))
 				keepCount = 1u;
 
+			// Anti-trickle cohesion floor: bring at least 2 units on Assault/NavalStrike when >= 2 eligible units exist
+			if ((primitive == V2PrimitiveId::AttackZone || primitive == V2PrimitiveId::NavalStrikeZone)
+				&& pool.size() >= 2u && keepCount < 2u)
+			{
+				keepCount = 2u;
+			}
+
 			if (keepCount < pool.size())
 				pool.resize(keepCount);
 
@@ -1457,15 +1464,30 @@ namespace NeuralAIv2
 		}
 		case V2PrimitiveId::NavalStrikeZone:
 		{
-			TechnoClass* const pCoastal = (task.Posture == static_cast<uint8_t>(V2Posture::Aggressive))
-				? FindBestEnemyInNode(pHouse, anchorCell, 16, false, true, false)
+			const bool isHold = task.Posture == static_cast<uint8_t>(V2Posture::HoldOrSpecial);
+			TechnoClass* const pCoastal = !isHold
+				? FindBestEnemyInNode(pHouse, anchorCell, 18, false, true, false)
 				: nullptr;
+			TechnoClass* const pNavalEnemy = (!isHold && pCoastal && pCoastal->WhatAmI() == AbstractType::Unit
+				&& static_cast<const UnitClass*>(pCoastal)->Type && static_cast<const UnitClass*>(pCoastal)->Type->Naval)
+				? pCoastal
+				: nullptr;
+
+			if (pCoastal)
+				task.FocusTargetUid = pCoastal->UniqueID;
 
 			for (auto const& r : recruits)
 			{
 				if (pCoastal && r.RoleId == static_cast<uint8_t>(V2RoleId::NavalSiege))
 				{
 					NeuralAIv1Muscles::OrderFootAttack(r.Foot, pCoastal);
+					continue;
+				}
+
+				if (pNavalEnemy && (r.RoleId == static_cast<uint8_t>(V2RoleId::NavalSurface)
+					|| r.RoleId == static_cast<uint8_t>(V2RoleId::SubASW)))
+				{
+					NeuralAIv1Muscles::OrderFootAttack(r.Foot, pNavalEnemy);
 					continue;
 				}
 
@@ -1785,8 +1807,19 @@ namespace NeuralAIv2
 				else if (distToAnchor > 10 && !pFoot->Target
 					&& (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard))
 				{
-					const bool moveOnly = task.Primitive == V2PrimitiveId::RetreatAndRegroup;
-					IssueMemberGroundOrTransportOrder(pHouse, task, pFoot, task.AnchorCell, moveOnly, false);
+					if (task.Primitive == V2PrimitiveId::NavalStrikeZone)
+					{
+						if (CellClass* const pNavalCell = NeuralAIv1Muscles::NearestReachableNavalCell(pFoot, task.AnchorCell))
+						{
+							V2SyncArchiveTarget(pFoot, pNavalCell->MapCoords);
+							NeuralAIv1Muscles::OrderFootToAttackMove(pFoot, pNavalCell);
+						}
+					}
+					else
+					{
+						const bool moveOnly = task.Primitive == V2PrimitiveId::RetreatAndRegroup;
+						IssueMemberGroundOrTransportOrder(pHouse, task, pFoot, task.AnchorCell, moveOnly, false);
+					}
 				}
 			}
 
@@ -1848,12 +1881,15 @@ namespace NeuralAIv2
 			}
 
 			if ((task.Primitive == V2PrimitiveId::AttackZone || task.Primitive == V2PrimitiveId::HarassEcoZone
-				|| task.Primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone)
+				|| task.Primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone
+				|| task.Primitive == V2PrimitiveId::NavalStrikeZone)
 				&& task.State == V2TaskState::Executing && now - task.StateEnteredFrame >= 180)
 			{
 				const bool nodeHasEnemy = task.TargetNodeId < graph.NodeCount
 					&& (graph.NodeStats[task.TargetNodeId].EnemyBuildingCost > 0
-						|| graph.NodeStats[task.TargetNodeId].EnemyGroundArmyVal > 0);
+						|| graph.NodeStats[task.TargetNodeId].EnemyGroundArmyVal > 0
+						|| (task.Primitive == V2PrimitiveId::NavalStrikeZone
+							&& graph.NodeStats[task.TargetNodeId].EnemyNavalVal > 0));
 
 				if (!nodeHasEnemy && task.Posture != static_cast<uint8_t>(V2Posture::HoldOrSpecial))
 				{

@@ -11,14 +11,18 @@
 #include <BulletTypeClass.h>
 #include <FactoryClass.h>
 #include <HouseClass.h>
+#include <InfantryClass.h>
 #include <InfantryTypeClass.h>
 #include <TechnoClass.h>
 #include <TechnoTypeClass.h>
 #include <UnitClass.h>
 #include <UnitTypeClass.h>
+#include <WarheadTypeClass.h>
 #include <WeaponTypeClass.h>
 #include <Ext/BuildingType/Body.h>
 #include <Ext/House/Body.h>
+#include <Ext/TechnoType/Body.h>
+#include <Ext/WeaponType/Body.h>
 
 #include <algorithm>
 #include <vector>
@@ -154,6 +158,102 @@ namespace NeuralAIv2
 				&& pBld->PowersUpBuilding[0] == '\0'
 				&& pBld->FreeUnit == nullptr
 				&& (pBld->Radar || pBld->SpySat || pBld->TechLevel >= 2);
+		}
+
+		bool IsWeaponSuicideOrFeedbackV2(const WeaponTypeClass* pWep) noexcept
+		{
+			if (!pWep)
+				return false;
+
+			if (pWep->Suicide)
+				return true;
+
+			auto const pWepExt = WeaponTypeExt::TryFetch(pWep);
+			return pWepExt && pWepExt->FeedbackWeapon.Get() != nullptr;
+		}
+
+		bool IsAAOnlyTechnoTypeV2(const TechnoTypeClass* pType) noexcept
+		{
+			if (!pType)
+				return false;
+
+			bool hasAA = false;
+			bool hasAG = false;
+
+			for (int i = 0; i < 2; ++i)
+			{
+				auto const* const pWep = pType->GetWeapon(i, false).WeaponType;
+
+				if (!pWep || pWep->Damage <= 0)
+					continue;
+
+				if (pWep->Projectile && pWep->Projectile->AA)
+					hasAA = true;
+
+				if (!pWep->Projectile || pWep->Projectile->AG)
+					hasAG = true;
+			}
+
+			return hasAA && !hasAG;
+		}
+
+		bool IsDogInfantryV2(const InfantryTypeClass* pInf) noexcept
+		{
+			return pInf && (pInf->Doggie || pInf->Natural);
+		}
+
+		bool IsSuicideInfantryV2(const InfantryTypeClass* pInf) noexcept
+		{
+			if (!pInf)
+				return false;
+
+			return IsWeaponSuicideOrFeedbackV2(pInf->GetWeapon(0, false).WeaponType);
+		}
+
+		bool IsSpyInfantryV2(const InfantryTypeClass* pInf) noexcept
+		{
+			return pInf && pInf->Infiltrate && pInf->Agent;
+		}
+
+		bool IsTransportUnitV2(const UnitTypeClass* pUnit) noexcept
+		{
+			if (!pUnit || pUnit->Harvester || pUnit->ResourceGatherer || pUnit->Weeder
+				|| pUnit->Enslaves != nullptr
+				|| (pUnit->DeploysInto && pUnit->DeploysInto->ConstructionYard))
+			{
+				return false;
+			}
+
+			if (pUnit->Passengers >= 3 && !pUnit->OpenTopped)
+				return true;
+
+			auto const pExt = TechnoTypeExt::TryFetch(pUnit);
+			return pExt && pExt->Carryall;
+		}
+
+		bool IsParasiteOrSuicideUnitV2(const UnitTypeClass* pUnit) noexcept
+		{
+			if (!pUnit)
+				return false;
+
+			auto const* const pWep = pUnit->GetWeapon(0, false).WeaponType;
+
+			if (!pWep)
+				return false;
+
+			if (IsWeaponSuicideOrFeedbackV2(pWep))
+				return true;
+
+			return pWep->Warhead && pWep->Warhead->Parasite;
+		}
+
+		bool IsMindControlUnitV2(const UnitTypeClass* pUnit) noexcept
+		{
+			if (!pUnit)
+				return false;
+
+			auto const* const pWep = pUnit->GetWeapon(0, false).WeaponType;
+			return pWep && pWep->Warhead && pWep->Warhead->MindControl;
 		}
 
 		// Deterministic truncation key aligned 1:1 with phase2_spatial_observation.md and phase2_rl_curriculum.md:
@@ -329,14 +429,18 @@ namespace NeuralAIv2
 				facCatCounts[static_cast<size_t>(cat)]++;
 		}
 
-		// Fog-fair enemy air presence check (spatial graph intel + known enemy airfields)
+		// Fog-fair enemy air presence and water-crossing topology checks
 		bool enemyAirPresent = graph.Intel.EnemyAirThreatVal > 0 || graph.Intel.AirCombatActive != 0u;
+		bool mapNeedsWaterTransport = pHouse->NumShipyards > 0;
 		const uint8_t graphNodes = std::min<uint8_t>(graph.NodeCount, MAX_SPATIAL_NODES);
 
-		for (uint8_t ni = 0u; ni < graphNodes && !enemyAirPresent; ++ni)
+		for (uint8_t ni = 0u; ni < graphNodes; ++ni)
 		{
 			if (graph.NodeStats[ni].EnemyAirVal > 0)
 				enemyAirPresent = true;
+
+			if (ni > 0u && (graph.EdgeMatrix[0][ni] & (EdgeBit::UsefulWaterCrossing | EdgeBit::BrokenBridge)) != 0u)
+				mapNeedsWaterTransport = true;
 		}
 
 		if (!enemyAirPresent)
@@ -360,20 +464,72 @@ namespace NeuralAIv2
 			}
 		}
 
+		int ownedDogs = 0;
+		int ownedSuicideInf = 0;
+		int ownedEngineers = 0;
+		int ownedSpies = 0;
+		int ownedAAOnlyInf = 0;
+		int ownedCombatInf = 0;
+
+		for (auto const pInf : InfantryClass::Array)
+		{
+			if (!pInf || pInf->Owner != pHouse || !pInf->IsAlive || pInf->InLimbo || !pInf->Type)
+				continue;
+
+			if (IsDogInfantryV2(pInf->Type))
+				ownedDogs++;
+			else if (IsSuicideInfantryV2(pInf->Type))
+				ownedSuicideInf++;
+			else if (pInf->Type->Engineer)
+				ownedEngineers++;
+			else if (IsSpyInfantryV2(pInf->Type))
+				ownedSpies++;
+			else
+			{
+				ownedCombatInf++;
+
+				if (IsAAOnlyTechnoTypeV2(pInf->Type))
+					ownedAAOnlyInf++;
+			}
+		}
+
+		int ownedTransports = 0;
+		int ownedParasiteOrSuicideVeh = 0;
+		int ownedMindControlVeh = 0;
+		int ownedAAOnlyUnits = 0;
+		int ownedCombatVehs = 0;
+
 		for (auto const pUnit : UnitClass::Array)
 		{
 			if (!pUnit || pUnit->Owner != pHouse || !pUnit->IsAlive || pUnit->InLimbo || !pUnit->Type)
 				continue;
 
-			if (pUnit->Type->Harvester || pUnit->Type->ResourceGatherer || pUnit->Type->Weeder
-				|| pUnit->Type->Enslaves != nullptr)
-			{
-				ownedHarvesters++;
-			}
+			const bool isHarv = pUnit->Type->Harvester || pUnit->Type->ResourceGatherer || pUnit->Type->Weeder
+				|| pUnit->Type->Enslaves != nullptr;
+			const bool isMcv = pUnit->Type->DeploysInto && pUnit->Type->DeploysInto->ConstructionYard;
 
-			if (pUnit->Type->DeploysInto && pUnit->Type->DeploysInto->ConstructionYard)
+			if (isHarv)
+				ownedHarvesters++;
+
+			if (isMcv)
 				ownsUndeployedMcv++;
+
+			if (IsTransportUnitV2(pUnit->Type))
+				ownedTransports++;
+			else if (IsParasiteOrSuicideUnitV2(pUnit->Type))
+				ownedParasiteOrSuicideVeh++;
+			else if (IsMindControlUnitV2(pUnit->Type))
+				ownedMindControlVeh++;
+			else if (!isHarv && !isMcv)
+			{
+				ownedCombatVehs++;
+
+				if (IsAAOnlyTechnoTypeV2(pUnit->Type))
+					ownedAAOnlyUnits++;
+			}
 		}
+
+		const int ownedRealCombatUnits = ownedCombatVehs + ownedCombatInf / 2;
 
 		const bool hasActiveIncome = (ownedHarvesters > 0 && ownedRefineries > 0) || ownedCashProduces > 0;
 		const int netPower = pHouse->PowerOutput - pHouse->PowerDrain;
@@ -704,7 +860,14 @@ namespace NeuralAIv2
 							continue;
 					}
 
-					// Base Defense and AA-Only Turret Shield: block turret spam before army factories or without enemy air
+					// Shipyard Duplicate Shield: avoid wasting credits on 2nd Shipyard before strong economy
+					if (!isInProg && cat == 2 && facCatCounts[2] >= 1)
+					{
+						if (facCatCounts[2] >= 2 || ownedRefineries < 3 || money < 3500)
+							continue;
+					}
+
+					// Base Defense and AA-Only Turret Shield: tie defense cap to real army size and block AA without enemy air
 					if (!isInProg && IsBaseDefenseStructV2(pBld))
 					{
 						if (pHouse->NumBarracks == 0 && pHouse->NumWarFactories == 0 && ownedBaseDefenses >= 1)
@@ -713,7 +876,7 @@ namespace NeuralAIv2
 						if (IsAAOnlyDefenseV2(pBld) && ownedAADefenses >= 2 && !enemyAirPresent)
 							continue;
 
-						const int maxBaseDefs = std::min(16, 4 + pHouse->NumBarracks * 2 + pHouse->NumWarFactories * 3);
+						const int maxBaseDefs = std::clamp(2 + ownedRealCombatUnits / 2 + pHouse->NumWarFactories * 2, 2, 14);
 
 						if (ownedBaseDefenses >= maxBaseDefs)
 							continue;
@@ -848,6 +1011,25 @@ namespace NeuralAIv2
 					if (!isInProg && NeuralAIv1Muscles::IsProductionBanned(pHouse, 2, pInf->ArrayIndex))
 						continue;
 
+					// v1-Inspired Infantry Support Caps: prevent Dog/Suicide/Engineer/Spy/idle-AA spam so Q1 builds real troops
+					if (!isInProg)
+					{
+						if (IsDogInfantryV2(pInf) && ownedDogs >= 3)
+							continue;
+
+						if (IsSuicideInfantryV2(pInf) && ownedSuicideInf >= 2)
+							continue;
+
+						if (pInf->Engineer && ownedEngineers >= 4)
+							continue;
+
+						if (IsSpyInfantryV2(pInf) && ownedSpies >= 2)
+							continue;
+
+						if (!enemyAirPresent && IsAAOnlyTechnoTypeV2(pInf) && ownedAAOnlyInf >= 2)
+							continue;
+					}
+
 					const int cost = std::max(0, pInf->GetActualCost(pHouse));
 
 					if (!hasActiveIncome && !isInProg && !pInf->Engineer)
@@ -958,6 +1140,37 @@ namespace NeuralAIv2
 						const int maxHarvs = std::clamp(ownedRefineries * 2, 2, 5);
 
 						if (ownedHarvesters >= maxHarvs)
+							continue;
+					}
+
+					// v1-Inspired Support/Transport/Specialist Vehicle & Naval Caps: prevent Nighthawk/LCRF/TerrorDrone/idle-AA spam
+					if (!isInProg && !isHarvUnit && !isMcv)
+					{
+						if (IsTransportUnitV2(pUnit))
+						{
+							const int maxTransports = mapNeedsWaterTransport ? 3 : 1;
+
+							if (ownedTransports >= maxTransports)
+								continue;
+						}
+
+						if (IsParasiteOrSuicideUnitV2(pUnit))
+						{
+							const int maxParasite = ownedCombatVehs >= 4 ? 3 : 2;
+
+							if (ownedParasiteOrSuicideVeh >= maxParasite)
+								continue;
+						}
+
+						if (IsMindControlUnitV2(pUnit))
+						{
+							const int maxMindCtrl = std::max(2, ownedCombatVehs / 4);
+
+							if (ownedMindControlVeh >= maxMindCtrl)
+								continue;
+						}
+
+						if (!enemyAirPresent && IsAAOnlyTechnoTypeV2(pUnit) && ownedAAOnlyUnits >= 1)
 							continue;
 					}
 

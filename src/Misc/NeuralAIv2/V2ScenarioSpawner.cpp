@@ -104,7 +104,13 @@ namespace NeuralAIv2
 			int32_t InitialRoleBAir { 0 };
 			int32_t InitialRoleBStealth { 0 };
 			int32_t InitialRoleBHarvesters { 0 };
+			int32_t InitialRoleACoastalInfra { 0 };
+			int32_t InitialRoleBCoastalInfra { 0 };
 			int32_t InitialRoleANetWorth { 0 };
+			int32_t HomeGroundZoneA { -1 };
+			int32_t HomeGroundZoneB { -1 };
+			CellStruct HomeCellA { CellStruct::Empty };
+			CellStruct HomeCellB { CellStruct::Empty };
 			int32_t TechHoldFramesA { 0 };
 			int32_t TechHoldFramesB { 0 };
 			std::vector<DWORD> InitialRushUids;
@@ -123,7 +129,13 @@ namespace NeuralAIv2
 				this->InitialRoleBAir = 0;
 				this->InitialRoleBStealth = 0;
 				this->InitialRoleBHarvesters = 0;
+				this->InitialRoleACoastalInfra = 0;
+				this->InitialRoleBCoastalInfra = 0;
 				this->InitialRoleANetWorth = 0;
+				this->HomeGroundZoneA = -1;
+				this->HomeGroundZoneB = -1;
+				this->HomeCellA = CellStruct::Empty;
+				this->HomeCellB = CellStruct::Empty;
 				this->TechHoldFramesA = 0;
 				this->TechHoldFramesB = 0;
 				this->InitialRushUids.clear();
@@ -1016,6 +1028,90 @@ namespace NeuralAIv2
 			return total;
 		}
 
+		bool IsSlaveMinerBuildingType(const BuildingTypeClass* pBld) noexcept
+		{
+			return pBld && (pBld->Enslaves != nullptr || pBld->ResourceGatherer);
+		}
+
+		int CountHouseHarvestersAndMiners(const HouseClass* pHouse) noexcept
+		{
+			if (!pHouse)
+				return 0;
+
+			int count = 0;
+
+			for (auto const pUnit : UnitClass::Array)
+			{
+				if (pUnit && pUnit->IsAlive && !pUnit->InLimbo && pUnit->Owner == pHouse
+					&& pUnit->Type && IsHarvesterOnlyType(pUnit->Type))
+				{
+					count++;
+				}
+			}
+
+			for (auto const pBld : pHouse->Buildings)
+			{
+				if (pBld && pBld->IsAlive && !pBld->InLimbo && pBld->Type && IsSlaveMinerBuildingType(pBld->Type))
+					count++;
+			}
+
+			return count;
+		}
+
+		int32_t CountHouseCoastalInfraValue(const HouseClass* pHouse) noexcept
+		{
+			if (!pHouse)
+				return 0;
+
+			int32_t val = 0;
+
+			for (auto const pBld : pHouse->Buildings)
+			{
+				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type)
+					continue;
+
+				const bool isShipyard = pBld->Type->Factory == AbstractType::UnitType && pBld->Type->Naval;
+				const bool isRef = pBld->Type->Refinery || pBld->Type->ResourceDestination;
+
+				if (!isShipyard && !isRef)
+					continue;
+
+				const int maxHp = std::max(1, pBld->Type->Strength);
+				const int hp = std::clamp(pBld->Health, 0, maxHp);
+				const int weight = isShipyard ? 2000 : 1200;
+				val += static_cast<int32_t>((static_cast<int64_t>(weight) * hp) / maxHp);
+			}
+
+			return val;
+		}
+
+		int32_t CountHouseNavalFleetValue(const HouseClass* pHouse) noexcept
+		{
+			if (!pHouse)
+				return 0;
+
+			int32_t val = 0;
+
+			for (auto const pUnit : UnitClass::Array)
+			{
+				if (!pUnit || !pUnit->IsAlive || pUnit->InLimbo || pUnit->Owner != pHouse || !pUnit->Type || !pUnit->Type->Naval)
+					continue;
+
+				const int maxHp = std::max(1, pUnit->Type->Strength);
+				const int hp = std::clamp(pUnit->Health, 0, maxHp);
+				const int cost = std::max(200, pUnit->Type->Cost);
+				val += static_cast<int32_t>((static_cast<int64_t>(cost) * hp) / maxHp);
+			}
+
+			return val;
+		}
+
+		int ManhattanDistCells(CellStruct a, CellStruct b) noexcept
+		{
+			return std::abs(static_cast<int>(a.X) - static_cast<int>(b.X))
+				+ std::abs(static_cast<int>(a.Y) - static_cast<int>(b.Y));
+		}
+
 		int CountHouseRefineries(const HouseClass* pHouse) noexcept
 		{
 			if (!pHouse)
@@ -1472,9 +1568,6 @@ namespace NeuralAIv2
 			if (pTechno->WhatAmI() == AbstractType::Aircraft)
 				ScenarioState.InitialRoleBAir++;
 
-			if (IsHarvesterOnlyType(pType))
-				ScenarioState.InitialRoleBHarvesters++;
-
 			if (pType->Cloakable || (pTechno->WhatAmI() == AbstractType::Infantry
 				&& static_cast<const InfantryTypeClass*>(pType)->Infiltrate))
 			{
@@ -1482,7 +1575,19 @@ namespace NeuralAIv2
 			}
 		}
 
+		ScenarioState.InitialRoleBHarvesters = CountHouseHarvestersAndMiners(pRoleB);
+		ScenarioState.InitialRoleACoastalInfra = std::max<int32_t>(1, CountHouseCoastalInfraValue(pRoleA));
+		ScenarioState.InitialRoleBCoastalInfra = std::max<int32_t>(1, CountHouseCoastalInfraValue(pRoleB));
+		ScenarioState.HomeCellA = GetHouseHomeCell(pRoleA);
+		ScenarioState.HomeCellB = GetHouseHomeCell(pRoleB);
+		ScenarioState.HomeGroundZoneA = MapClass::Instance.GetMovementZoneType(ScenarioState.HomeCellA, MovementZone::Normal, false);
+		ScenarioState.HomeGroundZoneB = MapClass::Instance.GetMovementZoneType(ScenarioState.HomeCellB, MovementZone::Normal, false);
 		ScenarioState.InitialRoleANetWorth = std::max(1, ComputeHouseNetWorthInt(pRoleA));
+
+		// Initialize ScenarioState.ObjectiveQ16 immediately at Frame 1 so Step 0 never observes a fake 0 -> 0.5 jump
+		uint8_t initWinSlot = 255u;
+		uint8_t initWinHouse = 255u;
+		EvaluateScenarioStatus(1, housePolicySlot, initWinSlot, initWinHouse);
 
 		Debug::Log("[NeuralAIv2] Spawned Scenario S%02u (flip=%u, matchRng=%u, entries=%u, spawned=%d, cyA=%d/%d, cyB=%d/%d, roleA=#%d, roleB=#%d).\n",
 			ctrl.ScenarioId, flip, ctrl.ScenarioUseMatchRng, static_cast<uint32_t>(entries.size()),
@@ -1563,6 +1668,62 @@ namespace NeuralAIv2
 			break;
 		}
 
+		case 2: // Bridge Breach & Hold
+		{
+			const int32_t nwA = ComputeHouseNetWorthInt(pRoleA);
+			const int32_t nwB = ComputeHouseNetWorthInt(pRoleB);
+			const int64_t sum = std::max<int64_t>(1LL, static_cast<int64_t>(nwA) + static_cast<int64_t>(nwB));
+			const int32_t nwShareA = std::clamp<int32_t>(static_cast<int32_t>((static_cast<int64_t>(nwA) * 65536LL) / sum), 0, 65536);
+
+			int64_t fwdA = 0;
+			int64_t fwdB = 0;
+
+			for (auto const pFoot : FootClass::Array)
+			{
+				if (!pFoot || !pFoot->IsAlive || pFoot->InLimbo || pFoot->Transporter)
+					continue;
+
+				if (pFoot->Owner != pRoleA && pFoot->Owner != pRoleB)
+					continue;
+
+				auto const pType = pFoot->GetTechnoType();
+
+				if (!pType || pType->Naval || IsEconomyUnitType(pType))
+					continue;
+
+				const CellStruct c = pFoot->GetMapCoords();
+				const int dA = ManhattanDistCells(c, ScenarioState.HomeCellA);
+				const int dB = ManhattanDistCells(c, ScenarioState.HomeCellB);
+				const int32_t val = std::max(100, pType->Cost);
+
+				if (pFoot->Owner == pRoleA && dB < dA)
+					fwdA += val;
+				else if (pFoot->Owner == pRoleB && dA < dB)
+					fwdB += val;
+			}
+
+			const int32_t breachShareA = (fwdA + fwdB > 0)
+				? std::clamp<int32_t>(static_cast<int32_t>((fwdA * 65536LL) / (fwdA + fwdB)), 0, 65536)
+				: 32768;
+			objA = std::clamp<int32_t>((nwShareA + breachShareA) / 2, 0, 65536);
+			objB = 65536 - objA;
+
+			if (earlyWinAllowed && frame >= 450 && pRoleB->NumConYards == 0 && pRoleB->NumWarFactories == 0)
+			{
+				earlyWinnerIdx = idxA;
+				objA = 65536;
+				objB = 0;
+			}
+			else if (earlyWinAllowed && frame >= 450 && pRoleA->NumConYards == 0 && pRoleA->NumWarFactories == 0)
+			{
+				earlyWinnerIdx = idxB;
+				objA = 0;
+				objB = 65536;
+			}
+
+			break;
+		}
+
 		case 3: // Artillery vs Static Defenses
 		{
 			int aliveDef = 0;
@@ -1612,7 +1773,44 @@ namespace NeuralAIv2
 			const int32_t nwA = ComputeHouseNetWorthInt(pRoleA);
 			const int32_t nwB = ComputeHouseNetWorthInt(pRoleB);
 			const int64_t sum = std::max<int64_t>(1LL, static_cast<int64_t>(nwA) + static_cast<int64_t>(nwB));
-			objA = std::clamp<int32_t>(static_cast<int32_t>((static_cast<int64_t>(nwA) * 65536LL) / sum), 0, 65536);
+			const int32_t nwShareA = std::clamp<int32_t>(static_cast<int32_t>((static_cast<int64_t>(nwA) * 65536LL) / sum), 0, 65536);
+
+			int32_t beachheadValA = 0;
+
+			if (ScenarioState.HomeGroundZoneB > 1 && ScenarioState.HomeGroundZoneB != ScenarioState.HomeGroundZoneA)
+			{
+				for (auto const pFoot : FootClass::Array)
+				{
+					if (!pFoot || !pFoot->IsAlive || pFoot->InLimbo || pFoot->Transporter || pFoot->Owner != pRoleA)
+						continue;
+
+					auto const pType = pFoot->GetTechnoType();
+
+					if (!pType || pType->Naval || pFoot->WhatAmI() == AbstractType::Aircraft)
+						continue;
+
+					const int z = MapClass::Instance.GetMovementZoneType(pFoot->GetMapCoords(), MovementZone::Normal, pFoot->OnBridge);
+
+					if (z == ScenarioState.HomeGroundZoneB)
+						beachheadValA += std::max(100, pType->Cost);
+				}
+
+				for (auto const pBld : pRoleA->Buildings)
+				{
+					if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || pBld->Type->Naval)
+						continue;
+
+					const int z = MapClass::Instance.GetMovementZoneType(pBld->GetMapCoords(), MovementZone::Normal, false);
+
+					if (z == ScenarioState.HomeGroundZoneB)
+						beachheadValA += std::max(300, pBld->Type->Cost);
+				}
+			}
+
+			// Full beachhead progress at >= 6000 credits of forces/structures landed on the enemy island
+			const int32_t beachQ16 = std::clamp<int32_t>(
+				static_cast<int32_t>((static_cast<int64_t>(beachheadValA) * 65536LL) / 6000LL), 0, 65536);
+			objA = std::clamp<int32_t>((nwShareA * 45 + beachQ16 * 55) / 100, 0, 65536);
 			objB = 65536 - objA;
 
 			if (earlyWinAllowed && frame >= 300 && pRoleB->NumConYards == 0)
@@ -1627,19 +1825,8 @@ namespace NeuralAIv2
 
 		case 6: // Harvester Harassment
 		{
-			int harvsA = 0;
-			int harvsB = 0;
-
-			for (auto const pUnit : UnitClass::Array)
-			{
-				if (!pUnit || !pUnit->IsAlive || pUnit->InLimbo || !pUnit->Type || !IsHarvesterOnlyType(pUnit->Type))
-					continue;
-
-				if (pUnit->Owner == pRoleA)
-					harvsA++;
-				else if (pUnit->Owner == pRoleB)
-					harvsB++;
-			}
+			const int harvsA = CountHouseHarvestersAndMiners(pRoleA);
+			const int harvsB = CountHouseHarvestersAndMiners(pRoleB);
 
 			const int initB = std::max(1, ScenarioState.InitialRoleBHarvesters);
 			objA = std::clamp<int32_t>(((initB - harvsB) * 65536) / initB, 0, 65536);
@@ -1680,19 +1867,22 @@ namespace NeuralAIv2
 					techB++;
 			}
 
-			if (techA >= 2)
-				ScenarioState.TechHoldFramesA += 30;
-			else if (techA == 1)
-				ScenarioState.TechHoldFramesA += 15;
-			else
-				ScenarioState.TechHoldFramesA = std::max(0, ScenarioState.TechHoldFramesA - 10);
+			if (frame >= 30)
+			{
+				if (techA >= 2)
+					ScenarioState.TechHoldFramesA += 30;
+				else if (techA == 1)
+					ScenarioState.TechHoldFramesA += 15;
+				else
+					ScenarioState.TechHoldFramesA = std::max(0, ScenarioState.TechHoldFramesA - 10);
 
-			if (techB >= 2)
-				ScenarioState.TechHoldFramesB += 30;
-			else if (techB == 1)
-				ScenarioState.TechHoldFramesB += 15;
-			else
-				ScenarioState.TechHoldFramesB = std::max(0, ScenarioState.TechHoldFramesB - 10);
+				if (techB >= 2)
+					ScenarioState.TechHoldFramesB += 30;
+				else if (techB == 1)
+					ScenarioState.TechHoldFramesB += 15;
+				else
+					ScenarioState.TechHoldFramesB = std::max(0, ScenarioState.TechHoldFramesB - 10);
+			}
 
 			if (totalTech > 0)
 			{
@@ -1732,8 +1922,28 @@ namespace NeuralAIv2
 		{
 			const int32_t nwA = ComputeHouseNetWorthInt(pRoleA);
 			const int32_t nwB = ComputeHouseNetWorthInt(pRoleB);
-			const int64_t sum = std::max<int64_t>(1LL, static_cast<int64_t>(nwA) + static_cast<int64_t>(nwB));
-			objA = std::clamp<int32_t>(static_cast<int32_t>((static_cast<int64_t>(nwA) * 65536LL) / sum), 0, 65536);
+			const int64_t nwSum = std::max<int64_t>(1LL, static_cast<int64_t>(nwA) + static_cast<int64_t>(nwB));
+			const int32_t nwShareA = std::clamp<int32_t>(static_cast<int32_t>((static_cast<int64_t>(nwA) * 65536LL) / nwSum), 0, 65536);
+
+			const int32_t fleetA = CountHouseNavalFleetValue(pRoleA);
+			const int32_t fleetB = CountHouseNavalFleetValue(pRoleB);
+			const int32_t fleetShareA = (fleetA + fleetB > 0)
+				? std::clamp<int32_t>(static_cast<int32_t>((static_cast<int64_t>(fleetA) * 65536LL) / (static_cast<int64_t>(fleetA) + fleetB)), 0, 65536)
+				: 32768;
+
+			const int32_t infraA = CountHouseCoastalInfraValue(pRoleA);
+			const int32_t infraB = CountHouseCoastalInfraValue(pRoleB);
+			const int32_t dmgOnB = std::clamp<int32_t>(
+				static_cast<int32_t>((static_cast<int64_t>(std::max(0, ScenarioState.InitialRoleBCoastalInfra - infraB)) * 65536LL)
+					/ std::max<int32_t>(1, ScenarioState.InitialRoleBCoastalInfra)),
+				0, 65536);
+			const int32_t dmgOnA = std::clamp<int32_t>(
+				static_cast<int32_t>((static_cast<int64_t>(std::max(0, ScenarioState.InitialRoleACoastalInfra - infraA)) * 65536LL)
+					/ std::max<int32_t>(1, ScenarioState.InitialRoleACoastalInfra)),
+				0, 65536);
+			const int32_t siegeShareA = std::clamp<int32_t>(32768 + (dmgOnB - dmgOnA) / 2, 0, 65536);
+
+			objA = std::clamp<int32_t>((fleetShareA * 40 + siegeShareA * 40 + nwShareA * 20) / 100, 0, 65536);
 			objB = 65536 - objA;
 
 			if (earlyWinAllowed && frame >= 450 && pRoleB->NumShipyards == 0 && CountHouseRefineries(pRoleB) == 0)
@@ -1743,6 +1953,52 @@ namespace NeuralAIv2
 				objB = 0;
 			}
 			else if (earlyWinAllowed && frame >= 450 && pRoleA->NumShipyards == 0 && CountHouseRefineries(pRoleA) == 0)
+			{
+				earlyWinnerIdx = idxB;
+				objA = 0;
+				objB = 65536;
+			}
+
+			break;
+		}
+
+		case 14: // Urban Stronghold & Clearing
+		{
+			const int32_t nwA = ComputeHouseNetWorthInt(pRoleA);
+			const int32_t nwB = ComputeHouseNetWorthInt(pRoleB);
+			const int64_t sum = std::max<int64_t>(1LL, static_cast<int64_t>(nwA) + static_cast<int64_t>(nwB));
+			const int32_t nwShareA = std::clamp<int32_t>(static_cast<int32_t>((static_cast<int64_t>(nwA) * 65536LL) / sum), 0, 65536);
+
+			int garrA = 0;
+			int garrB = 0;
+
+			for (auto const pBld : BuildingClass::Array)
+			{
+				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Type->CanBeOccupied
+					|| pBld->Occupants.Count <= 0)
+				{
+					continue;
+				}
+
+				if (pBld->Owner == pRoleA)
+					garrA++;
+				else if (pBld->Owner == pRoleB)
+					garrB++;
+			}
+
+			const int32_t garrShareA = (garrA + garrB > 0)
+				? std::clamp<int32_t>((garrA * 65536) / (garrA + garrB), 0, 65536)
+				: 32768;
+			objA = std::clamp<int32_t>((nwShareA + garrShareA) / 2, 0, 65536);
+			objB = 65536 - objA;
+
+			if (earlyWinAllowed && frame >= 450 && pRoleB->NumConYards == 0 && pRoleB->NumWarFactories == 0)
+			{
+				earlyWinnerIdx = idxA;
+				objA = 65536;
+				objB = 0;
+			}
+			else if (earlyWinAllowed && frame >= 450 && pRoleA->NumConYards == 0 && pRoleA->NumWarFactories == 0)
 			{
 				earlyWinnerIdx = idxB;
 				objA = 0;
