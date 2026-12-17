@@ -683,6 +683,143 @@ namespace NeuralAIv2
 			return pBest;
 		}
 
+		UnitClass* FindStealableEnemyVehicleInNode(const HouseClass* pHouse, CellStruct anchorCell) noexcept
+		{
+			UnitClass* pBest = nullptr;
+			int32_t bestScore = -1;
+			DWORD bestUid = 0u;
+
+			for (auto const pUnit : UnitClass::Array)
+			{
+				if (!pUnit || !pUnit->IsAlive || pUnit->InLimbo || !pUnit->Type || !IsHostileHouse(pHouse, pUnit->Owner))
+					continue;
+
+				if (pUnit->Type->Naval || pUnit->Type->JumpJet || pUnit->Type->ConsideredAircraft || pUnit->IsInAir())
+					continue;
+
+				if (pUnit->CloakState == CloakState::Cloaked)
+					continue;
+
+				const CellStruct cell = pUnit->GetMapCoords();
+
+				if (ManhattanDist(cell, anchorCell) > 18 || !IsCellKnownToV2(pHouse, cell))
+					continue;
+
+				int32_t score = std::max(200, pUnit->Type->Cost);
+
+				if (pUnit->Type->DeploysInto && pUnit->Type->DeploysInto->ConstructionYard)
+					score += 4000;
+				else if (pUnit->Type->Harvester || pUnit->Type->ResourceGatherer)
+					score += 1800;
+
+				score -= ManhattanDist(cell, anchorCell) * 20;
+
+				if (!pBest || score > bestScore || (score == bestScore && pUnit->UniqueID < bestUid))
+				{
+					pBest = pUnit;
+					bestScore = score;
+					bestUid = pUnit->UniqueID;
+				}
+			}
+
+			return pBest;
+		}
+
+		void IssueMemberGroundOrTransportOrder(HouseClass* pHouse, V2TacticalTask& task, FootClass* pFoot,
+			CellStruct goalCell, bool useSafeMoveOnly, bool requestBackdoorStrike) noexcept;
+
+		bool DispatchSpecOpsInfantryByCapability(HouseClass* pHouse, V2TacticalTask& task, InfantryClass* pInf,
+			CellStruct anchorCell, BuildingClass* pDefaultBld, bool allowCrossWater) noexcept
+		{
+			if (!pHouse || !pInf || !pInf->Type)
+				return false;
+
+			auto const pInfType = pInf->Type;
+			const int infZone = MapClass::Instance.GetMovementZoneType(pInf->GetMapCoords(), MovementZone::Normal, pInf->OnBridge);
+
+			// 1. Spy (Infiltrate + Agent): always use v1 stealth disguise & dog-avoidance muscle on best Spyable enemy building
+			if (pInfType->Infiltrate && pInfType->Agent)
+			{
+				BuildingClass* pSpyBld = (pDefaultBld && IsHostileHouse(pHouse, pDefaultBld->Owner) && pDefaultBld->Type && pDefaultBld->Type->Spyable)
+					? pDefaultBld
+					: FindSpecOpsBuildingInNode(pHouse, anchorCell, static_cast<uint8_t>(V2Posture::Cautious));
+
+				if (pSpyBld)
+				{
+					const int bldZone = MapClass::Instance.GetMovementZoneType(pSpyBld->GetMapCoords(), MovementZone::Normal, false);
+
+					if (allowCrossWater && infZone > 1 && bldZone > 1 && infZone != bldZone)
+					{
+						IssueMemberGroundOrTransportOrder(pHouse, task, pInf, pSpyBld->GetMapCoords(), true, false);
+						return true;
+					}
+
+					NeuralAIv1Muscles::AdvanceSpyInfiltration(pHouse, pInf, pSpyBld);
+					return true;
+				}
+			}
+
+			// 2. VehicleThief (Hijacker): hijack highest-value stealable enemy vehicle in node
+			if (pInfType->VehicleThief)
+			{
+				if (UnitClass* const pStealVeh = FindStealableEnemyVehicleInNode(pHouse, anchorCell))
+				{
+					const int vehZone = MapClass::Instance.GetMovementZoneType(pStealVeh->GetMapCoords(), MovementZone::Normal, pStealVeh->OnBridge);
+
+					if (allowCrossWater && infZone > 1 && vehZone > 1 && infZone != vehZone)
+					{
+						IssueMemberGroundOrTransportOrder(pHouse, task, pInf, pStealVeh->GetMapCoords(), true, false);
+						return true;
+					}
+
+					if (NeuralAIv1Muscles::OrderFootToEnter(pInf, pStealVeh))
+						return true;
+				}
+			}
+
+			// 3. Engineer: capture neutral or enemy Capturable building
+			if (pInfType->Engineer)
+			{
+				BuildingClass* pCapBld = (pDefaultBld && pDefaultBld->Type && pDefaultBld->Type->Capturable)
+					? pDefaultBld
+					: FindSpecOpsBuildingInNode(pHouse, anchorCell, static_cast<uint8_t>(V2Posture::Standard));
+
+				if (pCapBld)
+				{
+					const int bldZone = MapClass::Instance.GetMovementZoneType(pCapBld->GetMapCoords(), MovementZone::Normal, false);
+
+					if (allowCrossWater && infZone > 1 && bldZone > 1 && infZone != bldZone)
+					{
+						IssueMemberGroundOrTransportOrder(pHouse, task, pInf, pCapBld->GetMapCoords(), true, false);
+						return true;
+					}
+
+					if (NeuralAIv1Muscles::OrderFootToEnter(pInf, pCapBld))
+						return true;
+				}
+			}
+
+			// 4. C4 / Commando / Other SpecOps infantry: enter/demolish key enemy building
+			if (pDefaultBld)
+			{
+				const int bldZone = MapClass::Instance.GetMovementZoneType(pDefaultBld->GetMapCoords(), MovementZone::Normal, false);
+
+				if (allowCrossWater && infZone > 1 && bldZone > 1 && infZone != bldZone)
+				{
+					IssueMemberGroundOrTransportOrder(pHouse, task, pInf, pDefaultBld->GetMapCoords(), true, false);
+					return true;
+				}
+
+				if (NeuralAIv1Muscles::OrderFootToEnter(pInf, pDefaultBld))
+					return true;
+
+				NeuralAIv1Muscles::OrderFootAttack(pInf, pDefaultBld);
+				return true;
+			}
+
+			return false;
+		}
+
 		BuildingClass* FindOpenUrbanGarrisonNear(const HouseClass* pHouse, CellStruct anchorCell) noexcept
 		{
 			BuildingClass* pBest = nullptr;
@@ -1024,7 +1161,7 @@ namespace NeuralAIv2
 			if (meta.WaterZone > 0 || (meta.AnchorFlags & AnchorNavalOrIsland) != 0u || stats.EnemyNavalVal > 0)
 				navalNodes |= bit;
 
-			if (stats.NeutralTechScore > 0 || stats.EnemyBuildingCost > 0
+			if (stats.NeutralTechScore > 0 || stats.EnemyBuildingCost > 0 || stats.EnemyGroundArmyVal > 0
 				|| (meta.AnchorFlags & (AnchorTechBuilding | AnchorBridge | AnchorEnemyBase)) != 0u)
 			{
 				specOpsNodes |= bit;
@@ -1509,36 +1646,23 @@ namespace NeuralAIv2
 
 			for (auto const& r : recruits)
 			{
-				if (r.RoleId == static_cast<uint8_t>(V2RoleId::SpecOpsEngSpy) && pSpecTarget)
+				if (r.RoleId == static_cast<uint8_t>(V2RoleId::SpecOpsEngSpy))
 				{
 					if (auto* const pInf = abstract_cast<InfantryClass*>(r.Foot))
 					{
-						if (task.Posture == static_cast<uint8_t>(V2Posture::Cautious) && pInf->Type && pInf->Type->Infiltrate)
-						{
-							NeuralAIv1Muscles::AdvanceSpyInfiltration(pHouse, pInf, pSpecTarget);
-							continue;
-						}
-
-						const int infZone = MapClass::Instance.GetMovementZoneType(pInf->GetMapCoords(), MovementZone::Normal, pInf->OnBridge);
-						const int bldZone = MapClass::Instance.GetMovementZoneType(pSpecTarget->GetMapCoords(), MovementZone::Normal, false);
-
-						if (infZone > 1 && bldZone > 1 && infZone != bldZone)
-						{
-							IssueMemberGroundOrTransportOrder(pHouse, task, pInf, pSpecTarget->GetMapCoords(), true, false);
-							continue;
-						}
-
-						if (NeuralAIv1Muscles::OrderFootToEnter(pInf, pSpecTarget))
+						if (DispatchSpecOpsInfantryByCapability(pHouse, task, pInf, anchorCell, pSpecTarget, true))
 							continue;
 					}
 
-					NeuralAIv1Muscles::OrderFootAttack(r.Foot, pSpecTarget);
+					if (pSpecTarget)
+					{
+						NeuralAIv1Muscles::OrderFootAttack(r.Foot, pSpecTarget);
+						continue;
+					}
 				}
-				else
-				{
-					IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot,
-						pSpecTarget ? pSpecTarget->GetMapCoords() : anchorCell, false, false);
-				}
+
+				IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot,
+					pSpecTarget ? pSpecTarget->GetMapCoords() : anchorCell, false, false);
 			}
 
 			break;
@@ -1945,27 +2069,31 @@ namespace NeuralAIv2
 		SetUnitLeaseMode(pHouse, pFoot->UniqueID, V2LeaseMode::Transit, V2TaskPriority::RoutineTask, goalCell);
 		V2SyncArchiveTarget(pFoot, pTask->AnchorCell);
 
-		if (pTask->Primitive == V2PrimitiveId::SpecOpsZone && targetUid != 0u)
+		if (pTask->Primitive == V2PrimitiveId::SpecOpsZone)
 		{
-			for (auto const pBld : BuildingClass::Array)
+			BuildingClass* pTargetBld = nullptr;
+
+			if (targetUid != 0u)
 			{
-				if (pBld && pBld->UniqueID == targetUid && pBld->IsAlive && !pBld->InLimbo)
+				for (auto const pBld : BuildingClass::Array)
 				{
-					if (auto* const pInf = abstract_cast<InfantryClass*>(pFoot))
+					if (pBld && pBld->UniqueID == targetUid && pBld->IsAlive && !pBld->InLimbo)
 					{
-						if (posture == static_cast<uint8_t>(V2Posture::Cautious) && pInf->Type && pInf->Type->Infiltrate)
-						{
-							NeuralAIv1Muscles::AdvanceSpyInfiltration(pHouse, pInf, pBld);
-							return;
-						}
-
-						if (NeuralAIv1Muscles::OrderFootToEnter(pInf, pBld))
-							return;
+						pTargetBld = pBld;
+						break;
 					}
-
-					NeuralAIv1Muscles::OrderFootAttack(pFoot, pBld);
-					return;
 				}
+			}
+
+			if (auto* const pInf = abstract_cast<InfantryClass*>(pFoot))
+			{
+				if (DispatchSpecOpsInfantryByCapability(pHouse, *pTask, pInf, goalCell, pTargetBld, false))
+					return;
+			}
+			else if (pTargetBld)
+			{
+				NeuralAIv1Muscles::OrderFootAttack(pFoot, pTargetBld);
+				return;
 			}
 		}
 
