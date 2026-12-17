@@ -291,14 +291,58 @@ namespace NeuralAIv2
 			int32_t Value { 0 };
 		};
 
+		bool IsUnitEligibleForRetreatV2(const FootClass* pFoot, const V2HouseRuntimeState* pState,
+			const V2TaskLease* pLease, CellStruct homeCell, int32_t now) noexcept
+		{
+			if (!pFoot)
+				return false;
+
+			if (pLease && pLease->TaskId != V2TaskNone)
+			{
+				if (pLease->Mode == V2LeaseMode::TransportOp
+					|| (pLease->Flags & V2LeaseFlag_InRepairDetour) != 0u)
+				{
+					return false;
+				}
+
+				if (pLease->Priority > V2TaskPriority::RoutineTask)
+					return false;
+
+				if (pState)
+				{
+					if (auto const* const pTask = FindActiveTaskConst(*pState, pLease->TaskId))
+					{
+						if (pTask->Primitive == V2PrimitiveId::RetreatAndRegroup)
+							return false;
+
+						if ((pTask->Primitive == V2PrimitiveId::AttackZone || pTask->Primitive == V2PrimitiveId::HarassEcoZone)
+							&& now >= pTask->CreatedFrame && (now - pTask->CreatedFrame) < 180
+							&& !HealthBelowPercent(pFoot, 60))
+						{
+							return false;
+						}
+					}
+				}
+			}
+
+			const bool outsideHome = homeCell != CellStruct::Empty
+				&& ManhattanDist(pFoot->GetMapCoords(), homeCell) > 14;
+			const bool damaged = HealthBelowPercent(pFoot, 75);
+			const bool engaged = pFoot->Target != nullptr;
+
+			return outsideHome || damaged || engaged;
+		}
+
 		std::vector<RecruitCandidate> RecruitUnitsForTask(HouseClass* pHouse, V2HouseRuntimeState& state,
 			V2PrimitiveId primitive, uint16_t roleMask, uint8_t forceFrac, CellStruct targetCell,
-			bool allowPreemptRoutine)
+			CellStruct homeCell, bool allowPreemptRoutine)
 		{
 			std::vector<RecruitCandidate> pool;
 
 			if (!pHouse || roleMask == 0u)
 				return pool;
+
+			const int32_t now = Unsorted::CurrentFrame;
 
 			for (auto const pFoot : FootClass::Array)
 			{
@@ -345,28 +389,37 @@ namespace NeuralAIv2
 				}
 
 				int tier = 0;
+				auto const* const pLease = FindUnitLeaseConst(state, pFoot->UniqueID);
 
-				if (auto const* const pLease = FindUnitLeaseConst(state, pFoot->UniqueID))
+				if (primitive == V2PrimitiveId::RetreatAndRegroup)
 				{
-					if (pLease->TaskId != V2TaskNone)
-					{
-						if (pLease->Mode == V2LeaseMode::TransportOp
-							|| (pLease->Flags & V2LeaseFlag_InRepairDetour) != 0u)
-						{
-							continue;
-						}
+					if (!IsUnitEligibleForRetreatV2(pFoot, &state, pLease, homeCell, now))
+						continue;
 
-						if (!allowPreemptRoutine || pLease->Priority > V2TaskPriority::RoutineTask)
-							continue;
-
-						if (primitive == V2PrimitiveId::DefendOrInterceptZone
-							&& ManhattanDist(pFoot->GetMapCoords(), targetCell) > 45)
-						{
-							continue;
-						}
-
+					if (pLease && pLease->TaskId != V2TaskNone)
 						tier = 1;
+				}
+				else if (pLease && pLease->TaskId != V2TaskNone)
+				{
+					if (pLease->Mode == V2LeaseMode::TransportOp
+						|| (pLease->Flags & V2LeaseFlag_InRepairDetour) != 0u)
+					{
+						continue;
 					}
+
+					const bool zoneHoldRoutine = pLease->Mode == V2LeaseMode::ZoneHold
+						&& pLease->Priority <= V2TaskPriority::RoutineTask;
+
+					if (pLease->Priority > V2TaskPriority::RoutineTask || (!allowPreemptRoutine && !zoneHoldRoutine))
+						continue;
+
+					if (primitive == V2PrimitiveId::DefendOrInterceptZone
+						&& ManhattanDist(pFoot->GetMapCoords(), targetCell) > 45)
+					{
+						continue;
+					}
+
+					tier = 1;
 				}
 
 				RecruitCandidate cand {};
@@ -789,6 +842,65 @@ namespace NeuralAIv2
 				outMasks.RoleHasPreemptableMask |= static_cast<uint16_t>(1u << r);
 		}
 
+		// Deterministic single pass: merge passive ZoneHold RoutineTask units into eligible offensive roles
+		// and compute strict retreat eligibility (outside home, damaged, or engaged; grace-protect fresh attacks)
+		uint16_t zoneHoldAvailRoles = 0u;
+		uint16_t retreatEligibleRoles = 0u;
+		const CellStruct homeCell = SafeNodeCell(graph, 0u);
+		const int32_t now = Unsorted::CurrentFrame;
+		auto const* const pTaskState = GetHouseTaskStateConst(pHouse);
+
+		for (auto const pFoot : FootClass::Array)
+		{
+			if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->InLimbo
+				|| pFoot->Transporter || pFoot->IsMindControlled() || pFoot->Deactivated || pFoot->IsUnderEMP())
+			{
+				continue;
+			}
+
+			if (IsFootLeavingFactory(pFoot))
+				continue;
+
+			auto const pType = pFoot->GetTechnoType();
+
+			if (!pType)
+				continue;
+
+			const V2RoleId role = GetCachedRoleId(pType);
+
+			if (role == V2RoleId::HarvesterMCV && IsHarvesterUnit(pFoot))
+				continue;
+
+			const uint16_t roleBit = RoleBit(role);
+			const V2TaskLease* const pLease = pTaskState ? FindUnitLeaseConst(*pTaskState, pFoot->UniqueID) : nullptr;
+
+			if (pLease && pLease->TaskId != V2TaskNone
+				&& pLease->Mode == V2LeaseMode::ZoneHold
+				&& pLease->Priority <= V2TaskPriority::RoutineTask
+				&& (pLease->Flags & V2LeaseFlag_InRepairDetour) == 0u)
+			{
+				bool airOk = true;
+
+				if (pFoot->WhatAmI() == AbstractType::Aircraft)
+				{
+					auto const pAir = static_cast<const AircraftClass*>(pFoot);
+					airOk = IsAircraftReadyForSortie(pAir);
+				}
+
+				if (airOk)
+					zoneHoldAvailRoles |= roleBit;
+			}
+
+			if ((roleBit & RetreatRoles) != 0u
+				&& IsUnitEligibleForRetreatV2(pFoot, pTaskState, pLease, homeCell, now))
+			{
+				retreatEligibleRoles |= roleBit;
+			}
+		}
+
+		outMasks.RoleHasEligibleUnitMask |= zoneHoldAvailRoles;
+		outMasks.RoleHasRetreatEligibleMask = retreatEligibleRoles;
+
 		outMasks.HasReadySuperweapon = HasReadyNonAutoFireSW(pHouse);
 		outMasks.HasAnyTransport = force.OwnTransportCapacity > 0
 			|| force.Roles[static_cast<size_t>(V2RoleId::TransportCarryall)].TotalCount > 0;
@@ -801,7 +913,7 @@ namespace NeuralAIv2
 		const bool hasGround = (outMasks.RoleHasEligibleUnitMask & GroundCombatRoles) != 0u;
 		const bool hasHarass = (outMasks.RoleHasEligibleUnitMask & HarassRoles) != 0u;
 		const bool hasDefend = (outMasks.RoleHasPreemptableMask & DefendRoles) != 0u;
-		const bool hasRetreat = (outMasks.RoleHasPreemptableMask & RetreatRoles) != 0u;
+		const bool hasRetreat = (outMasks.RoleHasRetreatEligibleMask & RetreatRoles) != 0u;
 		const bool hasScout = (outMasks.RoleHasEligibleUnitMask & ScoutRoles) != 0u;
 		const bool hasAir = (outMasks.RoleHasEligibleUnitMask & AirRoles) != 0u;
 		const bool hasNaval = (outMasks.RoleHasEligibleUnitMask & NavalRoles) != 0u;
@@ -931,7 +1043,9 @@ namespace NeuralAIv2
 			outMasks.LegalNodeMaskByPrim[static_cast<size_t>(V2PrimitiveId::SpecOpsZone)] = specOpsNodes;
 		}
 
-		if (expandNodes != 0u && (pHouse->ConYards.Count > 0 || outMasks.HasOwnMcvOrDeployer))
+		if (expandNodes != 0u
+			&& (outMasks.HasOwnMcvOrDeployer
+				|| (pHouse->ConYards.Count > 0 && !HasAnyActiveBuildDirective(pHouse))))
 		{
 			outMasks.LegalPrimitiveMask |= static_cast<uint16_t>(1u << static_cast<uint8_t>(V2PrimitiveId::ExpandOrFortifyZone));
 			outMasks.LegalNodeMaskByPrim[static_cast<size_t>(V2PrimitiveId::ExpandOrFortifyZone)] = expandNodes;
@@ -965,7 +1079,7 @@ namespace NeuralAIv2
 		case V2PrimitiveId::DefendOrInterceptZone:
 			return static_cast<uint16_t>(preemptRoles & DefendRoles);
 		case V2PrimitiveId::RetreatAndRegroup:
-			return static_cast<uint16_t>(preemptRoles & RetreatRoles);
+			return static_cast<uint16_t>(baseMasks.RoleHasRetreatEligibleMask & RetreatRoles);
 		case V2PrimitiveId::ScoutZone:
 			return static_cast<uint16_t>(idleRoles & ScoutRoles);
 		case V2PrimitiveId::AmphibiousOrAirborneAssaultZone:
@@ -1037,12 +1151,13 @@ namespace NeuralAIv2
 				&& inOutAction.Posture == static_cast<uint8_t>(V2Posture::HoldOrSpecial));
 		const V2TaskPriority taskPrio = allowPreempt ? V2TaskPriority::UrgentTask : V2TaskPriority::RoutineTask;
 
+		const CellStruct homeCell = SafeNodeCell(graph, 0u);
 		std::vector<RecruitCandidate> recruits;
 
 		if (inOutAction.RoleMask != 0u)
 		{
 			recruits = RecruitUnitsForTask(pHouse, *pState, primitive, inOutAction.RoleMask,
-				inOutAction.ForceFrac, anchorCell, allowPreempt);
+				inOutAction.ForceFrac, anchorCell, homeCell, allowPreempt);
 		}
 
 		if (PrimitiveRequiresUnits(primitive) && recruits.empty())
@@ -1211,7 +1326,6 @@ namespace NeuralAIv2
 		}
 		case V2PrimitiveId::ScoutZone:
 		{
-			const CellStruct homeCell = SafeNodeCell(graph, 0u);
 			const CellStruct standoff = (task.Posture == static_cast<uint8_t>(V2Posture::Cautious) && homeCell != CellStruct::Empty)
 				? NeuralAIv1Muscles::ScoutStandoffCell(pHouse, anchorCell, homeCell)
 				: anchorCell;
@@ -1659,6 +1773,20 @@ namespace NeuralAIv2
 				task.OutcomeFlags |= OutcomeSuccess;
 				task.State = V2TaskState::Completed;
 				continue;
+			}
+
+			if (task.Primitive == V2PrimitiveId::DefendOrInterceptZone && elapsed >= 450
+				&& task.TargetNodeId < graph.NodeCount)
+			{
+				auto const& st = graph.NodeStats[task.TargetNodeId];
+
+				if (st.EnemyGroundArmyVal == 0 && st.EnemyAirVal == 0
+					&& st.EnemyNavalVal == 0 && st.OwnUnderAttackUrgency == 0)
+				{
+					task.OutcomeFlags |= OutcomeSuccess;
+					task.State = V2TaskState::Completed;
+					continue;
+				}
 			}
 
 			if (inZoneCount > 0 && task.State == V2TaskState::Moving)

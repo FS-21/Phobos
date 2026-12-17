@@ -408,8 +408,16 @@ namespace NeuralAIv2
 		{
 			if (pOld->TaskId != V2TaskNone && pOld->TaskId != task.TaskId)
 			{
-				if (pOld->Mode == V2LeaseMode::TransportOp || priority <= pOld->Priority)
+				const bool canReassignZoneHold = pOld->Mode == V2LeaseMode::ZoneHold
+					&& pOld->Priority <= V2TaskPriority::RoutineTask
+					&& (pOld->Flags & V2LeaseFlag_InRepairDetour) == 0u;
+
+				if (pOld->Mode == V2LeaseMode::TransportOp
+					|| (pOld->Flags & V2LeaseFlag_InRepairDetour) != 0u
+					|| (!canReassignZoneHold && priority <= pOld->Priority))
+				{
 					return false;
+				}
 
 				if (auto* const pOldTask = FindActiveTask(*pState, pOld->TaskId))
 					RemoveUidFromVector(pOldTask->MemberUids, uid);
@@ -785,6 +793,29 @@ namespace NeuralAIv2
 		}
 
 		return found;
+	}
+
+	bool HasAnyActiveBuildDirective(const HouseClass* pHouse) noexcept
+	{
+		auto const* const pState = GetHouseTaskStateConst(pHouse);
+
+		if (!pState)
+			return false;
+
+		const int32_t now = Unsorted::CurrentFrame;
+
+		for (auto const& d : pState->BuildDirectives)
+		{
+			if (d.Kind == V2BuildDirectiveKind::None || now >= d.UntilFrame || now < d.NoRoomUntilFrame
+				|| d.BuildingsPlaced >= d.BuildingsWanted)
+			{
+				continue;
+			}
+
+			return true;
+		}
+
+		return false;
 	}
 
 	bool BuildingMatchesZoneDirective(const HouseClass* pHouse, const BuildingTypeClass* pBldType) noexcept

@@ -21,6 +21,7 @@ namespace NeuralAIv2
 		uint32_t LegalNodeMaskByPrim[NUM_PRIMITIVES] {};
 		uint16_t RoleHasEligibleUnitMask { 0u };
 		uint16_t RoleHasPreemptableMask { 0u };
+		uint16_t RoleHasRetreatEligibleMask { 0u };
 		bool HasReadySuperweapon { false };
 		bool HasAnyTransport { false };
 		bool HasOwnMcvOrDeployer { false };

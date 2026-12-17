@@ -8,6 +8,7 @@
 #include <AircraftTypeClass.h>
 #include <BuildingClass.h>
 #include <BuildingTypeClass.h>
+#include <BulletTypeClass.h>
 #include <FactoryClass.h>
 #include <HouseClass.h>
 #include <InfantryTypeClass.h>
@@ -15,6 +16,7 @@
 #include <TechnoTypeClass.h>
 #include <UnitClass.h>
 #include <UnitTypeClass.h>
+#include <WeaponTypeClass.h>
 #include <Ext/BuildingType/Body.h>
 #include <Ext/House/Body.h>
 
@@ -65,6 +67,39 @@ namespace NeuralAIv2
 				&& !pBld->ResourceDestination
 				&& pBld->ProduceCashAmount <= 0
 				&& !pBld->HasSuperWeapon();
+		}
+
+		bool IsAAOnlyDefenseV2(const BuildingTypeClass* pBld) noexcept
+		{
+			if (!pBld || (!pBld->IsBaseDefense && pBld->BuildCat != BuildCat::Combat))
+				return false;
+
+			bool hasAA = false;
+			bool hasAG = false;
+
+			for (int i = 0; i < 2; ++i)
+			{
+				auto const* const pWep = pBld->GetWeapon(i, false).WeaponType;
+
+				if (!pWep || pWep->Damage <= 0)
+					continue;
+
+				if (pWep->Projectile && pWep->Projectile->AA)
+					hasAA = true;
+
+				if (!pWep->Projectile || pWep->Projectile->AG)
+					hasAG = true;
+			}
+
+			return hasAA && !hasAG;
+		}
+
+		bool IsBaseDefenseStructV2(const BuildingTypeClass* pBld) noexcept
+		{
+			if (!pBld)
+				return false;
+
+			return pBld->IsBaseDefense || (pBld->BuildCat == BuildCat::Combat && !pBld->HasSuperWeapon());
 		}
 
 		bool IsPassiveTechBuildingV2(const BuildingTypeClass* pBld) noexcept
@@ -165,7 +200,6 @@ namespace NeuralAIv2
 	void BuildLayerAAllQueues(HouseClass* pHouse, const V2SpatialGraph& graph,
 		const V2OwnForceSummary& force, V2TickCandidatePool& outPool) noexcept
 	{
-		(void)graph;
 		(void)force;
 		outPool = V2TickCandidatePool {};
 
@@ -235,10 +269,12 @@ namespace NeuralAIv2
 			}
 		}
 
-		// Economy, power, MCV, and factory category counts for Layer A safety shields
+		// Economy, power, defense, MCV, and factory category counts for Layer A safety shields
 		int ownedRefineries = 0;
 		int ownedCashProduces = 0;
 		int ownedPowerPlants = 0;
+		int ownedBaseDefenses = 0;
+		int ownedAADefenses = 0;
 		int ownedHarvesters = 0;
 		int ownsUndeployedMcv = 0;
 		std::array<int, 3> facCatCounts { 0, 0, 0 };
@@ -260,10 +296,49 @@ namespace NeuralAIv2
 			if (IsPurePowerPlantV2(pBld->Type))
 				ownedPowerPlants++;
 
+			if (IsBaseDefenseStructV2(pBld->Type))
+			{
+				ownedBaseDefenses++;
+
+				if (IsAAOnlyDefenseV2(pBld->Type))
+					ownedAADefenses++;
+			}
+
 			const int cat = FactoryCapCategoryV2(pBld->Type);
 
 			if (cat >= 0)
 				facCatCounts[static_cast<size_t>(cat)]++;
+		}
+
+		// Fog-fair enemy air presence check (spatial graph intel + known enemy airfields)
+		bool enemyAirPresent = graph.Intel.EnemyAirThreatVal > 0 || graph.Intel.AirCombatActive != 0u;
+		const uint8_t graphNodes = std::min<uint8_t>(graph.NodeCount, MAX_SPATIAL_NODES);
+
+		for (uint8_t ni = 0u; ni < graphNodes && !enemyAirPresent; ++ni)
+		{
+			if (graph.NodeStats[ni].EnemyAirVal > 0)
+				enemyAirPresent = true;
+		}
+
+		if (!enemyAirPresent)
+		{
+			for (auto const pBld : BuildingClass::Array)
+			{
+				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Owner
+					|| pBld->Owner == pHouse || pBld->Owner->IsNeutral() || pHouse->IsAlliedWith(pBld->Owner))
+				{
+					continue;
+				}
+
+				if (pBld->Type->Factory != AbstractType::AircraftType && !pBld->Type->Helipad)
+					continue;
+
+				if (IsEnemyBuildingKnownToV2(pHouse, pBld))
+				{
+					enemyAirPresent = true;
+					break;
+				}
+			}
 		}
 
 		for (auto const pUnit : UnitClass::Array)
@@ -543,6 +618,31 @@ namespace NeuralAIv2
 					if (!isInProg && pBld->Bunker && pHouse->NumWarFactories <= 0)
 						continue;
 
+					// Refinery Spam Shield: require army production before 3rd refinery and enforce hard cap
+					if (!isInProg && isRefineryBld)
+					{
+						if (ownedRefineries >= 2 && pHouse->NumBarracks == 0 && pHouse->NumWarFactories == 0)
+							continue;
+
+						if (ownedRefineries >= 6)
+							continue;
+					}
+
+					// Base Defense and AA-Only Turret Shield: block turret spam before army factories or without enemy air
+					if (!isInProg && IsBaseDefenseStructV2(pBld))
+					{
+						if (pHouse->NumBarracks == 0 && pHouse->NumWarFactories == 0 && ownedBaseDefenses >= 1)
+							continue;
+
+						if (IsAAOnlyDefenseV2(pBld) && ownedAADefenses >= 2 && !enemyAirPresent)
+							continue;
+
+						const int maxBaseDefs = std::min(16, 4 + pHouse->NumBarracks * 2 + pHouse->NumWarFactories * 3);
+
+						if (ownedBaseDefenses >= maxBaseDefs)
+							continue;
+					}
+
 					// Zero-Income Credit Reserve Shield: never spend below minimum recovery reserve
 					if (!hasActiveIncome && !isInProg && !isIncomeRec)
 					{
@@ -749,6 +849,15 @@ namespace NeuralAIv2
 					const bool isHarvUnit = pUnit->Harvester || pUnit->ResourceGatherer || pUnit->Weeder
 						|| pUnit->Enslaves != nullptr;
 					const bool isEcoRec = isHarvUnit || isMcv;
+
+					// Harvester Spam Shield: cap harvesters at 2 per refinery (clamped 2..5) so Q2 builds combat units
+					if (!isNaval && isHarvUnit && !isInProg)
+					{
+						const int maxHarvs = std::clamp(ownedRefineries * 2, 2, 5);
+
+						if (ownedHarvesters >= maxHarvs)
+							continue;
+					}
 
 					if (!hasActiveIncome && !isInProg && !isEcoRec)
 					{
