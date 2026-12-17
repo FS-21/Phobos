@@ -48,6 +48,20 @@ namespace NeuralAIv2
 			return -1;
 		}
 
+		bool IsCombatBunkerStructV2(const BuildingTypeClass* pBld) noexcept
+		{
+			if (!pBld)
+				return false;
+
+			return pBld->Bunker
+				|| (pBld->CanBeOccupied && pBld->MaxNumberOccupants > 0 && pBld->BuildCat == BuildCat::Combat);
+		}
+
+		bool IsAirpadStructV2(const BuildingTypeClass* pBld) noexcept
+		{
+			return pBld && (pBld->Factory == AbstractType::AircraftType || pBld->Helipad);
+		}
+
 		bool IsRefineryOrMinerBldV2(const BuildingTypeClass* pBld) noexcept
 		{
 			if (!pBld)
@@ -587,6 +601,7 @@ namespace NeuralAIv2
 		int ownedBaseDefenses = 0;
 		int ownedAADefenses = 0;
 		int ownedBunkers = 0;
+		int ownedAirpads = 0;
 		int ownedHarvesters = 0;
 		int ownsUndeployedMcv = 0;
 		std::array<int, 3> facCatCounts { 0, 0, 0 };
@@ -616,8 +631,11 @@ namespace NeuralAIv2
 					ownedAADefenses++;
 			}
 
-			if (pBld->Type->Bunker)
+			if (IsCombatBunkerStructV2(pBld->Type))
 				ownedBunkers++;
+
+			if (IsAirpadStructV2(pBld->Type))
+				ownedAirpads++;
 
 			const int cat = FactoryCapCategoryV2(pBld->Type);
 
@@ -979,12 +997,12 @@ namespace NeuralAIv2
 
 					const int cat = FactoryCapCategoryV2(pBld);
 
-					if (!isInProg && cat >= 0
-						&& facCatCounts[static_cast<size_t>(cat)] >= facCatCaps[static_cast<size_t>(cat)])
+					if (!isInProg && cat >= 0)
 					{
 						const int owned = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pBld, pHouse);
+						const int effCatCap = (cat == 0) ? std::min(facCatCaps[0], 2) : facCatCaps[static_cast<size_t>(cat)];
 
-						if (owned > 0)
+						if (facCatCounts[static_cast<size_t>(cat)] >= effCatCap && owned > 0)
 							continue;
 					}
 
@@ -1030,12 +1048,33 @@ namespace NeuralAIv2
 							continue;
 					}
 
-					// Never spam empty tank bunkers: require a War Factory and scale cap with real combat vehicles (max 3)
-					if (!isInProg && pBld->Bunker)
+					// Never spam empty tank/battle bunkers: require army infrastructure and scale cap with real combat units (max 3)
+					if (!isInProg && IsCombatBunkerStructV2(pBld))
 					{
-						const int maxBunkers = std::min(3, ownedCombatVehs / 3);
+						const bool isTankBunker = pBld->Bunker;
+						const int maxBunkers = isTankBunker
+							? std::min(3, ownedCombatVehs / 3)
+							: std::min(3, ownedRealCombatUnits / 4);
 
-						if (pHouse->NumWarFactories <= 0 || ownedBunkers >= maxBunkers)
+						if ((isTankBunker && pHouse->NumWarFactories <= 0)
+							|| (!isTankBunker && pHouse->NumBarracks <= 0)
+							|| (pHouse->NumWarFactories == 0 && hasLegalWarFactory && ownedBunkers >= 1)
+							|| ownedBunkers >= maxBunkers)
+						{
+							continue;
+						}
+					}
+
+					// Airpad / Helipad Shield: never spam airpads before first War Factory and cap duplicates at 2
+					if (!isInProg && IsAirpadStructV2(pBld))
+					{
+						if (pHouse->NumWarFactories == 0 && hasLegalWarFactory)
+							continue;
+
+						const int ownedThisPad = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pBld, pHouse);
+						const bool isNewForeignPad = ownedThisPad == 0 && ownedRefineries >= 2 && ownedAirpads < 4;
+
+						if (!isNewForeignPad && ownedAirpads >= 2)
 							continue;
 					}
 
@@ -1220,13 +1259,13 @@ namespace NeuralAIv2
 					// v1-Inspired Infantry Support Caps: prevent Dog/Suicide/Engineer/Spy/idle-AA spam so Q1 builds real troops
 					if (!isInProg)
 					{
-						if (IsDogInfantryV2(pInf) && ownedDogs >= 3)
+						if (IsDogInfantryV2(pInf) && ownedDogs >= 2)
 							continue;
 
 						if (IsSuicideInfantryV2(pInf) && ownedSuicideInf >= 2)
 							continue;
 
-						if (pInf->Engineer && ownedEngineers >= 4)
+						if (pInf->Engineer && ownedEngineers >= 2)
 							continue;
 
 						if (IsSpyInfantryV2(pInf) && ownedSpies >= 2)

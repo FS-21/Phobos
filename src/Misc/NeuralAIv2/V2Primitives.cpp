@@ -343,8 +343,8 @@ namespace NeuralAIv2
 							return false;
 
 						if ((pTask->Primitive == V2PrimitiveId::AttackZone || pTask->Primitive == V2PrimitiveId::HarassEcoZone)
-							&& now >= pTask->CreatedFrame && (now - pTask->CreatedFrame) < 180
-							&& !HealthBelowPercent(pFoot, 60))
+							&& now >= pTask->CreatedFrame && (now - pTask->CreatedFrame) < 300
+							&& !HealthBelowPercent(pFoot, 65))
 						{
 							return false;
 						}
@@ -363,16 +363,16 @@ namespace NeuralAIv2
 			if (distHome <= 28)
 				return false;
 
-			if (pFoot->Target != nullptr)
-				return true;
-
+			// Healthy units (>=65% HP) away from home may only retreat when genuinely outnumbered
+			// at their current spatial node — never merely because they are attacking an enemy base/building.
 			const uint8_t nearNode = FindNearestSpatialNode(graph, unitCell);
 
 			if (nearNode < graph.NodeCount && nearNode < MAX_SPATIAL_NODES)
 			{
 				auto const& st = graph.NodeStats[nearNode];
-				return st.EnemyGroundArmyVal > 0 || st.EnemyBuildingCost > 0
-					|| st.EnemyNavalVal > 0 || st.EnemyAirVal > 0;
+				const int32_t enemyCombat = st.EnemyGroundArmyVal + st.EnemyAirVal + st.EnemyNavalVal;
+				const int32_t ownCombat = st.OwnGroundPower + st.OwnAirPower + st.OwnNavalPower;
+				return enemyCombat > 0 && enemyCombat > (ownCombat * 5) / 4;
 			}
 
 			return false;
