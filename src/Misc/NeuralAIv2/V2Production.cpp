@@ -522,6 +522,8 @@ namespace NeuralAIv2
 		// Single pass over factories to identify currently constructing items per queue
 		std::array<int16_t, NUM_PROD_QUEUES> inProg { -1, -1, -1, -1, -1 };
 		int16_t inProgDef = -1;
+		bool inProgBldNearlyDone = false;
+		bool inProgDefNearlyDone = false;
 		int ownedDockingAircraft = 0;
 
 		for (auto const pFac : FactoryClass::Array)
@@ -540,9 +542,15 @@ namespace NeuralAIv2
 			{
 			case AbstractType::Building:
 				if (static_cast<BuildingTypeClass*>(pObjType)->BuildCat == BuildCat::Combat)
+				{
 					inProgDef = idx;
+					inProgDefNearlyDone = pFac->IsDone() || pFac->GetProgress() >= 40;
+				}
 				else
+				{
 					inProg[0] = idx;
+					inProgBldNearlyDone = pFac->IsDone() || pFac->GetProgress() >= 40;
+				}
 				break;
 			case AbstractType::Infantry:
 				inProg[1] = idx;
@@ -874,6 +882,7 @@ namespace NeuralAIv2
 		{
 			auto& q0 = outPool.Queues[0];
 			const int16_t activeBldInProg = (inProg[0] >= 0) ? inProg[0] : inProgDef;
+			const bool activeBldNearlyDone = (inProg[0] >= 0) ? inProgBldNearlyDone : inProgDefNearlyDone;
 			q0.InProgressTypeIdx = activeBldInProg;
 
 			bool lockBusyQ0 = false;
@@ -883,7 +892,7 @@ namespace NeuralAIv2
 				auto const pInProgBld = BuildingTypeClass::Array.GetItem(activeBldInProg);
 				const bool inProgPowerPos = pInProgBld && (pInProgBld->PowerBonus > pInProgBld->PowerDrain);
 
-				if (!outPool.InBlackout || inProgPowerPos)
+				if (!outPool.InBlackout || inProgPowerPos || activeBldNearlyDone)
 					lockBusyQ0 = true;
 			}
 
@@ -1633,6 +1642,38 @@ namespace NeuralAIv2
 		const int airIdx = (decision.ChosenTypeIdx[4] >= 0 && decision.ChosenTypeIdx[4] < AircraftTypeClass::Array.Count)
 			? static_cast<int>(decision.ChosenTypeIdx[4])
 			: -1;
+
+		// During blackout, if Q0 chose a power-positive building while the building factory is still
+		// crawling on an early (<75%) non-power structure, cancel the stalled structure so power starts immediately.
+		if (bldIdx >= 0 && pHouse->HasLowPower())
+		{
+			auto const pChosenBld = BuildingTypeClass::Array.GetItem(bldIdx);
+
+			if (pChosenBld && pChosenBld->PowerBonus > pChosenBld->PowerDrain)
+			{
+				for (auto const pFac : FactoryClass::Array)
+				{
+					if (!pFac || pFac->Owner != pHouse || !pFac->Object)
+						continue;
+
+					if (pFac->Object->WhatAmI() != AbstractType::Building)
+						continue;
+
+					auto const pInProgBld = static_cast<BuildingTypeClass*>(pFac->Object->GetTechnoType());
+
+					if (!pInProgBld || pInProgBld->ArrayIndex == bldIdx)
+						continue;
+
+					if (pInProgBld->PowerBonus > pInProgBld->PowerDrain)
+						continue;
+
+					if (pFac->IsDone() || pFac->GetProgress() >= 40)
+						continue;
+
+					pFac->AbandonProduction();
+				}
+			}
+		}
 
 		pExt->NeuralAI_NextBuildingTarget = bldIdx;
 		pExt->NeuralAI_NextInfantryTarget = infIdx;
