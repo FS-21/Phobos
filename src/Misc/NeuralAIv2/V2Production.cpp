@@ -102,6 +102,25 @@ namespace NeuralAIv2
 			return pBld->IsBaseDefense || (pBld->BuildCat == BuildCat::Combat && !pBld->HasSuperWeapon());
 		}
 
+		bool IsUniqueUtilityBuildingV2(const BuildingTypeClass* pBld) noexcept
+		{
+			if (!pBld || pBld->ConstructionYard || pBld->Factory != AbstractType::None
+				|| pBld->Refinery || pBld->ResourceDestination)
+			{
+				return false;
+			}
+
+			return pBld->UnitRepair
+				|| pBld->Hospital
+				|| pBld->Armory
+				|| pBld->Cloning
+				|| pBld->Grinding
+				|| pBld->OrePurifier
+				|| pBld->SensorArray
+				|| pBld->CloakGenerator
+				|| pBld->GapGenerator;
+		}
+
 		bool IsPassiveTechBuildingV2(const BuildingTypeClass* pBld) noexcept
 		{
 			if (!pBld)
@@ -599,7 +618,7 @@ namespace NeuralAIv2
 					if (!isInProg && NeuralAIv1Muscles::IsProductionBanned(pHouse, 0, pBld->ArrayIndex))
 						continue;
 
-					if (!isInProg && IsPassiveTechBuildingV2(pBld)
+					if (!isInProg && (IsPassiveTechBuildingV2(pBld) || IsUniqueUtilityBuildingV2(pBld))
 						&& BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pBld, pHouse) >= 1)
 					{
 						continue;
@@ -650,10 +669,13 @@ namespace NeuralAIv2
 					if (!isInProg && pBld->Bunker && pHouse->NumWarFactories <= 0)
 						continue;
 
-					// Refinery Spam Shield: require army production before 2nd refinery and enforce hard cap
+					// Refinery Spam Shield: require army production before 2nd refinery, War Factory before 3rd, and enforce hard cap
 					if (!isInProg && isRefineryBld)
 					{
 						if (ownedRefineries >= 1 && pHouse->NumBarracks == 0 && pHouse->NumWarFactories == 0)
+							continue;
+
+						if (ownedRefineries >= 2 && pHouse->NumWarFactories == 0 && hasLegalWarFactory)
 							continue;
 
 						if (ownedRefineries >= 6)
@@ -848,7 +870,7 @@ namespace NeuralAIv2
 					}
 
 					const bool floatingCashNoWait = hasActiveIncome && !outPool.InBlackout && !savingForSoleMcv
-						&& money >= 2500 && minInfCost <= money;
+						&& money >= 1600 && minInfCost <= money;
 
 					if (floatingCashNoWait)
 						outPool.LayerAMask |= (1u << 1);
@@ -990,7 +1012,7 @@ namespace NeuralAIv2
 						const bool harvRecNoWait = !hasActiveIncome && ownedRefineries > 0 && ownedHarvesters == 0
 							&& hasHarvInVehLegal && minHarvCost < INT32_MAX && money >= minHarvCost;
 						const bool floatingCashNoWait = hasActiveIncome && !outPool.InBlackout && !savingForSoleMcv
-							&& money >= 2500 && minVehCost <= money;
+							&& money >= 1600 && minVehCost <= money;
 						const bool noWait = harvRecNoWait || floatingCashNoWait;
 
 						if (noWait)
@@ -1031,9 +1053,23 @@ namespace NeuralAIv2
 				}
 				else if (!shipLegal.empty())
 				{
+					int minShipCost = INT32_MAX;
+
+					for (auto const& e : shipLegal)
+					{
+						if (e.Cost < minShipCost)
+							minShipCost = e.Cost;
+					}
+
+					const bool floatingCashNoWait = hasActiveIncome && !outPool.InBlackout && !savingForSoleMcv
+						&& money >= 1600 && minShipCost <= money;
+
+					if (floatingCashNoWait)
+						outPool.LayerAMask |= (1u << 3);
+
 					q3.Open = true;
 					outPool.OpenMask |= (1u << 3);
-					FinalizeQueueCandidates(q3, shipLegal, QUEUE_MAX_CANDS[3], poolCursor);
+					FinalizeQueueCandidates(q3, shipLegal, QUEUE_MAX_CANDS[3], poolCursor, !floatingCashNoWait);
 				}
 				else if (ecoReserveCost > 0)
 				{
@@ -1114,9 +1150,23 @@ namespace NeuralAIv2
 
 				if (!legal.empty())
 				{
+					int minAirCost = INT32_MAX;
+
+					for (auto const& e : legal)
+					{
+						if (e.Cost < minAirCost)
+							minAirCost = e.Cost;
+					}
+
+					const bool floatingCashNoWait = hasActiveIncome && !outPool.InBlackout && !savingForSoleMcv
+						&& money >= 1600 && minAirCost <= money;
+
+					if (floatingCashNoWait)
+						outPool.LayerAMask |= (1u << 4);
+
 					q4.Open = true;
 					outPool.OpenMask |= (1u << 4);
-					FinalizeQueueCandidates(q4, legal, QUEUE_MAX_CANDS[4], poolCursor);
+					FinalizeQueueCandidates(q4, legal, QUEUE_MAX_CANDS[4], poolCursor, !floatingCashNoWait);
 				}
 				else if (ecoReserveCost > 0)
 				{
