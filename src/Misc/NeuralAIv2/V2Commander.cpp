@@ -352,7 +352,10 @@ namespace NeuralAIv2
 				if (!pH || pH->ArrayIndex < 0 || pH->ArrayIndex >= static_cast<int>(V2MaxHouses))
 					continue;
 
-				nw[static_cast<size_t>(pH->ArrayIndex)] = std::max<int32_t>(0, static_cast<int32_t>(pH->Available_Money()));
+				const int32_t rawCash = std::max<int32_t>(0, static_cast<int32_t>(pH->Available_Money()));
+				nw[static_cast<size_t>(pH->ArrayIndex)] = (rawCash <= 1500)
+					? rawCash
+					: static_cast<int32_t>(1500LL + (static_cast<int64_t>(rawCash - 1500) * 4LL) / 10LL);
 			}
 
 			for (auto const pTechno : TechnoClass::Array)
@@ -368,7 +371,19 @@ namespace NeuralAIv2
 				auto const pType = pTechno->GetTechnoType();
 
 				if (pType && pType->Cost > 0)
-					nw[static_cast<size_t>(hIdx)] += pType->Cost;
+				{
+					int32_t technoVal = pType->Cost;
+
+					if (pTechno->WhatAmI() == AbstractType::Building)
+					{
+						auto const pBT = static_cast<const BuildingTypeClass*>(pType);
+
+						if (pBT->FreeUnit && pBT->FreeUnit->Cost > 0)
+							technoVal = std::max<int32_t>(0, pType->Cost - pBT->FreeUnit->Cost);
+					}
+
+					nw[static_cast<size_t>(hIdx)] += technoVal;
+				}
 			}
 
 			for (auto const pFac : FactoryClass::Array)

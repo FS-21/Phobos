@@ -583,7 +583,10 @@ namespace NeuralAIv2
 			if (!pHouse)
 				return 0;
 
-			int32_t total = std::max<int32_t>(0, static_cast<int32_t>(pHouse->Available_Money()));
+			const int32_t rawCash = std::max<int32_t>(0, static_cast<int32_t>(pHouse->Available_Money()));
+			int32_t total = (rawCash <= 1500)
+				? rawCash
+				: static_cast<int32_t>(1500LL + (static_cast<int64_t>(rawCash - 1500) * 4LL) / 10LL);
 
 			for (auto const pTechno : TechnoClass::Array)
 			{
@@ -593,7 +596,19 @@ namespace NeuralAIv2
 				auto const pType = pTechno->GetTechnoType();
 
 				if (pType && pType->Cost > 0)
-					total += pType->Cost;
+				{
+					int32_t technoVal = pType->Cost;
+
+					if (pTechno->WhatAmI() == AbstractType::Building)
+					{
+						auto const pBT = static_cast<const BuildingTypeClass*>(pType);
+
+						if (pBT->FreeUnit && pBT->FreeUnit->Cost > 0)
+							technoVal = std::max<int32_t>(0, pType->Cost - pBT->FreeUnit->Cost);
+					}
+
+					total += technoVal;
+				}
 			}
 
 			for (auto const pFac : FactoryClass::Array)
@@ -623,8 +638,8 @@ namespace NeuralAIv2
 				return 0;
 
 			return ComputeHouseNetWorth(pHouse)
-				+ (pHouse->TotalKilledUnits * 150)
-				+ (pHouse->TotalKilledBuildings * 400);
+				+ (pHouse->TotalKilledUnits * 250)
+				+ (pHouse->TotalKilledBuildings * 600);
 		}
 
 		void ComputeInferenceLatencyStats(uint32_t& outAvgUs, uint32_t& outP99Us) noexcept
