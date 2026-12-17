@@ -373,20 +373,25 @@ namespace NeuralAIv2
 
 			for (auto const pFac : FactoryClass::Array)
 			{
-				if (!pFac || !pFac->Owner || !pFac->Object || !pFac->Object->InLimbo
-					|| pFac->OriginalBalance <= 0)
-				{
+				if (!pFac || !pFac->Owner || !pFac->Object || !pFac->Object->InLimbo)
 					continue;
-				}
 
 				const int hIdx = pFac->Owner->ArrayIndex;
 
 				if (hIdx < 0 || hIdx >= static_cast<int>(V2MaxHouses))
 					continue;
 
-				const int32_t paid = std::clamp<int32_t>(pFac->OriginalBalance - pFac->Balance,
-					0, pFac->OriginalBalance);
-				nw[static_cast<size_t>(hIdx)] += paid;
+				auto const pType = pFac->Object->GetTechnoType();
+
+				if (!pType)
+					continue;
+
+				const int32_t totalCost = (pFac->OriginalBalance > 0)
+					? static_cast<int32_t>(pFac->OriginalBalance)
+					: std::max<int32_t>(0, pType->GetActualCost(pFac->Owner));
+
+				if (totalCost > 0)
+					nw[static_cast<size_t>(hIdx)] += std::clamp<int32_t>(totalCost - pFac->Balance, 0, totalCost);
 			}
 
 			const int32_t ownNw = nw[static_cast<size_t>(pHouse->ArrayIndex)];
