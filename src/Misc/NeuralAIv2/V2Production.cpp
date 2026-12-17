@@ -649,10 +649,22 @@ namespace NeuralAIv2
 					if (!outPool.InBlackout && isPurePowerPlant && !isInProg)
 					{
 						if ((ownedRefineries == 0 && hasLegalRefinery && ownedPowerPlants >= 1 && netPower >= 50)
-							|| (netPower >= 500 && pHouse->PowerOutput >= pHouse->PowerDrain * 2 + 400))
+							|| (pHouse->NumBarracks == 0 && pHouse->NumWarFactories == 0 && ownedPowerPlants >= 2 && netPower >= 100)
+							|| (netPower >= 250 && pHouse->PowerOutput >= pHouse->PowerDrain * 2 + 200))
 						{
 							continue;
 						}
+					}
+
+					// Superweapon / EMP-Cannon Guard: require at least one army factory first and cap duplicates at 1
+					if (!isInProg && pBld->HasSuperWeapon() && !isRefineryBld && !isPurePowerPlant
+						&& pBld->Factory == AbstractType::None)
+					{
+						if (pHouse->NumBarracks == 0 && pHouse->NumWarFactories == 0)
+							continue;
+
+						if (BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pBld, pHouse) >= 1)
+							continue;
 					}
 
 					// Pre-refinery anti-softlock: block base defenses, tank bunkers, and duplicate factories until first refinery exists
