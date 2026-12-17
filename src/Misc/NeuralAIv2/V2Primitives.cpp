@@ -319,7 +319,7 @@ namespace NeuralAIv2
 		}
 
 		bool IsUnitEligibleForRetreatV2(const FootClass* pFoot, const V2HouseRuntimeState* pState,
-			const V2TaskLease* pLease, CellStruct homeCell, int32_t now) noexcept
+			const V2TaskLease* pLease, const V2SpatialGraph& graph, CellStruct homeCell, int32_t now) noexcept
 		{
 			if (!pFoot)
 				return false;
@@ -352,15 +352,35 @@ namespace NeuralAIv2
 				}
 			}
 
+			const CellStruct unitCell = pFoot->GetMapCoords();
 			const int distHome = (homeCell != CellStruct::Empty)
-				? ManhattanDist(pFoot->GetMapCoords(), homeCell)
+				? ManhattanDist(unitCell, homeCell)
 				: 0;
-			return (distHome > 28) || (distHome > 14 && HealthBelowPercent(pFoot, 65));
+
+			if (distHome > 18 && HealthBelowPercent(pFoot, 65))
+				return true;
+
+			if (distHome <= 28)
+				return false;
+
+			if (pFoot->Target != nullptr)
+				return true;
+
+			const uint8_t nearNode = FindNearestSpatialNode(graph, unitCell);
+
+			if (nearNode < graph.NodeCount && nearNode < MAX_SPATIAL_NODES)
+			{
+				auto const& st = graph.NodeStats[nearNode];
+				return st.EnemyGroundArmyVal > 0 || st.EnemyBuildingCost > 0
+					|| st.EnemyNavalVal > 0 || st.EnemyAirVal > 0;
+			}
+
+			return false;
 		}
 
 		std::vector<RecruitCandidate> RecruitUnitsForTask(HouseClass* pHouse, V2HouseRuntimeState& state,
-			V2PrimitiveId primitive, uint16_t roleMask, uint8_t forceFrac, CellStruct targetCell,
-			CellStruct homeCell, bool allowPreemptRoutine)
+			const V2SpatialGraph& graph, V2PrimitiveId primitive, uint16_t roleMask, uint8_t forceFrac,
+			CellStruct targetCell, CellStruct homeCell, bool allowPreemptRoutine)
 		{
 			std::vector<RecruitCandidate> pool;
 
@@ -418,7 +438,7 @@ namespace NeuralAIv2
 
 				if (primitive == V2PrimitiveId::RetreatAndRegroup)
 				{
-					if (!IsUnitEligibleForRetreatV2(pFoot, &state, pLease, homeCell, now))
+					if (!IsUnitEligibleForRetreatV2(pFoot, &state, pLease, graph, homeCell, now))
 						continue;
 
 					if (pLease && pLease->TaskId != V2TaskNone)
@@ -866,7 +886,7 @@ namespace NeuralAIv2
 				outMasks.RoleHasPreemptableMask |= static_cast<uint16_t>(1u << r);
 		}
 
-		// Deterministic single pass: merge passive ZoneHold/Defend RoutineTask units into eligible offensive roles,
+		// Deterministic single pass: merge unleased and passive ZoneHold/Defend RoutineTask units into eligible offensive roles,
 		// detect true air/amphibious transports, and compute strict retreat eligibility
 		uint16_t reassignableRoles = 0u;
 		uint16_t retreatEligibleRoles = 0u;
@@ -901,8 +921,9 @@ namespace NeuralAIv2
 
 			const uint16_t roleBit = RoleBit(role);
 			const V2TaskLease* const pLease = pTaskState ? FindUnitLeaseConst(*pTaskState, pFoot->UniqueID) : nullptr;
+			const bool isUnleased = !pLease || pLease->TaskId == V2TaskNone;
 
-			if (IsRoutineDefendOrZoneHoldV2(pLease))
+			if (isUnleased || IsRoutineDefendOrZoneHoldV2(pLease))
 			{
 				bool airOk = true;
 
@@ -917,7 +938,7 @@ namespace NeuralAIv2
 			}
 
 			if ((roleBit & RetreatRoles) != 0u
-				&& IsUnitEligibleForRetreatV2(pFoot, pTaskState, pLease, homeCell, now))
+				&& IsUnitEligibleForRetreatV2(pFoot, pTaskState, pLease, graph, homeCell, now))
 			{
 				retreatEligibleRoles |= roleBit;
 			}
@@ -1186,7 +1207,7 @@ namespace NeuralAIv2
 
 		if (inOutAction.RoleMask != 0u)
 		{
-			recruits = RecruitUnitsForTask(pHouse, *pState, primitive, inOutAction.RoleMask,
+			recruits = RecruitUnitsForTask(pHouse, *pState, graph, primitive, inOutAction.RoleMask,
 				inOutAction.ForceFrac, anchorCell, homeCell, allowPreempt);
 		}
 

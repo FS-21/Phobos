@@ -932,7 +932,9 @@ namespace NeuralAIv2
 				return;
 
 			outCredits = std::max(0, static_cast<int32_t>(pHouse->Available_Money()));
-			outNetWorth = outCredits;
+			outNetWorth = (outCredits <= 1500)
+				? outCredits
+				: static_cast<int32_t>(1500LL + (static_cast<int64_t>(outCredits - 1500) * 4LL) / 10LL);
 			outConYards = static_cast<uint16_t>(std::clamp(pHouse->ConYards.Count, 0, 65535));
 
 			if (pHouse->PowerDrain > 0)
@@ -949,7 +951,12 @@ namespace NeuralAIv2
 					continue;
 
 				const int32_t cost = std::max(0, pBld->Type->Cost);
-				outNetWorth += cost;
+				int32_t bldNetWorth = cost;
+
+				if (pBld->Type->FreeUnit && pBld->Type->FreeUnit->Cost > 0)
+					bldNetWorth = std::max<int32_t>(0, cost - pBld->Type->FreeUnit->Cost);
+
+				outNetWorth += bldNetWorth;
 
 				if (pBld->Type->TechLevel > maxTech && pBld->Type->TechLevel <= 10)
 					maxTech = pBld->Type->TechLevel;

@@ -650,10 +650,10 @@ namespace NeuralAIv2
 					if (!isInProg && pBld->Bunker && pHouse->NumWarFactories <= 0)
 						continue;
 
-					// Refinery Spam Shield: require army production before 3rd refinery and enforce hard cap
+					// Refinery Spam Shield: require army production before 2nd refinery and enforce hard cap
 					if (!isInProg && isRefineryBld)
 					{
-						if (ownedRefineries >= 2 && pHouse->NumBarracks == 0 && pHouse->NumWarFactories == 0)
+						if (ownedRefineries >= 1 && pHouse->NumBarracks == 0 && pHouse->NumWarFactories == 0)
 							continue;
 
 						if (ownedRefineries >= 6)
@@ -751,16 +751,28 @@ namespace NeuralAIv2
 				}
 				else if (!allLegal.empty())
 				{
+					int minAllCost = INT32_MAX;
+
+					for (auto const& e : allLegal)
+					{
+						if (e.Cost < minAllCost)
+							minAllCost = e.Cost;
+					}
+
 					const bool zeroIncNoWait = !outPool.InBlackout && !hasActiveIncome && ownedRefineries == 0
 						&& ((hasLegalRefinery && money >= minRefCost)
 							|| (!hasLegalRefinery && !powerLegal.empty() && money >= minPowerCost));
+					const bool floatingCashNoWait = hasActiveIncome && !outPool.InBlackout
+						&& (pHouse->NumBarracks == 0 || pHouse->NumWarFactories == 0)
+						&& money >= 2500 && minAllCost <= money;
+					const bool noWait = zeroIncNoWait || floatingCashNoWait;
 
-					if (zeroIncNoWait)
+					if (noWait)
 						outPool.LayerAMask |= (1u << 0);
 
 					q0.Open = true;
 					outPool.OpenMask |= (1u << 0);
-					FinalizeQueueCandidates(q0, allLegal, QUEUE_MAX_CANDS[0], poolCursor, !zeroIncNoWait);
+					FinalizeQueueCandidates(q0, allLegal, QUEUE_MAX_CANDS[0], poolCursor, !noWait);
 				}
 			}
 		}
@@ -827,9 +839,23 @@ namespace NeuralAIv2
 
 				if (!legal.empty())
 				{
+					int minInfCost = INT32_MAX;
+
+					for (auto const& e : legal)
+					{
+						if (e.Cost < minInfCost)
+							minInfCost = e.Cost;
+					}
+
+					const bool floatingCashNoWait = hasActiveIncome && !outPool.InBlackout && !savingForSoleMcv
+						&& money >= 2500 && minInfCost <= money;
+
+					if (floatingCashNoWait)
+						outPool.LayerAMask |= (1u << 1);
+
 					q1.Open = true;
 					outPool.OpenMask |= (1u << 1);
-					FinalizeQueueCandidates(q1, legal, QUEUE_MAX_CANDS[1], poolCursor);
+					FinalizeQueueCandidates(q1, legal, QUEUE_MAX_CANDS[1], poolCursor, !floatingCashNoWait);
 				}
 				else if (ecoReserveCost > 0)
 				{
@@ -953,15 +979,26 @@ namespace NeuralAIv2
 
 					if (!vehLegal.empty())
 					{
+						int minVehCost = INT32_MAX;
+
+						for (auto const& e : vehLegal)
+						{
+							if (e.Cost < minVehCost)
+								minVehCost = e.Cost;
+						}
+
 						const bool harvRecNoWait = !hasActiveIncome && ownedRefineries > 0 && ownedHarvesters == 0
 							&& hasHarvInVehLegal && minHarvCost < INT32_MAX && money >= minHarvCost;
+						const bool floatingCashNoWait = hasActiveIncome && !outPool.InBlackout && !savingForSoleMcv
+							&& money >= 2500 && minVehCost <= money;
+						const bool noWait = harvRecNoWait || floatingCashNoWait;
 
-						if (harvRecNoWait)
+						if (noWait)
 							outPool.LayerAMask |= (1u << 2);
 
 						q2.Open = true;
 						outPool.OpenMask |= (1u << 2);
-						FinalizeQueueCandidates(q2, vehLegal, QUEUE_MAX_CANDS[2], poolCursor, !harvRecNoWait);
+						FinalizeQueueCandidates(q2, vehLegal, QUEUE_MAX_CANDS[2], poolCursor, !noWait);
 					}
 					else if (ecoReserveCost > 0)
 					{
