@@ -3396,55 +3396,152 @@ namespace NeuralAIv2
 					const uint16_t effRoleMask = static_cast<uint16_t>(rawRoleMask & 0x3FFFu);
 					ans.EffRoleMask = effRoleMask;
 
-					if (effRoleMask != 0u)
+					int32_t legalCnt = 0;
+					int32_t bestR = -1;
+
+					for (int32_t r = 0; r < Phv2NumForceRoles; ++r)
+					{
+						if (!((effRoleMask >> static_cast<uint32_t>(r)) & 1u))
+							continue;
+
+						++legalCnt;
+
+						if (bestR == -1 || ans.RoleLogitsQ16[static_cast<size_t>(r)] > ans.RoleLogitsQ16[static_cast<size_t>(bestR)])
+							bestR = r;
+					}
+
+					if (effRoleMask != 0u && !(unitReq && legalCnt == 1))
 						ans.ActiveFactorMask |= (1u << 2);
 
 					if (input.ExploreTempQ16 > 0)
 					{
-						uint16_t rm = 0u;
-
-						for (int32_t r = 0; r < Phv2NumForceRoles; ++r)
+						if (effRoleMask == 0u)
 						{
-							if (!((effRoleMask >> static_cast<uint32_t>(r)) & 1u))
+							ans.TacProbRoleQ30.fill(Phv2ProbOneQ30);
+							ans.TacRoleMask = 0u;
+						}
+						else if (unitReq && legalCnt == 1)
+						{
+							ans.TacProbRoleQ30.fill(Phv2ProbOneQ30);
+							ans.TacRoleMask = effRoleMask;
+						}
+						else if (unitReq && legalCnt >= 2)
+						{
+							std::array<uint64_t, Phv2NumForceRoles> pOneArr {};
+
+							for (int32_t r = 0; r < Phv2NumForceRoles; ++r)
 							{
-								ans.TacProbRoleQ30[static_cast<size_t>(r)] = Phv2ProbOneQ30;
-								continue;
+								if (!((effRoleMask >> static_cast<uint32_t>(r)) & 1u))
+									continue;
+
+								const int64_t z = Phv2ScaleLogitByTempQ16(ans.RoleLogitsQ16[static_cast<size_t>(r)], input.ExploreTempQ16);
+								int64_t a = (z < 0) ? -z : z;
+
+								if (a > 2097152LL)
+									a = 2097152LL;
+
+								const uint64_t ev = static_cast<uint64_t>(Phv2Exp2NegQ30(Phv2RoundShift64(a * Phv2Log2eQ30, 30)));
+								const uint64_t den = (1ULL << 30) + ev;
+								const uint64_t num = (z >= 0) ? (1ULL << 60) : (ev << 30);
+								uint64_t pOne = RoundDivideU64(num, den);
+
+								if (pOne < 1ULL)
+									pOne = 1ULL;
+
+								if (pOne > static_cast<uint64_t>(Phv2ProbOneQ30 - 1))
+									pOne = static_cast<uint64_t>(Phv2ProbOneQ30 - 1);
+
+								pOneArr[static_cast<size_t>(r)] = pOne;
 							}
 
-							const int64_t z = Phv2ScaleLogitByTempQ16(ans.RoleLogitsQ16[static_cast<size_t>(r)], input.ExploreTempQ16);
-							int64_t a = (z < 0) ? -z : z;
+							uint16_t rm = 0u;
 
-							if (a > 2097152LL)
-								a = 2097152LL;
+							for (uint32_t attempt = 0u; attempt < 16u; ++attempt)
+							{
+								rm = 0u;
 
-							const uint64_t ev = static_cast<uint64_t>(Phv2Exp2NegQ30(Phv2RoundShift64(a * Phv2Log2eQ30, 30)));
-							const uint64_t den = (1ULL << 30) + ev;
-							const uint64_t num = (z >= 0) ? (1ULL << 60) : (ev << 30);
-							uint64_t pOne = RoundDivideU64(num, den);
+								for (int32_t r = 0; r < Phv2NumForceRoles; ++r)
+								{
+									if (!((effRoleMask >> static_cast<uint32_t>(r)) & 1u))
+										continue;
 
-							if (pOne < 1ULL)
-								pOne = 1ULL;
+									const uint64_t u30 = Phv2SplitMix64(Phv2RngKey(
+										input.ExploreSeed, input.HouseIndex, input.EpisodeStep,
+										static_cast<uint32_t>(100u + attempt * 16u + static_cast<uint32_t>(r)))) & 0x3FFFFFFFULL;
 
-							if (pOne > static_cast<uint64_t>(Phv2ProbOneQ30 - 1))
-								pOne = static_cast<uint64_t>(Phv2ProbOneQ30 - 1);
+									if (u30 < pOneArr[static_cast<size_t>(r)])
+										rm = static_cast<uint16_t>(rm | (1u << static_cast<uint32_t>(r)));
+								}
 
-							const uint64_t u30 = Phv2SplitMix64(Phv2RngKey(input.ExploreSeed, input.HouseIndex, input.EpisodeStep, static_cast<uint32_t>(100 + r))) & 0x3FFFFFFFULL;
-							const bool bit = (u30 < pOne);
+								if (rm != 0u)
+									break;
+							}
 
-							if (bit)
-								rm = static_cast<uint16_t>(rm | (1u << static_cast<uint32_t>(r)));
+							if (rm == 0u && bestR != -1)
+								rm = static_cast<uint16_t>(1u << static_cast<uint32_t>(bestR));
 
-							ans.TacProbRoleQ30[static_cast<size_t>(r)] = bit
-								? static_cast<int32_t>(pOne)
-								: static_cast<int32_t>(static_cast<uint64_t>(Phv2ProbOneQ30) - pOne);
+							ans.TacRoleMask = rm;
+
+							for (int32_t r = 0; r < Phv2NumForceRoles; ++r)
+							{
+								if (!((effRoleMask >> static_cast<uint32_t>(r)) & 1u))
+								{
+									ans.TacProbRoleQ30[static_cast<size_t>(r)] = Phv2ProbOneQ30;
+									continue;
+								}
+
+								const bool bit = ((rm >> static_cast<uint32_t>(r)) & 1u) != 0u;
+								ans.TacProbRoleQ30[static_cast<size_t>(r)] = bit
+									? static_cast<int32_t>(pOneArr[static_cast<size_t>(r)])
+									: static_cast<int32_t>(static_cast<uint64_t>(Phv2ProbOneQ30) - pOneArr[static_cast<size_t>(r)]);
+							}
 						}
+						else
+						{
+							uint16_t rm = 0u;
 
-						ans.TacRoleMask = rm;
+							for (int32_t r = 0; r < Phv2NumForceRoles; ++r)
+							{
+								if (!((effRoleMask >> static_cast<uint32_t>(r)) & 1u))
+								{
+									ans.TacProbRoleQ30[static_cast<size_t>(r)] = Phv2ProbOneQ30;
+									continue;
+								}
+
+								const int64_t z = Phv2ScaleLogitByTempQ16(ans.RoleLogitsQ16[static_cast<size_t>(r)], input.ExploreTempQ16);
+								int64_t a = (z < 0) ? -z : z;
+
+								if (a > 2097152LL)
+									a = 2097152LL;
+
+								const uint64_t ev = static_cast<uint64_t>(Phv2Exp2NegQ30(Phv2RoundShift64(a * Phv2Log2eQ30, 30)));
+								const uint64_t den = (1ULL << 30) + ev;
+								const uint64_t num = (z >= 0) ? (1ULL << 60) : (ev << 30);
+								uint64_t pOne = RoundDivideU64(num, den);
+
+								if (pOne < 1ULL)
+									pOne = 1ULL;
+
+								if (pOne > static_cast<uint64_t>(Phv2ProbOneQ30 - 1))
+									pOne = static_cast<uint64_t>(Phv2ProbOneQ30 - 1);
+
+								const uint64_t u30 = Phv2SplitMix64(Phv2RngKey(input.ExploreSeed, input.HouseIndex, input.EpisodeStep, static_cast<uint32_t>(100 + r))) & 0x3FFFFFFFULL;
+								const bool bit = (u30 < pOne);
+
+								if (bit)
+									rm = static_cast<uint16_t>(rm | (1u << static_cast<uint32_t>(r)));
+
+								ans.TacProbRoleQ30[static_cast<size_t>(r)] = bit
+									? static_cast<int32_t>(pOne)
+									: static_cast<int32_t>(static_cast<uint64_t>(Phv2ProbOneQ30) - pOne);
+							}
+
+							ans.TacRoleMask = rm;
+						}
 					}
 					else
 					{
 						uint16_t rm = 0u;
-						int32_t bestR = -1;
 
 						for (int32_t r = 0; r < Phv2NumForceRoles; ++r)
 						{
@@ -3453,9 +3550,6 @@ namespace NeuralAIv2
 
 							if (ans.RoleLogitsQ16[static_cast<size_t>(r)] > 0)
 								rm = static_cast<uint16_t>(rm | (1u << static_cast<uint32_t>(r)));
-
-							if (bestR == -1 || ans.RoleLogitsQ16[static_cast<size_t>(r)] > ans.RoleLogitsQ16[static_cast<size_t>(bestR)])
-								bestR = r;
 						}
 
 						if (rm == 0u && unitReq && bestR != -1)

@@ -408,13 +408,14 @@ namespace NeuralAIv2
 		{
 			if (pOld->TaskId != V2TaskNone && pOld->TaskId != task.TaskId)
 			{
-				const bool canReassignZoneHold = pOld->Mode == V2LeaseMode::ZoneHold
-					&& pOld->Priority <= V2TaskPriority::RoutineTask
-					&& (pOld->Flags & V2LeaseFlag_InRepairDetour) == 0u;
+				const bool canReassignRoutine = pOld->Priority <= V2TaskPriority::RoutineTask
+					&& (pOld->Flags & V2LeaseFlag_InRepairDetour) == 0u
+					&& (pOld->Mode == V2LeaseMode::ZoneHold
+						|| pOld->PrimitiveId == static_cast<uint8_t>(V2PrimitiveId::DefendOrInterceptZone));
 
 				if (pOld->Mode == V2LeaseMode::TransportOp
 					|| (pOld->Flags & V2LeaseFlag_InRepairDetour) != 0u
-					|| (!canReassignZoneHold && priority <= pOld->Priority))
+					|| (!canReassignRoutine && priority <= pOld->Priority))
 				{
 					return false;
 				}

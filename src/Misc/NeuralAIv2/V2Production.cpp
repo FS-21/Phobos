@@ -534,6 +534,38 @@ namespace NeuralAIv2
 			else
 			{
 				const bool hasBuildableWater = NeuralAIv1Muscles::HasBuildableWaterNearBase(pHouse);
+				bool hasLegalWarFactory = false;
+
+				if (pHouse->NumWarFactories == 0)
+				{
+					for (auto const pWf : BuildingTypeClass::Array)
+					{
+						if (!pWf || pWf->Wall || pWf->FirestormWall || pWf->Gate || pWf->LaserFence
+							|| pWf->LaserFencePost || pWf->ToTile || !pWf->Selectable)
+						{
+							continue;
+						}
+
+						if (pWf->Factory != AbstractType::UnitType || pWf->Naval)
+							continue;
+
+						if (HouseExt::IsDisabledFromShell(pHouse, pWf)
+							|| NeuralAI::PracticeRefusesFactoryType(pHouse, pWf)
+							|| !NeuralAIv1Muscles::CanBuildUnderHumanRules(pHouse, pWf))
+						{
+							continue;
+						}
+
+						const bool wfInProg = pWf->ArrayIndex == inProg[0] || pWf->ArrayIndex == inProgDef;
+
+						if (!wfInProg && NeuralAIv1Muscles::IsProductionBanned(pHouse, 0, pWf->ArrayIndex))
+							continue;
+
+						hasLegalWarFactory = true;
+						break;
+					}
+				}
+
 				std::vector<V2CandEntry> allLegal;
 				std::vector<V2CandEntry> powerLegal;
 				std::vector<V2CandEntry> refineryLegal;
@@ -625,6 +657,16 @@ namespace NeuralAIv2
 							continue;
 
 						if (ownedRefineries >= 6)
+							continue;
+					}
+
+					// Pre-WarFactory guard: cap Barracks at 1 and Base Defenses at 2 while first War Factory is legal but unbuilt
+					if (!isInProg && pHouse->NumWarFactories == 0 && hasLegalWarFactory)
+					{
+						if (cat == 0 && facCatCounts[0] >= 1)
+							continue;
+
+						if (IsBaseDefenseStructV2(pBld) && ownedBaseDefenses >= 2)
 							continue;
 					}
 

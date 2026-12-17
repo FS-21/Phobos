@@ -291,6 +291,33 @@ namespace NeuralAIv2
 			int32_t Value { 0 };
 		};
 
+		inline bool IsAmphibOrAirTransportTypeV2(const TechnoTypeClass* pType) noexcept
+		{
+			if (!pType || pType->Passengers <= 0)
+				return false;
+
+			if (pType->WhatAmI() == AbstractType::AircraftType)
+				return true;
+
+			return pType->Naval
+				|| pType->MovementZone == MovementZone::Amphibious
+				|| pType->MovementZone == MovementZone::AmphibiousDestroyer
+				|| pType->MovementZone == MovementZone::AmphibiousCrusher
+				|| pType->SpeedType == SpeedType::Hover
+				|| pType->SpeedType == SpeedType::Winged
+				|| pType->JumpJet;
+		}
+
+		inline bool IsRoutineDefendOrZoneHoldV2(const V2TaskLease* pLease) noexcept
+		{
+			return pLease && pLease->TaskId != V2TaskNone
+				&& pLease->Mode != V2LeaseMode::TransportOp
+				&& pLease->Priority <= V2TaskPriority::RoutineTask
+				&& (pLease->Flags & V2LeaseFlag_InRepairDetour) == 0u
+				&& (pLease->Mode == V2LeaseMode::ZoneHold
+					|| pLease->PrimitiveId == static_cast<uint8_t>(V2PrimitiveId::DefendOrInterceptZone));
+		}
+
 		bool IsUnitEligibleForRetreatV2(const FootClass* pFoot, const V2HouseRuntimeState* pState,
 			const V2TaskLease* pLease, CellStruct homeCell, int32_t now) noexcept
 		{
@@ -325,12 +352,10 @@ namespace NeuralAIv2
 				}
 			}
 
-			const bool outsideHome = homeCell != CellStruct::Empty
-				&& ManhattanDist(pFoot->GetMapCoords(), homeCell) > 14;
-			const bool damaged = HealthBelowPercent(pFoot, 75);
-			const bool engaged = pFoot->Target != nullptr;
-
-			return outsideHome || damaged || engaged;
+			const int distHome = (homeCell != CellStruct::Empty)
+				? ManhattanDist(pFoot->GetMapCoords(), homeCell)
+				: 0;
+			return (distHome > 28) || (distHome > 14 && HealthBelowPercent(pFoot, 65));
 		}
 
 		std::vector<RecruitCandidate> RecruitUnitsForTask(HouseClass* pHouse, V2HouseRuntimeState& state,
@@ -407,10 +432,9 @@ namespace NeuralAIv2
 						continue;
 					}
 
-					const bool zoneHoldRoutine = pLease->Mode == V2LeaseMode::ZoneHold
-						&& pLease->Priority <= V2TaskPriority::RoutineTask;
+					const bool canReassignRoutine = IsRoutineDefendOrZoneHoldV2(pLease);
 
-					if (pLease->Priority > V2TaskPriority::RoutineTask || (!allowPreemptRoutine && !zoneHoldRoutine))
+					if (pLease->Priority > V2TaskPriority::RoutineTask || (!allowPreemptRoutine && !canReassignRoutine))
 						continue;
 
 					if (primitive == V2PrimitiveId::DefendOrInterceptZone
@@ -842,10 +866,11 @@ namespace NeuralAIv2
 				outMasks.RoleHasPreemptableMask |= static_cast<uint16_t>(1u << r);
 		}
 
-		// Deterministic single pass: merge passive ZoneHold RoutineTask units into eligible offensive roles
-		// and compute strict retreat eligibility (outside home, damaged, or engaged; grace-protect fresh attacks)
-		uint16_t zoneHoldAvailRoles = 0u;
+		// Deterministic single pass: merge passive ZoneHold/Defend RoutineTask units into eligible offensive roles,
+		// detect true air/amphibious transports, and compute strict retreat eligibility
+		uint16_t reassignableRoles = 0u;
 		uint16_t retreatEligibleRoles = 0u;
+		bool hasAmphibOrAirTransport = false;
 		const CellStruct homeCell = SafeNodeCell(graph, 0u);
 		const int32_t now = Unsorted::CurrentFrame;
 		auto const* const pTaskState = GetHouseTaskStateConst(pHouse);
@@ -866,6 +891,9 @@ namespace NeuralAIv2
 			if (!pType)
 				continue;
 
+			if (IsAmphibOrAirTransportTypeV2(pType))
+				hasAmphibOrAirTransport = true;
+
 			const V2RoleId role = GetCachedRoleId(pType);
 
 			if (role == V2RoleId::HarvesterMCV && IsHarvesterUnit(pFoot))
@@ -874,10 +902,7 @@ namespace NeuralAIv2
 			const uint16_t roleBit = RoleBit(role);
 			const V2TaskLease* const pLease = pTaskState ? FindUnitLeaseConst(*pTaskState, pFoot->UniqueID) : nullptr;
 
-			if (pLease && pLease->TaskId != V2TaskNone
-				&& pLease->Mode == V2LeaseMode::ZoneHold
-				&& pLease->Priority <= V2TaskPriority::RoutineTask
-				&& (pLease->Flags & V2LeaseFlag_InRepairDetour) == 0u)
+			if (IsRoutineDefendOrZoneHoldV2(pLease))
 			{
 				bool airOk = true;
 
@@ -888,7 +913,7 @@ namespace NeuralAIv2
 				}
 
 				if (airOk)
-					zoneHoldAvailRoles |= roleBit;
+					reassignableRoles |= roleBit;
 			}
 
 			if ((roleBit & RetreatRoles) != 0u
@@ -898,7 +923,7 @@ namespace NeuralAIv2
 			}
 		}
 
-		outMasks.RoleHasEligibleUnitMask |= zoneHoldAvailRoles;
+		outMasks.RoleHasEligibleUnitMask |= reassignableRoles;
 		outMasks.RoleHasRetreatEligibleMask = retreatEligibleRoles;
 
 		outMasks.HasReadySuperweapon = HasReadyNonAutoFireSW(pHouse);
@@ -930,6 +955,7 @@ namespace NeuralAIv2
 		uint32_t specOpsNodes = 0u;
 		uint32_t expandNodes = 0u;
 		uint32_t swNodes = 0u;
+		bool hasWaterCrossNode = false;
 
 		for (uint8_t n = 0u; n < nCount; ++n)
 		{
@@ -942,6 +968,9 @@ namespace NeuralAIv2
 				|| (meta.AnchorFlags & AnchorEnemyBase) != 0u;
 			const bool groundReach = (edgeFromHome & (EdgeBit::SameGroundZone | EdgeBit::IntactBridge)) != 0u;
 			const bool waterCross = (edgeFromHome & (EdgeBit::UsefulWaterCrossing | EdgeBit::BrokenBridge)) != 0u;
+
+			if (n > 0u && waterCross)
+				hasWaterCrossNode = true;
 
 			if (n > 0u && (hasEnemy || (meta.AnchorFlags & (AnchorFrontline | AnchorBridge | AnchorOreField)) != 0u))
 				attackNodes |= bit;
@@ -958,7 +987,7 @@ namespace NeuralAIv2
 				scoutNodes |= bit;
 			}
 
-			if (n > 0u && (waterCross || (outMasks.HasAnyTransport && hasEnemy)))
+			if (n > 0u && (waterCross || (hasAmphibOrAirTransport && hasEnemy)))
 				assaultNodes |= bit;
 
 			if (hasEnemy || stats.OwnUnderAttackUrgency > 0)
@@ -1019,7 +1048,8 @@ namespace NeuralAIv2
 		}
 
 		if (((outMasks.RoleHasEligibleUnitMask & AssaultRoles) != 0u || outMasks.HasOwnMcvOrDeployer)
-			&& outMasks.HasAnyTransport && assaultNodes != 0u)
+			&& (hasAmphibOrAirTransport || (outMasks.HasAnyTransport && hasWaterCrossNode))
+			&& assaultNodes != 0u)
 		{
 			outMasks.LegalPrimitiveMask |= static_cast<uint16_t>(1u << static_cast<uint8_t>(V2PrimitiveId::AmphibiousOrAirborneAssaultZone));
 			outMasks.LegalNodeMaskByPrim[static_cast<size_t>(V2PrimitiveId::AmphibiousOrAirborneAssaultZone)] = assaultNodes;
