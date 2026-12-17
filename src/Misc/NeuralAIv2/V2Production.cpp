@@ -212,7 +212,7 @@ namespace NeuralAIv2
 
 		bool IsSpyInfantryV2(const InfantryTypeClass* pInf) noexcept
 		{
-			return pInf && pInf->Infiltrate && pInf->Agent;
+			return pInf && ((pInf->Infiltrate && pInf->Agent) || pInf->VehicleThief);
 		}
 
 		bool IsTransportUnitV2(const UnitTypeClass* pUnit) noexcept
@@ -256,11 +256,58 @@ namespace NeuralAIv2
 			return pWep && pWep->Warhead && pWep->Warhead->MindControl;
 		}
 
-		// Deterministic truncation key aligned 1:1 with phase2_spatial_observation.md and phase2_rl_curriculum.md:
-		// select top (maxReal) by (InProductionNow DESC, OwnsNativeSide DESC, Cost DESC, ArrayIndex ASC),
-		// then emit selected entries in strict ascending ArrayIndex order.
+		uint32_t CandidateFactionBucketV2(const V2CandEntry& e) noexcept
+		{
+			if (e.OwnsNativeSide || !e.Type)
+				return 0u;
+
+			const DWORD owners = e.Type->GetOwners();
+
+			if (owners == 0u)
+				return 0xFFFFFFFFu;
+
+			return static_cast<uint32_t>(owners & (~owners + 1u));
+		}
+
+		bool IsUnbuiltCrossFactionUnlockOrMissingMcvV2(HouseClass* pHouse, const V2CandEntry& e) noexcept
+		{
+			if (!pHouse || !e.Type)
+				return false;
+
+			if (e.Type->WhatAmI() == AbstractType::BuildingType)
+			{
+				if (e.OwnsNativeSide)
+					return false;
+
+				auto const pBld = const_cast<BuildingTypeClass*>(static_cast<const BuildingTypeClass*>(e.Type));
+				const bool isUnlock = pBld->Factory != AbstractType::None
+					|| pBld->UnitRepair
+					|| pBld->HasSuperWeapon()
+					|| IsPassiveTechBuildingV2(pBld)
+					|| IsUniqueUtilityBuildingV2(pBld);
+
+				return isUnlock && BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pBld, pHouse) == 0;
+			}
+
+			if (e.Type->WhatAmI() == AbstractType::UnitType)
+			{
+				auto const pUnit = static_cast<const UnitTypeClass*>(e.Type);
+
+				if (pUnit->DeploysInto && pUnit->DeploysInto->ConstructionYard)
+					return BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pUnit->DeploysInto, pHouse) == 0;
+			}
+
+			return false;
+		}
+
+		// Deterministic multi-faction truncation:
+		// 1) Keep in-progress items first.
+		// 2) Keep unbuilt cross-faction tech-tree/MCV-prerequisite unlockers and missing-faction MCVs so ANY number
+		//    of captured faction trees stay visible to the neural policy (never forced, only legal & visible).
+		// 3) Fill remaining slots via deterministic round-robin across ALL unlocked faction buckets (Cost DESC within each),
+		//    preserving the cheapest affordable option, then emit in strict ascending EngineTypeIdx order.
 		void FinalizeQueueCandidates(V2QueueCandList& qList, std::vector<V2CandEntry>& rawReal,
-			uint16_t maxTotalCands, uint8_t& inOutPoolOffset, bool allowWait = true) noexcept
+			uint16_t maxTotalCands, uint8_t& inOutPoolOffset, bool allowWait = true, HouseClass* pHouse = nullptr) noexcept
 		{
 			const bool includeWait = allowWait || rawReal.empty();
 			const size_t maxReal = includeWait
@@ -269,20 +316,157 @@ namespace NeuralAIv2
 
 			if (rawReal.size() > maxReal)
 			{
-				std::sort(rawReal.begin(), rawReal.end(), [](const V2CandEntry& a, const V2CandEntry& b)
+				auto cmpHigh = [](const V2CandEntry& a, const V2CandEntry& b)
 				{
-					if (a.IsInProgress != b.IsInProgress)
-						return a.IsInProgress > b.IsInProgress;
-
-					if (a.OwnsNativeSide != b.OwnsNativeSide)
-						return a.OwnsNativeSide > b.OwnsNativeSide;
-
 					if (a.Cost != b.Cost)
 						return a.Cost > b.Cost;
 
 					return a.EngineTypeIdx < b.EngineTypeIdx;
-				});
-				rawReal.resize(maxReal);
+				};
+
+				std::vector<V2CandEntry> selected;
+				selected.reserve(maxReal);
+				std::vector<uint8_t> taken(rawReal.size(), 0u);
+
+				// Pass 1: In-progress items
+				for (size_t i = 0; i < rawReal.size() && selected.size() < maxReal; ++i)
+				{
+					if (rawReal[i].IsInProgress)
+					{
+						selected.push_back(rawReal[i]);
+						taken[i] = 1u;
+					}
+				}
+
+				// Pass 2: Unbuilt cross-faction tech-tree/MCV unlockers & missing-faction MCVs
+				if (pHouse && selected.size() < maxReal)
+				{
+					std::vector<size_t> unlocks;
+
+					for (size_t i = 0; i < rawReal.size(); ++i)
+					{
+						if (!taken[i] && IsUnbuiltCrossFactionUnlockOrMissingMcvV2(pHouse, rawReal[i]))
+							unlocks.push_back(i);
+					}
+
+					std::sort(unlocks.begin(), unlocks.end(), [&](size_t ia, size_t ib)
+					{
+						return cmpHigh(rawReal[ia], rawReal[ib]);
+					});
+
+					for (size_t idx : unlocks)
+					{
+						if (selected.size() >= maxReal)
+							break;
+
+						selected.push_back(rawReal[idx]);
+						taken[idx] = 1u;
+					}
+				}
+
+				// Pass 3: Deterministic round-robin across ALL unlocked faction buckets (Cost DESC within each)
+				if (selected.size() < maxReal)
+				{
+					struct FactionBucket
+					{
+						uint32_t Key { 0u };
+						std::vector<size_t> Indices;
+						size_t Cursor { 0u };
+					};
+
+					std::vector<FactionBucket> buckets;
+
+					for (size_t i = 0; i < rawReal.size(); ++i)
+					{
+						if (taken[i])
+							continue;
+
+						const uint32_t key = CandidateFactionBucketV2(rawReal[i]);
+						auto it = std::find_if(buckets.begin(), buckets.end(), [key](const FactionBucket& b)
+						{
+							return b.Key == key;
+						});
+
+						if (it == buckets.end())
+						{
+							FactionBucket nb {};
+							nb.Key = key;
+							nb.Indices.push_back(i);
+							buckets.push_back(std::move(nb));
+						}
+						else
+						{
+							it->Indices.push_back(i);
+						}
+					}
+
+					std::sort(buckets.begin(), buckets.end(), [](const FactionBucket& a, const FactionBucket& b)
+					{
+						return a.Key < b.Key;
+					});
+
+					for (auto& b : buckets)
+					{
+						std::sort(b.Indices.begin(), b.Indices.end(), [&](size_t ia, size_t ib)
+						{
+							return cmpHigh(rawReal[ia], rawReal[ib]);
+						});
+					}
+
+					// Reserve 1 slot for the cheapest overall entry if maxReal >= 4 and not already taken
+					size_t cheapestIdx = rawReal.size();
+
+					if (maxReal >= 4u)
+					{
+						for (size_t i = 0; i < rawReal.size(); ++i)
+						{
+							if (taken[i])
+								continue;
+
+							if (cheapestIdx == rawReal.size() || rawReal[i].Cost < rawReal[cheapestIdx].Cost
+								|| (rawReal[i].Cost == rawReal[cheapestIdx].Cost
+									&& rawReal[i].EngineTypeIdx < rawReal[cheapestIdx].EngineTypeIdx))
+							{
+								cheapestIdx = i;
+							}
+						}
+					}
+
+					const size_t rrTarget = (cheapestIdx < rawReal.size() && selected.size() + 1u < maxReal)
+						? (maxReal - 1u)
+						: maxReal;
+					bool progressed = true;
+
+					while (selected.size() < rrTarget && progressed)
+					{
+						progressed = false;
+
+						for (auto& b : buckets)
+						{
+							if (selected.size() >= rrTarget)
+								break;
+
+							while (b.Cursor < b.Indices.size() && taken[b.Indices[b.Cursor]])
+								b.Cursor++;
+
+							if (b.Cursor < b.Indices.size())
+							{
+								const size_t pick = b.Indices[b.Cursor++];
+								selected.push_back(rawReal[pick]);
+								taken[pick] = 1u;
+								progressed = true;
+							}
+						}
+					}
+
+					if (selected.size() < maxReal && cheapestIdx < rawReal.size() && !taken[cheapestIdx])
+					{
+						selected.push_back(rawReal[cheapestIdx]);
+						taken[cheapestIdx] = 1u;
+					}
+				}
+
+				rawReal = std::move(selected);
 			}
 
 			std::sort(rawReal.begin(), rawReal.end(), [](const V2CandEntry& a, const V2CandEntry& b)
@@ -870,9 +1054,13 @@ namespace NeuralAIv2
 					}
 
 					// Shipyard Duplicate Shield: avoid wasting credits on 2nd Shipyard before strong economy
+					// (still allow unlocking a brand-new captured faction's Shipyard once ownedRefineries >= 2)
 					if (!isInProg && cat == 2 && facCatCounts[2] >= 1)
 					{
-						if (facCatCounts[2] >= 2 || ownedRefineries < 3 || money < 3500)
+						const int ownedThisYard = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pBld, pHouse);
+						const bool isNewForeignYard = ownedThisYard == 0 && ownedRefineries >= 2 && facCatCounts[2] < 4;
+
+						if (!isNewForeignYard && (facCatCounts[2] >= 2 || ownedRefineries < 3 || money < 3500))
 							continue;
 					}
 
@@ -935,7 +1123,7 @@ namespace NeuralAIv2
 					q0.LayerALocked = false;
 					outPool.LayerAMask |= (1u << 0);
 					outPool.OpenMask |= (1u << 0);
-					FinalizeQueueCandidates(q0, powerLegal, QUEUE_MAX_CANDS[0], poolCursor, allowWait);
+					FinalizeQueueCandidates(q0, powerLegal, QUEUE_MAX_CANDS[0], poolCursor, allowWait, pHouse);
 				}
 				else if (activeBldInProg >= 0)
 				{
@@ -953,7 +1141,7 @@ namespace NeuralAIv2
 					q0.LayerALocked = false;
 					outPool.LayerAMask |= (1u << 0);
 					outPool.OpenMask |= (1u << 0);
-					FinalizeQueueCandidates(q0, refineryLegal, QUEUE_MAX_CANDS[0], poolCursor, allowWait);
+					FinalizeQueueCandidates(q0, refineryLegal, QUEUE_MAX_CANDS[0], poolCursor, allowWait, pHouse);
 				}
 				else if (!allLegal.empty())
 				{
@@ -978,7 +1166,7 @@ namespace NeuralAIv2
 
 					q0.Open = true;
 					outPool.OpenMask |= (1u << 0);
-					FinalizeQueueCandidates(q0, allLegal, QUEUE_MAX_CANDS[0], poolCursor, !noWait);
+					FinalizeQueueCandidates(q0, allLegal, QUEUE_MAX_CANDS[0], poolCursor, !noWait, pHouse);
 				}
 			}
 		}
@@ -1080,7 +1268,7 @@ namespace NeuralAIv2
 
 					q1.Open = true;
 					outPool.OpenMask |= (1u << 1);
-					FinalizeQueueCandidates(q1, legal, QUEUE_MAX_CANDS[1], poolCursor, !floatingCashNoWait);
+					FinalizeQueueCandidates(q1, legal, QUEUE_MAX_CANDS[1], poolCursor, !floatingCashNoWait, pHouse);
 				}
 				else if (ecoReserveCost > 0)
 				{
@@ -1129,10 +1317,13 @@ namespace NeuralAIv2
 
 					const bool isMcv = pUnit->DeploysInto && pUnit->DeploysInto->ConstructionYard;
 
-					if (isMcv && !isInProg
-						&& (ownsUndeployedMcv >= 1 || (pHouse->ConYards.Count + ownsUndeployedMcv) >= 3))
+					if (isMcv && !isInProg)
 					{
-						continue;
+						const int ownedCyOfThisType = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pUnit->DeploysInto, pHouse);
+						const bool rebuildMissingFactionCy = (ownedCyOfThisType == 0) && (pHouse->ConYards.Count < 6);
+
+						if (ownsUndeployedMcv >= 1 || (!rebuildMissingFactionCy && (pHouse->ConYards.Count + ownsUndeployedMcv) >= 3))
+							continue;
 					}
 
 					if (!isNaval && savingForSoleMcv && !isMcv && !isInProg)
@@ -1254,7 +1445,7 @@ namespace NeuralAIv2
 
 						q2.Open = true;
 						outPool.OpenMask |= (1u << 2);
-						FinalizeQueueCandidates(q2, vehLegal, QUEUE_MAX_CANDS[2], poolCursor, !noWait);
+						FinalizeQueueCandidates(q2, vehLegal, QUEUE_MAX_CANDS[2], poolCursor, !noWait, pHouse);
 					}
 					else if (ecoReserveCost > 0)
 					{
@@ -1303,7 +1494,7 @@ namespace NeuralAIv2
 
 					q3.Open = true;
 					outPool.OpenMask |= (1u << 3);
-					FinalizeQueueCandidates(q3, shipLegal, QUEUE_MAX_CANDS[3], poolCursor, !floatingCashNoWait);
+					FinalizeQueueCandidates(q3, shipLegal, QUEUE_MAX_CANDS[3], poolCursor, !floatingCashNoWait, pHouse);
 				}
 				else if (ecoReserveCost > 0)
 				{
@@ -1400,7 +1591,7 @@ namespace NeuralAIv2
 
 					q4.Open = true;
 					outPool.OpenMask |= (1u << 4);
-					FinalizeQueueCandidates(q4, legal, QUEUE_MAX_CANDS[4], poolCursor, !floatingCashNoWait);
+					FinalizeQueueCandidates(q4, legal, QUEUE_MAX_CANDS[4], poolCursor, !floatingCashNoWait, pHouse);
 				}
 				else if (ecoReserveCost > 0)
 				{

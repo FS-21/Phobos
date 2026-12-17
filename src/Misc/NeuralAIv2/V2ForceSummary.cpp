@@ -230,7 +230,7 @@ namespace NeuralAIv2
 
 				const bool specWeapon = (pW0 && pW0->Warhead && (pW0->Warhead->MindControl || pW0->Warhead->Temporal || pW0->Warhead->Parasite));
 
-				if (pInf->Engineer || (pInf->Infiltrate && pInf->Agent) || pInf->Thief
+				if (pInf->Engineer || (pInf->Infiltrate && pInf->Agent) || pInf->Thief || pInf->VehicleThief
 					|| pInf->C4 || pInf->Ivan || pInf->Infiltrate || specWeapon)
 				{
 					return V2RoleId::SpecOpsEngSpy;
