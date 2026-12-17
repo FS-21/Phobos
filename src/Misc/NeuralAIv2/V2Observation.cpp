@@ -8,6 +8,7 @@
 #include <BuildingTypeClass.h>
 #include <BulletTypeClass.h>
 #include <CellClass.h>
+#include <FactoryClass.h>
 #include <GameModeOptionsClass.h>
 #include <HouseClass.h>
 #include <InfantryClass.h>
@@ -1003,6 +1004,19 @@ namespace NeuralAIv2
 					else if (role == V2RoleId::NavalSurface || role == V2RoleId::NavalSiege || role == V2RoleId::SubASW)
 						outNavVal += cost;
 				}
+			}
+
+			for (auto const pFac : FactoryClass::Array)
+			{
+				if (!pFac || pFac->Owner != pHouse || !pFac->Object || !pFac->Object->InLimbo
+					|| pFac->OriginalBalance <= 0)
+				{
+					continue;
+				}
+
+				const int32_t paid = std::clamp<int32_t>(pFac->OriginalBalance - pFac->Balance,
+					0, pFac->OriginalBalance);
+				outNetWorth += paid;
 			}
 
 			outMaxTech = static_cast<uint8_t>(std::clamp(maxTech, 0, 255));
