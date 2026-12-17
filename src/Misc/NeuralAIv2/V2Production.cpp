@@ -394,6 +394,7 @@ namespace NeuralAIv2
 		int ownedPowerPlants = 0;
 		int ownedBaseDefenses = 0;
 		int ownedAADefenses = 0;
+		int ownedBunkers = 0;
 		int ownedHarvesters = 0;
 		int ownsUndeployedMcv = 0;
 		std::array<int, 3> facCatCounts { 0, 0, 0 };
@@ -422,6 +423,9 @@ namespace NeuralAIv2
 				if (IsAAOnlyDefenseV2(pBld->Type))
 					ownedAADefenses++;
 			}
+
+			if (pBld->Type->Bunker)
+				ownedBunkers++;
 
 			const int cat = FactoryCapCategoryV2(pBld->Type);
 
@@ -833,9 +837,14 @@ namespace NeuralAIv2
 							continue;
 					}
 
-					// Never build empty tank bunkers without a ground war factory
-					if (!isInProg && pBld->Bunker && pHouse->NumWarFactories <= 0)
-						continue;
+					// Never spam empty tank bunkers: require a War Factory and scale cap with real combat vehicles (max 3)
+					if (!isInProg && pBld->Bunker)
+					{
+						const int maxBunkers = std::min(3, ownedCombatVehs / 3);
+
+						if (pHouse->NumWarFactories <= 0 || ownedBunkers >= maxBunkers)
+							continue;
+					}
 
 					// Refinery Spam Shield: require army production before 2nd refinery, War Factory before 3rd, and enforce hard cap
 					if (!isInProg && isRefineryBld)
