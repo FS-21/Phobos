@@ -982,15 +982,20 @@ namespace NeuralAIv2
 
 			for (auto const pFac : FactoryClass::Array)
 			{
-				if (!pFac || pFac->Owner != pHouse || !pFac->Object || !pFac->Object->InLimbo
-					|| pFac->OriginalBalance <= 0)
-				{
+				if (!pFac || pFac->Owner != pHouse || !pFac->Object || !pFac->Object->InLimbo)
 					continue;
-				}
 
-				const int32_t paid = std::clamp<int32_t>(pFac->OriginalBalance - pFac->Balance,
-					0, pFac->OriginalBalance);
-				total += paid;
+				auto const pType = pFac->Object->GetTechnoType();
+
+				if (!pType)
+					continue;
+
+				const int32_t totalCost = (pFac->OriginalBalance > 0)
+					? static_cast<int32_t>(pFac->OriginalBalance)
+					: std::max<int32_t>(0, pType->GetActualCost(pFac->Owner));
+
+				if (totalCost > 0)
+					total += std::clamp<int32_t>(totalCost - pFac->Balance, 0, totalCost);
 			}
 
 			return total;
