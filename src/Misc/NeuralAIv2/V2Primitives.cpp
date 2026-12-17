@@ -1007,6 +1007,24 @@ namespace NeuralAIv2
 		}
 	}
 
+	namespace
+	{
+		bool IsUrgentOwnThreatNodeV2(const V2SpatialGraph& graph, uint8_t nodeId) noexcept
+		{
+			if (nodeId >= graph.NodeCount || nodeId >= MAX_SPATIAL_NODES)
+				return false;
+
+			auto const& stats = graph.NodeStats[nodeId];
+
+			if (stats.OwnUnderAttackUrgency > 0)
+				return true;
+
+			const bool isOwnBaseOrStruct = nodeId == 0u || stats.OwnBuildingCost > 0 || stats.OwnConYardOrMcvCount > 0;
+			const bool hasImmediateEnemy = stats.EnemyGroundArmyVal > 0 || stats.EnemyAirVal > 0;
+			return isOwnBaseOrStruct && hasImmediateEnemy;
+		}
+	}
+
 	void BuildTacticalLegalityMasks(const HouseClass* pHouse, const V2SpatialGraph& graph,
 		const V2OwnForceSummary& force, V2TacticalLegalityMasks& outMasks) noexcept
 	{
@@ -1102,7 +1120,8 @@ namespace NeuralAIv2
 
 		const bool hasGround = (outMasks.RoleHasEligibleUnitMask & GroundCombatRoles) != 0u;
 		const bool hasHarass = (outMasks.RoleHasEligibleUnitMask & HarassRoles) != 0u;
-		const bool hasDefend = (outMasks.RoleHasPreemptableMask & DefendRoles) != 0u;
+		const bool hasIdleDefend = (outMasks.RoleHasEligibleUnitMask & DefendRoles) != 0u;
+		const bool hasPreemptDefend = (outMasks.RoleHasPreemptableMask & DefendRoles) != 0u;
 		const bool hasRetreat = (outMasks.RoleHasRetreatEligibleMask & RetreatRoles) != 0u;
 		const bool hasScout = (outMasks.RoleHasEligibleUnitMask & ScoutRoles) != 0u;
 		const bool hasAir = (outMasks.RoleHasEligibleUnitMask & AirRoles) != 0u;
@@ -1111,7 +1130,8 @@ namespace NeuralAIv2
 
 		uint32_t attackNodes = 0u;
 		uint32_t harassNodes = 0u;
-		uint32_t defendNodes = allNodesMask;
+		uint32_t defendNodes = 0u;
+		uint32_t urgentDefendNodes = 0u;
 		uint32_t retreatNodes = 1u;
 		uint32_t scoutNodes = 0u;
 		uint32_t assaultNodes = 0u;
@@ -1142,6 +1162,19 @@ namespace NeuralAIv2
 
 			if (n > 0u && (stats.EnemyEcoVal > 0 || (meta.AnchorFlags & (AnchorOreField | AnchorEnemyBase | AnchorTechBuilding)) != 0u))
 				harassNodes |= bit;
+
+			const bool isOwnNode = n == 0u || stats.OwnBuildingCost > 0 || stats.OwnConYardOrMcvCount > 0;
+			const bool isUrgentThreat = IsUrgentOwnThreatNodeV2(graph, n);
+
+			if (isUrgentThreat)
+				urgentDefendNodes |= bit;
+
+			if (isOwnNode || isUrgentThreat
+				|| ((meta.AnchorFlags & (AnchorFrontline | AnchorBridge)) != 0u)
+				|| ((stats.EnemyGroundArmyVal > 0 || stats.EnemyAirVal > 0) && (meta.AnchorFlags & AnchorEnemyBase) == 0u))
+			{
+				defendNodes |= bit;
+			}
 
 			if (stats.OwnBuildingCost > 0 || stats.OwnConYardOrMcvCount > 0 || n == 0u)
 				retreatNodes |= bit;
@@ -1194,10 +1227,14 @@ namespace NeuralAIv2
 			outMasks.LegalNodeMaskByPrim[static_cast<size_t>(V2PrimitiveId::HarassEcoZone)] = harassNodes;
 		}
 
-		if (hasDefend && defendNodes != 0u)
+		const uint32_t legalDefendNodes = hasIdleDefend
+			? defendNodes
+			: (hasPreemptDefend ? urgentDefendNodes : 0u);
+
+		if (legalDefendNodes != 0u)
 		{
 			outMasks.LegalPrimitiveMask |= static_cast<uint16_t>(1u << static_cast<uint8_t>(V2PrimitiveId::DefendOrInterceptZone));
-			outMasks.LegalNodeMaskByPrim[static_cast<size_t>(V2PrimitiveId::DefendOrInterceptZone)] = defendNodes;
+			outMasks.LegalNodeMaskByPrim[static_cast<size_t>(V2PrimitiveId::DefendOrInterceptZone)] = legalDefendNodes;
 		}
 
 		if (hasRetreat && retreatNodes != 0u)
@@ -1212,7 +1249,7 @@ namespace NeuralAIv2
 			outMasks.LegalNodeMaskByPrim[static_cast<size_t>(V2PrimitiveId::ScoutZone)] = scoutNodes;
 		}
 
-		if (((outMasks.RoleHasEligibleUnitMask & AssaultRoles) != 0u || outMasks.HasOwnMcvOrDeployer)
+		if ((outMasks.RoleHasEligibleUnitMask & (AssaultRoles | RoleBit(V2RoleId::HarvesterMCV))) != 0u
 			&& (hasAmphibOrAirTransport || (outMasks.HasAnyTransport && hasWaterCrossNode))
 			&& assaultNodes != 0u)
 		{
@@ -1272,7 +1309,8 @@ namespace NeuralAIv2
 		case V2PrimitiveId::HarassEcoZone:
 			return static_cast<uint16_t>(idleRoles & HarassRoles);
 		case V2PrimitiveId::DefendOrInterceptZone:
-			return static_cast<uint16_t>(preemptRoles & DefendRoles);
+			return static_cast<uint16_t>(
+				(IsUrgentOwnThreatNodeV2(graph, targetNodeId) ? preemptRoles : idleRoles) & DefendRoles);
 		case V2PrimitiveId::RetreatAndRegroup:
 			return static_cast<uint16_t>(baseMasks.RoleHasRetreatEligibleMask & RetreatRoles);
 		case V2PrimitiveId::ScoutZone:
@@ -1343,7 +1381,7 @@ namespace NeuralAIv2
 
 		const bool allowPreempt = primitive == V2PrimitiveId::RetreatAndRegroup
 			|| (primitive == V2PrimitiveId::DefendOrInterceptZone
-				&& inOutAction.Posture == static_cast<uint8_t>(V2Posture::HoldOrSpecial));
+				&& IsUrgentOwnThreatNodeV2(graph, inOutAction.TargetNodeId));
 		const V2TaskPriority taskPrio = allowPreempt ? V2TaskPriority::UrgentTask : V2TaskPriority::RoutineTask;
 
 		const CellStruct homeCell = SafeNodeCell(graph, 0u);
