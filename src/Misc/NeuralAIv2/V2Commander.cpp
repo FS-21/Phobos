@@ -466,6 +466,10 @@ namespace NeuralAIv2
 
 		const int32_t now = Unsorted::CurrentFrame;
 
+		// Defer Frame 0 tick to Frame 1 so TrySpawnScenarioAtFrame1 and initial objective snapshot finish before Step 0
+		if (now < 1)
+			return 1;
+
 		if (auto const pExt = HouseExt::TryFetch(pHouse))
 			pExt->NeuralAI_LastInferenceFrame = now;
 
