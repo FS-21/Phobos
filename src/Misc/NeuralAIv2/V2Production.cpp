@@ -1269,8 +1269,13 @@ namespace NeuralAIv2
 				&& (ownedCombatInf >= 16)
 				&& (ownedCombatInf > ownedCombatVehs * 3 + 12)
 				&& (money < 2500);
+			const bool wfIdleNeedsCash = (pHouse->NumWarFactories > 0)
+				&& (inProg[2] < 0)
+				&& (ownedCombatInf >= 6)
+				&& (ownedCombatVehs < 8)
+				&& (money < 1200);
 
-			if (savingForSoleMcv || starveTanksGuard)
+			if (savingForSoleMcv || starveTanksGuard || wfIdleNeedsCash)
 			{
 				q1.Open = false;
 				q1.LayerALocked = true;
