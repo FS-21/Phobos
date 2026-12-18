@@ -1045,12 +1045,12 @@ namespace NeuralAIv2
 						|| (pBld->Factory == AbstractType::UnitType && !pBld->Naval
 							&& pHouse->NumWarFactories == 0 && ownedHarvesters == 0);
 
-					// Power-Plant Overflow Hard Shield: block redundant pure power plants when power is ample
+					// Power-Plant Overflow Hard Shield: block redundant pure power plants once power surplus is ample (+350W)
 					if (!outPool.InBlackout && isPurePowerPlant && !isInProg)
 					{
 						if ((ownedRefineries == 0 && hasLegalRefinery && ownedPowerPlants >= 1 && netPower >= 50)
 							|| (pHouse->NumBarracks == 0 && pHouse->NumWarFactories == 0 && ownedPowerPlants >= 2 && netPower >= 100)
-							|| (netPower >= 250 && pHouse->PowerOutput >= pHouse->PowerDrain * 2 + 200))
+							|| (ownedPowerPlants >= 1 && netPower >= 350))
 						{
 							continue;
 						}
@@ -1259,7 +1259,12 @@ namespace NeuralAIv2
 			auto& q1 = outPool.Queues[1];
 			q1.InProgressTypeIdx = inProg[1];
 
-			if (savingForSoleMcv)
+			const bool starveTanksGuard = (pHouse->NumWarFactories > 0)
+				&& (ownedCombatInf >= 16)
+				&& (ownedCombatInf > ownedCombatVehs * 3 + 12)
+				&& (money < 2500);
+
+			if (savingForSoleMcv || starveTanksGuard)
 			{
 				q1.Open = false;
 				q1.LayerALocked = true;
