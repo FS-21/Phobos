@@ -248,9 +248,53 @@ namespace NeuralAIv2
 			return pUnit->Type && (pUnit->Type->Harvester || pUnit->Type->Weeder || pUnit->Type->ResourceGatherer);
 		}
 
+		constexpr size_t MaxTrackedSwSlots = 64u;
+		constexpr int32_t SwFailedLaunchBackoffFrames = 450;
+		std::array<std::array<int32_t, MaxTrackedSwSlots>, MAX_HOUSES> g_SwFailCooldownUntil {};
+
+		inline bool IsSwOnFailedLaunchCooldown(const HouseClass* pHouse, const SuperClass* pSuper) noexcept
+		{
+			if (!pHouse || !pSuper || !pSuper->Type)
+				return false;
+
+			const int hIdx = pHouse->ArrayIndex;
+			const int swIdx = pSuper->Type->ArrayIndex;
+
+			if (hIdx < 0 || hIdx >= static_cast<int>(MAX_HOUSES)
+				|| swIdx < 0 || swIdx >= static_cast<int>(MaxTrackedSwSlots))
+			{
+				return false;
+			}
+
+			const int32_t now = Unsorted::CurrentFrame;
+			const int32_t until = g_SwFailCooldownUntil[static_cast<size_t>(hIdx)][static_cast<size_t>(swIdx)];
+			return until > now && (until - now) <= SwFailedLaunchBackoffFrames;
+		}
+
+		inline void MarkSwFailedLaunchCooldown(const HouseClass* pHouse, const SuperClass* pSuper) noexcept
+		{
+			if (!pHouse || !pSuper || !pSuper->Type)
+				return;
+
+			const int hIdx = pHouse->ArrayIndex;
+			const int swIdx = pSuper->Type->ArrayIndex;
+
+			if (hIdx < 0 || hIdx >= static_cast<int>(MAX_HOUSES)
+				|| swIdx < 0 || swIdx >= static_cast<int>(MaxTrackedSwSlots))
+			{
+				return;
+			}
+
+			g_SwFailCooldownUntil[static_cast<size_t>(hIdx)][static_cast<size_t>(swIdx)] =
+				Unsorted::CurrentFrame + SwFailedLaunchBackoffFrames;
+		}
+
 		inline bool IsReadyCombatSuperweapon(const HouseClass* pHouse, const SuperClass* pSuper) noexcept
 		{
 			if (!pHouse || !pSuper || !pSuper->IsReady || !pSuper->Type || !pSuper->CanFire())
+				return false;
+
+			if (IsSwOnFailedLaunchCooldown(pHouse, pSuper))
 				return false;
 
 			if (NeuralAI::PracticeBlocksSuperWeapons(pHouse))
@@ -1126,6 +1170,14 @@ namespace NeuralAIv2
 			else
 			{
 				pChosen->Launch(targetCell, false);
+			}
+
+			// If Launch() was rejected by engine/mod constraints (SW.Inhibitors, SW.Designators, Action=None, etc.),
+			// IsReady remains true — put this SW on a deterministic 30s backoff so it never hijacks 100+ tactical ticks.
+			if (pChosen->IsReady)
+			{
+				MarkSwFailedLaunchCooldown(pHouse, pChosen);
+				return false;
 			}
 
 			task.State = V2TaskState::Executing;
