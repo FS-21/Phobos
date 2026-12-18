@@ -259,12 +259,24 @@ namespace NeuralAIv2
 			if (!GameModeOptionsClass::Instance.SWAllowed && pSuper->Type->DisableableFromShell)
 				return false;
 
-			if (pSuper->Type->Type == SuperWeaponType::ChronoWarp)
+			if (pSuper->Type->Type == SuperWeaponType::ChronoWarp
+				|| pSuper->Type->Type == SuperWeaponType::ForceShield)
+			{
 				return false;
+			}
+
+			if (pSuper->Type->Type == SuperWeaponType::ChronoSphere
+				&& !pHouse->FindSuperWeapon(SuperWeaponType::ChronoWarp))
+			{
+				return false;
+			}
 
 			if (auto const pExt = SWTypeExt::Fetch(pSuper->Type))
 			{
 				if (pExt->SW_AutoFire || !pExt->SW_AllowAI)
+					return false;
+
+				if (pExt->Money_Amount < 0 && pHouse->Available_Money() < -pExt->Money_Amount)
 					return false;
 
 				if (!pExt->LimboDelivery_Types.empty() || !pExt->LimboKill_IDs.empty() || !pExt->Convert_Pairs.empty())
@@ -1038,6 +1050,7 @@ namespace NeuralAIv2
 				return false;
 
 			SuperClass* pChosen = nullptr;
+			SuperClass* pAnyReady = nullptr;
 			SuperClass* pChronoWarp = pHouse->FindSuperWeapon(SuperWeaponType::ChronoWarp);
 			const auto posture = static_cast<V2Posture>(task.Posture);
 
@@ -1046,11 +1059,14 @@ namespace NeuralAIv2
 				if (!IsReadyCombatSuperweapon(pHouse, pSuper))
 					continue;
 
+				if (!pAnyReady)
+					pAnyReady = pSuper;
+
 				const SuperWeaponType swt = pSuper->Type->Type;
 
 				if (posture == V2Posture::HoldOrSpecial)
 				{
-					if (swt == SuperWeaponType::IronCurtain || swt == SuperWeaponType::ForceShield)
+					if (swt == SuperWeaponType::IronCurtain)
 					{
 						pChosen = pSuper;
 						break;
@@ -1074,11 +1090,14 @@ namespace NeuralAIv2
 				}
 
 				if (!pChosen && swt != SuperWeaponType::ChronoSphere
-					&& swt != SuperWeaponType::IronCurtain && swt != SuperWeaponType::ForceShield)
+					&& swt != SuperWeaponType::IronCurtain)
 				{
 					pChosen = pSuper;
 				}
 			}
+
+			if (!pChosen)
+				pChosen = pAnyReady;
 
 			if (!pChosen)
 				return false;

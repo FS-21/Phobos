@@ -1328,7 +1328,7 @@ namespace NeuralAIv2
 						continue;
 					}
 
-					if (!hasActiveIncome && !isInProg && !pInf->Engineer)
+					if (!hasActiveIncome && !isInProg)
 					{
 						if (cost > money)
 							continue;
