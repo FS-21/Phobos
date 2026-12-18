@@ -2678,6 +2678,9 @@ namespace NeuralAIv2
 				winnerPolicySlot = (pSlot == 0 || pSlot == 1) ? static_cast<uint8_t>(pSlot) : 255u;
 			}
 
+			if (IsHumanRecorderActive())
+				StopHumanRecorderWithWinner(winnerHouseIdx == 255u ? -1 : static_cast<int>(winnerHouseIdx));
+
 			FinalizeBackpackOnMatchEnd(finalFrame, winnerHouseIdx, State.HouseAssignedToV2.data(), houseScores.data());
 			EmitTerminalRolloutSteps(finalFrame);
 			FinalizeFatesAndOutcomes(finalFrame, endReason, winnerPolicySlot, winnerHouseIdx);
@@ -3064,6 +3067,7 @@ namespace NeuralAIv2
 			}
 
 			PublishTelemetryNow(false, V2EndReason::None, 255u);
+			StartHumanRecorder();
 		}
 		else
 		{

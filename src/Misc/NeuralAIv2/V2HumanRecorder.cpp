@@ -377,6 +377,8 @@ namespace NeuralAIv2
 		{
 			bool Active { false };
 			bool AbortedForSave { false };
+			bool TeacherMode { false };
+			bool SkipVrad { false };
 			int32_t HumanHouseIndex { -1 };
 			int32_t LastSampleFrame { -100000 };
 			int32_t LastVisionFrame { -100000 };
@@ -482,7 +484,7 @@ namespace NeuralAIv2
 
 			auto const pHouse = HouseClass::Array.GetItem(rt.HumanHouseIndex);
 
-			if (!pHouse || pHouse->Defeated || !pHouse->IsControlledByHuman())
+			if (!pHouse || pHouse->Defeated || (!rt.TeacherMode && !pHouse->IsControlledByHuman()))
 				return nullptr;
 
 			return pHouse;
@@ -2819,37 +2821,85 @@ namespace NeuralAIv2
 		if (enableLen != 1u || enableBuf[0] != '1')
 			return;
 
-		// Hard safety guards: refuse campaign, saved games, observers, and multi-human matches
-		if (SessionClass::IsCampaign() || g_LoadedFromSaveFlag || Game::ObserverMode)
+		// Optional Teacher V1 distillation mode (strictly opt-in via PHOBOS_V2_RECORD_TEACHER_V1=1)
+		char teacherBuf[8] {};
+		const DWORD teacherLen = GetEnvironmentVariableA("PHOBOS_V2_RECORD_TEACHER_V1", teacherBuf, sizeof(teacherBuf));
+		const bool teacherV1Mode = (teacherLen == 1u && teacherBuf[0] == '1');
+
+		char skipVradBuf[8] {};
+		const DWORD skipVradLen = GetEnvironmentVariableA("PHOBOS_V2_SKIP_VRAD", skipVradBuf, sizeof(skipVradBuf));
+		const bool skipVrad = (skipVradLen == 1u && skipVradBuf[0] == '1');
+
+		// Hard safety guards: refuse campaign, saved games, and (for human mode) observers / multi-human matches
+		if (SessionClass::IsCampaign() || g_LoadedFromSaveFlag || (!teacherV1Mode && Game::ObserverMode))
 			return;
 
-		auto const pHuman = HouseClass::CurrentPlayer;
+		const HouseClass* pHuman = nullptr;
 
-		if (!pHuman || pHuman->Defeated || pHuman->IsObserver() || pHuman->IsInitiallyObserver()
-			|| !pHuman->IsControlledByHuman())
+		if (teacherV1Mode)
 		{
-			return;
+			for (auto const pHouse : HouseClass::Array)
+			{
+				if (!pHouse || pHouse->Defeated || pHouse->IsNeutral() || pHouse->IsObserver() || pHouse->IsInitiallyObserver())
+					continue;
+
+				if (GetHouseSideKind(pHouse) == V2SideKind::FrozenV1Sparring)
+				{
+					pHuman = pHouse;
+					break;
+				}
+			}
+
+			if (!pHuman)
+				return;
 		}
-
-		int32_t humanCount = 0;
-
-		for (auto const pHouse : HouseClass::Array)
+		else
 		{
-			if (!pHouse || pHouse->IsNeutral() || pHouse->IsObserver() || pHouse->IsInitiallyObserver())
-				continue;
+			pHuman = HouseClass::CurrentPlayer;
 
-			if (pHouse->IsControlledByHuman())
-				humanCount++;
+			if (!pHuman || pHuman->Defeated || pHuman->IsObserver() || pHuman->IsInitiallyObserver()
+				|| !pHuman->IsControlledByHuman())
+			{
+				return;
+			}
+
+			int32_t humanCount = 0;
+
+			for (auto const pHouse : HouseClass::Array)
+			{
+				if (!pHouse || pHouse->IsNeutral() || pHouse->IsObserver() || pHouse->IsInitiallyObserver())
+					continue;
+
+				if (pHouse->IsControlledByHuman())
+					humanCount++;
+			}
+
+			if (humanCount != 1)
+				return;
 		}
-
-		if (humanCount != 1)
-			return;
 
 		char tokenBuf[64] {};
 		const DWORD tokenLen = GetEnvironmentVariableA("PHOBOS_V2_RECORD_TOKEN", tokenBuf, sizeof(tokenBuf));
+		std::string resolvedToken;
 
-		if (tokenLen != 32u || !IsLowerHexToken32(tokenBuf))
+		if (teacherV1Mode && tokenLen == 4u && std::strncmp(tokenBuf, "auto", 4u) == 0)
+		{
+			char autoTok[40] {};
+			const uint32_t p1 = static_cast<uint32_t>(GetCurrentProcessId());
+			const uint32_t p2 = static_cast<uint32_t>(Game::Seed);
+			const uint32_t p3 = static_cast<uint32_t>(GetTickCount());
+			const uint32_t p4 = static_cast<uint32_t>((pHuman->ArrayIndex & 0xFF) | (static_cast<int>(GetControlSnapshot().MatchId) << 8));
+			std::snprintf(autoTok, sizeof(autoTok), "%08x%08x%08x%08x", p1, p2, p3, p4);
+			resolvedToken.assign(autoTok, 32u);
+		}
+		else if (tokenLen == 32u && IsLowerHexToken32(tokenBuf))
+		{
+			resolvedToken.assign(tokenBuf, 32u);
+		}
+		else
+		{
 			return;
+		}
 
 		char dirBuf[260] {};
 		const DWORD dirLen = GetEnvironmentVariableA("PHOBOS_V2_RECORD_DIR", dirBuf, sizeof(dirBuf));
@@ -2860,7 +2910,9 @@ namespace NeuralAIv2
 		CreateDirectoryA(dirBuf, nullptr);
 
 		auto rt = std::make_unique<HumanRecorderRuntime>();
-		rt->Token.assign(tokenBuf, 32u);
+		rt->TeacherMode = teacherV1Mode;
+		rt->SkipVrad = skipVrad;
+		rt->Token = resolvedToken;
 		rt->OutputDir.assign(dirBuf);
 
 		while (!rt->OutputDir.empty() && (rt->OutputDir.back() == '\\' || rt->OutputDir.back() == '/'))
@@ -2996,7 +3048,7 @@ namespace NeuralAIv2
 			tail.HumanFinalNetWorth = humanFinalNet;
 			tail.BestEnemyFinalNetWorth = bestEnemyNet;
 
-			if (BuildHumanReplayRadarJson(rt.ScratchRadarJson)
+			if (!rt.SkipVrad && BuildHumanReplayRadarJson(rt.ScratchRadarJson)
 				&& rt.ScratchRadarJson.size() <= HumanRadarSlot::MaxPayloadBytes)
 			{
 				rt.RadarRing.TryPush(rt.ScratchRadarJson.data(),
@@ -3026,6 +3078,17 @@ namespace NeuralAIv2
 		rt.RadarRing.Destroy();
 		rt.Ring.Destroy();
 		g_HumanRec.reset();
+	}
+
+	void StopHumanRecorderWithWinner(int winnerHouseIdx) noexcept
+	{
+		if (!g_HumanRec)
+			return;
+
+		const uint8_t outcome = (winnerHouseIdx < 0)
+			? 3u
+			: ((winnerHouseIdx == g_HumanRec->HumanHouseIndex) ? 1u : 2u);
+		StopHumanRecorder(outcome);
 	}
 
 	void OnHumanRecorderSavedGameLoaded() noexcept
@@ -3312,7 +3375,7 @@ namespace NeuralAIv2
 
 		ObserveHumanTacticalMacroConst(rt, pHuman);
 
-		if (now - rt.LastRadarSampleFrame >= HumanRadarSampleIntervalFrames)
+		if (!rt.SkipVrad && now - rt.LastRadarSampleFrame >= HumanRadarSampleIntervalFrames)
 		{
 			rt.LastRadarSampleFrame = now;
 

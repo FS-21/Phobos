@@ -15,6 +15,7 @@ namespace NeuralAIv2
 
 	void StartHumanRecorder() noexcept;
 	void StopHumanRecorder(uint8_t matchOutcome = 0u) noexcept;
+	void StopHumanRecorderWithWinner(int winnerHouseIdx) noexcept;
 	void OnHumanRecorderSavedGameLoaded() noexcept;
 	void OnHumanRecorderMapReshroud(const HouseClass* pHouse = nullptr) noexcept;
 	void OnHumanRecorderRevealWarhead(const HouseClass* pHouse, const CoordStruct& coords, int radius) noexcept;
