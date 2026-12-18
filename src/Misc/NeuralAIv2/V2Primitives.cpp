@@ -133,6 +133,112 @@ namespace NeuralAIv2
 				&& !pUnit->Type->ResourceGatherer;
 		}
 
+		bool CanDeployMcvFootprintAtV2(const HouseClass* pHouse, const FootClass* pFoot,
+			const BuildingTypeClass* pBldType, CellStruct centerCell) noexcept
+		{
+			if (!pHouse || !pFoot || !pBldType)
+				return false;
+
+			const int w = std::max<int>(1, pBldType->GetFoundationWidth());
+			const int h = std::max<int>(1, pBldType->GetFoundationHeight(false));
+			const int offX = w / 2;
+			const int offY = h / 2;
+
+			for (int dy = 0; dy < h; ++dy)
+			{
+				for (int dx = 0; dx < w; ++dx)
+				{
+					const CellStruct c {
+						static_cast<short>(centerCell.X - offX + dx),
+						static_cast<short>(centerCell.Y - offY + dy)
+					};
+
+					if (!MapClass::Instance.IsWithinUsableArea(c, true))
+						return false;
+
+					auto const pCell = MapClass::Instance.TryGetCellAt(c);
+
+					if (!pCell || pCell->SlopeIndex != 0 || pCell->GetBuilding()
+						|| pCell->GetContainedTiberiumValue() > 0)
+					{
+						return false;
+					}
+
+					if (pCell->LandType != LandType::Clear && pCell->LandType != LandType::Road
+						&& pCell->LandType != LandType::Rough)
+					{
+						return false;
+					}
+
+					for (auto pObj = pCell->FirstObject; pObj; pObj = pObj->NextObject)
+					{
+						if (pObj == pFoot)
+							continue;
+
+						if (pObj->WhatAmI() == AbstractType::Building
+							|| pObj->WhatAmI() == AbstractType::Terrain
+							|| pObj->WhatAmI() == AbstractType::Unit)
+						{
+							return false;
+						}
+					}
+				}
+			}
+
+			return true;
+		}
+
+		CellStruct FindValidMcvDeployCellNearV2(const HouseClass* pHouse, const FootClass* pFoot,
+			CellStruct anchor) noexcept
+		{
+			if (!pHouse || !pFoot || pFoot->WhatAmI() != AbstractType::Unit || anchor == CellStruct::Empty)
+				return anchor;
+
+			auto const pUnit = static_cast<const UnitClass*>(pFoot);
+			auto const pCyType = pUnit->Type ? pUnit->Type->DeploysInto : nullptr;
+
+			if (!pCyType)
+				return anchor;
+
+			const CellStruct cur = pFoot->GetMapCoords();
+
+			if (ManhattanDist(cur, anchor) <= 8 && CanDeployMcvFootprintAtV2(pHouse, pFoot, pCyType, cur))
+				return cur;
+
+			const int anchorZone = MapClass::Instance.GetMovementZoneType(anchor, MovementZone::Normal, false);
+
+			for (int r = 1; r <= 12; ++r)
+			{
+				for (int dy = -r; dy <= r; ++dy)
+				{
+					for (int dx = -r; dx <= r; ++dx)
+					{
+						if (std::abs(dx) != r && std::abs(dy) != r)
+							continue;
+
+						const CellStruct cand {
+							static_cast<short>(anchor.X + dx),
+							static_cast<short>(anchor.Y + dy)
+						};
+
+						if (!MapClass::Instance.IsWithinUsableArea(cand, true))
+							continue;
+
+						if (anchorZone > 0
+							&& MapClass::Instance.GetMovementZoneType(cand, MovementZone::Normal, false) != anchorZone)
+						{
+							continue;
+						}
+
+						if (CanDeployMcvFootprintAtV2(pHouse, pFoot, pCyType, cand))
+							return cand;
+					}
+				}
+			}
+
+			return anchor;
+		}
+
 		inline bool IsHarvesterUnit(const FootClass* pFoot) noexcept
 		{
 			if (!pFoot || pFoot->WhatAmI() != AbstractType::Unit)
@@ -1277,7 +1383,7 @@ namespace NeuralAIv2
 
 		if (expandNodes != 0u
 			&& (outMasks.HasOwnMcvOrDeployer
-				|| (pHouse->ConYards.Count > 0 && !HasAnyActiveBuildDirective(pHouse))))
+				|| (pHouse->ConYards.Count > 0 && CountActiveBuildDirectives(pHouse) < 2)))
 		{
 			outMasks.LegalPrimitiveMask |= static_cast<uint16_t>(1u << static_cast<uint8_t>(V2PrimitiveId::ExpandOrFortifyZone));
 			outMasks.LegalNodeMaskByPrim[static_cast<size_t>(V2PrimitiveId::ExpandOrFortifyZone)] = expandNodes;
@@ -1713,13 +1819,15 @@ namespace NeuralAIv2
 			dir.AnchorCell = anchorCell;
 			dir.GroundZone = task.TargetGroundZone;
 			dir.CreatedFrame = Unsorted::CurrentFrame;
-			dir.UntilFrame = Unsorted::CurrentFrame + 2700;
-			dir.Priority = 2u;
+			dir.UntilFrame = Unsorted::CurrentFrame + 1800;
+			const bool isOreTarget = (graph.NodeMeta[task.TargetNodeId].AnchorFlags & AnchorOreField) != 0u
+				|| graph.NodeStats[task.TargetNodeId].FogFairOreVal > 0;
+			dir.Priority = isOreTarget ? 3u : 2u;
 
 			if (task.Posture == static_cast<uint8_t>(V2Posture::Standard))
 			{
 				dir.Kind = V2BuildDirectiveKind::ExpandBase;
-				dir.BuildingsWanted = 1u;
+				dir.BuildingsWanted = isOreTarget ? 2u : 1u;
 			}
 			else if (task.Posture == static_cast<uint8_t>(V2Posture::Aggressive))
 			{
@@ -1746,15 +1854,17 @@ namespace NeuralAIv2
 			{
 				if (IsDeployerVehicle(r.Foot))
 				{
-					if (ManhattanDist(r.Foot->GetMapCoords(), anchorCell) <= 5)
+					const CellStruct deploySpot = FindValidMcvDeployCellNearV2(pHouse, r.Foot, anchorCell);
+
+					if (ManhattanDist(r.Foot->GetMapCoords(), deploySpot) <= 2)
 					{
 						r.Foot->SetDestination(nullptr, true);
 						r.Foot->QueueMission(Mission::Unload, true);
-						SetUnitLeaseMode(pHouse, r.Foot->UniqueID, V2LeaseMode::EnterOrDeploy, taskPrio, anchorCell);
+						SetUnitLeaseMode(pHouse, r.Foot->UniqueID, V2LeaseMode::EnterOrDeploy, taskPrio, deploySpot);
 					}
 					else
 					{
-						IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot, anchorCell, true, false);
+						IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot, deploySpot, true, false);
 					}
 				}
 				else
@@ -1922,14 +2032,16 @@ namespace NeuralAIv2
 
 				if (task.Primitive == V2PrimitiveId::ExpandOrFortifyZone && IsDeployerVehicle(pFoot))
 				{
-					if (distToAnchor <= 6)
+					const CellStruct deploySpot = FindValidMcvDeployCellNearV2(pHouse, pFoot, task.AnchorCell);
+
+					if (ManhattanDist(pFoot->GetMapCoords(), deploySpot) <= 2)
 					{
 						pFoot->SetDestination(nullptr, true);
 						pFoot->QueueMission(Mission::Unload, true);
 					}
 					else if (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard)
 					{
-						IssueMemberGroundOrTransportOrder(pHouse, task, pFoot, task.AnchorCell, true, false);
+						IssueMemberGroundOrTransportOrder(pHouse, task, pFoot, deploySpot, true, false);
 					}
 
 					continue;

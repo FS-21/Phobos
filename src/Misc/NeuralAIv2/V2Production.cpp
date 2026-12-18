@@ -1090,7 +1090,9 @@ namespace NeuralAIv2
 						if (ownedRefineries >= 2 && pHouse->NumWarFactories == 0 && hasLegalWarFactory)
 							continue;
 
-						if (ownedRefineries >= 6)
+						const int maxRefs = std::clamp(4 + pHouse->ConYards.Count * 2, 6, 10);
+
+						if (ownedRefineries >= maxRefs)
 							continue;
 					}
 
@@ -1382,16 +1384,16 @@ namespace NeuralAIv2
 						const int ownedCyOfThisType = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pUnit->DeploysInto, pHouse);
 						const bool rebuildMissingFactionCy = (ownedCyOfThisType == 0) && (pHouse->ConYards.Count < 6);
 
-						if (ownsUndeployedMcv >= 1 || (!rebuildMissingFactionCy && (pHouse->ConYards.Count + ownsUndeployedMcv) >= 3))
+						if (ownsUndeployedMcv >= 1 || (!rebuildMissingFactionCy && (pHouse->ConYards.Count + ownsUndeployedMcv) >= 4))
 							continue;
 
 						// Do not spend $3000 on an extra MCV while still lacking basic economy/combat core
 						if (pHouse->ConYards.Count >= 1)
 						{
-							if (rebuildMissingFactionCy && ownedRealCombatUnits < 4)
+							if (rebuildMissingFactionCy && ownedRealCombatUnits < 3)
 								continue;
 
-							if (!rebuildMissingFactionCy && (ownedRefineries < 2 || ownedCombatVehs < 5))
+							if (!rebuildMissingFactionCy && (ownedRefineries < 1 || (ownedCombatVehs < 3 && money < 4500)))
 								continue;
 						}
 					}
@@ -1404,10 +1406,10 @@ namespace NeuralAIv2
 						|| pUnit->Enslaves != nullptr;
 					const bool isEcoRec = isHarvUnit || isMcv;
 
-					// Harvester Spam Shield: cap harvesters at 2 per refinery (clamped 2..5) so Q2 builds combat units
+					// Harvester Spam Shield: scale with refineries up to 10 so multi-outpost expansions boom like v1
 					if (!isNaval && isHarvUnit && !isInProg)
 					{
-						const int maxHarvs = std::clamp(ownedRefineries * 2, 2, 5);
+						const int maxHarvs = std::clamp(ownedRefineries * 2, 2, 10);
 
 						if (ownedHarvesters >= maxHarvs)
 							continue;
