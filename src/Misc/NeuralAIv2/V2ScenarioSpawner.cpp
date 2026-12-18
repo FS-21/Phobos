@@ -2245,7 +2245,9 @@ namespace NeuralAIv2
 				infraShareA = std::clamp<int32_t>(infraShareA + stealBonus, 0, 65536);
 			}
 
-			objA = std::clamp<int32_t>((nwShareA * 45 + infraShareA * 55) / 100, 0, 65536);
+			const int32_t nwW = (ScenarioState.ScenarioId == 19u) ? 30 : 45;
+			const int32_t infraW = 100 - nwW;
+			objA = std::clamp<int32_t>((nwShareA * nwW + infraShareA * infraW) / 100, 0, 65536);
 			objB = 65536 - objA;
 
 			if (earlyWinAllowed && frame >= 450)
@@ -2294,11 +2296,20 @@ namespace NeuralAIv2
 			objA = std::clamp<int32_t>((nwShareA * 55 + recQ16 * 45) / 100, 0, 65536);
 			objB = 65536 - objA;
 
-			if (earlyWinAllowed && frame >= 1800 && milestones == 3 && nwA >= nwB)
+			if (earlyWinAllowed && frame >= 450)
 			{
-				earlyWinnerIdx = idxA;
-				objA = 65536;
-				objB = 0;
+				if (pRoleB->NumConYards == 0 && CountHouseRefineries(pRoleB) == 0)
+				{
+					earlyWinnerIdx = idxA;
+					objA = 65536;
+					objB = 0;
+				}
+				else if (pRoleA->NumConYards == 0 && CountHouseRefineries(pRoleA) == 0 && frame >= 1200)
+				{
+					earlyWinnerIdx = idxB;
+					objA = 0;
+					objB = 65536;
+				}
 			}
 
 			break;
