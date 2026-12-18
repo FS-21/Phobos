@@ -1045,12 +1045,18 @@ namespace NeuralAIv2
 						|| (pBld->Factory == AbstractType::UnitType && !pBld->Naval
 							&& pHouse->NumWarFactories == 0 && ownedHarvesters == 0);
 
-					// Power-Plant Overflow Hard Shield: block redundant pure power plants once power surplus is ample (+350W)
+					// Power-Plant Overflow Hard Shield: block redundant pure power plants once surplus is ample (+350W),
+					// while preserving stepping-stone power plants during active ExpandOrFortifyZone base-crawling
 					if (!outPool.InBlackout && isPurePowerPlant && !isInProg)
 					{
+						const bool baseCrawlActive = CountActiveBuildDirectives(pHouse) > 0;
+						const bool powerOverflow = baseCrawlActive
+							? (ownedPowerPlants >= 8 || netPower >= 900)
+							: (ownedPowerPlants >= 1 && netPower >= 350);
+
 						if ((ownedRefineries == 0 && hasLegalRefinery && ownedPowerPlants >= 1 && netPower >= 50)
 							|| (pHouse->NumBarracks == 0 && pHouse->NumWarFactories == 0 && ownedPowerPlants >= 2 && netPower >= 100)
-							|| (ownedPowerPlants >= 1 && netPower >= 350))
+							|| powerOverflow)
 						{
 							continue;
 						}
