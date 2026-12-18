@@ -519,6 +519,26 @@ namespace NeuralAIv2
 				if (role == V2RoleId::HarvesterMCV && IsHarvesterUnit(pFoot))
 					continue;
 
+				// Never waste an expansion MCV by unpacking it right beside an existing own ConYard!
+				if (primitive == V2PrimitiveId::ExpandOrFortifyZone && IsDeployerVehicle(pFoot)
+					&& pHouse->ConYards.Count >= 1)
+				{
+					bool tooCloseToOwnCy = false;
+
+					for (auto const pCy : pHouse->ConYards)
+					{
+						if (pCy && pCy->IsAlive && !pCy->InLimbo
+							&& ManhattanDist(pCy->GetMapCoords(), targetCell) <= 14)
+						{
+							tooCloseToOwnCy = true;
+							break;
+						}
+					}
+
+					if (tooCloseToOwnCy)
+						continue;
+				}
+
 				if (primitive == V2PrimitiveId::ExpandOrFortifyZone && role == V2RoleId::HarvesterMCV
 					&& !IsDeployerVehicle(pFoot))
 				{
