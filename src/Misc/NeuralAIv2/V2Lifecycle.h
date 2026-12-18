@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 class HouseClass;
 
@@ -50,4 +51,7 @@ namespace NeuralAIv2
 	void ConsumeHouseRewardDeltas(const HouseClass* pHouse, int32_t& outKilled, int32_t& outLost,
 		int32_t& outEnemyProd, int32_t& outOwnProd, int32_t& outOre) noexcept;
 	void NoteProducedObjectStep(DWORD uniqueId, uint32_t producerStepIdx) noexcept;
+
+	// Builds a read-only HD Tactical Radar JSON snapshot for human match replay (VRAD chunks)
+	bool BuildHumanReplayRadarJson(std::string& outJson) noexcept;
 }

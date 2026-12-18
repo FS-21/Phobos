@@ -1505,36 +1505,9 @@ namespace NeuralAIv2
 			AppendJsonEscaped(out, insideStr.c_str());
 		}
 
-		void PublishTelemetryNow(bool finished, V2EndReason endReason, uint8_t winnerPolicySlot,
+		void SerializeTelemetryJson(std::string& json, const V2TelemetrySnapshot& snap,
 			uint32_t viewRequest = 0u) noexcept
 		{
-			if (!IsTelemetryOpen())
-				return;
-
-			uint32_t avgUs = 0u;
-			uint32_t p99Us = 0u;
-			ComputeInferenceLatencyStats(avgUs, p99Us);
-
-			V2TelemetrySnapshot snap {};
-			snap.SlotIndex = (V2TrainSlot >= 0) ? static_cast<uint32_t>(V2TrainSlot) : 0u;
-			snap.MatchId = State.Control.MatchId;
-			snap.Frame = static_cast<uint32_t>(std::max(0, Unsorted::CurrentFrame));
-			snap.MaxFrames = State.EffectiveMaxFrames;
-			snap.MeasuredFps = State.MeasuredFps;
-			snap.AvgInferenceUs = avgUs;
-			snap.P99InferenceUs = p99Us;
-			snap.RolloutStepsWritten = GetRolloutStepsWritten();
-			snap.Finished = finished ? 1u : 0u;
-			snap.EndReason = static_cast<uint8_t>(endReason);
-			snap.WinnerPolicySlot = winnerPolicySlot;
-			snap.ScenarioId = static_cast<uint8_t>(std::min<uint16_t>(State.Control.ScenarioId, 255u));
-			snap.BrainRefusalCode[0] = State.BrainRefusalCode[0];
-			snap.BrainRefusalCode[1] = State.BrainRefusalCode[1];
-			snap.RuntimeErrorCode[0] = State.RuntimeErrorCode[0];
-			snap.RuntimeErrorCode[1] = State.RuntimeErrorCode[1];
-			snap.BrainFnv1a64[0] = State.BrainSlots[0].Fnv1a64;
-			snap.BrainFnv1a64[1] = State.BrainSlots[1].Fnv1a64;
-
 			const bool withVision = (viewRequest != 0u);
 			const int viewHouse = (viewRequest >= 2u) ? static_cast<int>(viewRequest - 2u) : -1;
 			const bool fogMatch = IsFogOfWarMatchV2();
@@ -1661,8 +1634,6 @@ namespace NeuralAIv2
 			else
 				std::snprintf(scenarioCode, sizeof(scenarioCode), "S%02u", static_cast<unsigned>(snap.ScenarioId));
 
-			std::string& json = State.TelemetryJsonScratch;
-
 			if (json.capacity() < TelemetryJsonBufBytes)
 				json.reserve(TelemetryJsonBufBytes);
 
@@ -1690,7 +1661,7 @@ namespace NeuralAIv2
 				snap.Frame, snap.MaxFrames, snap.MeasuredFps,
 				snap.AvgInferenceUs, snap.P99InferenceUs,
 				snap.RolloutStepsWritten, snap.RolloutStepsWritten,
-				finished ? "true" : "false",
+				(snap.Finished != 0u) ? "true" : "false",
 				static_cast<unsigned>(snap.EndReason),
 				static_cast<unsigned>(snap.WinnerPolicySlot),
 				proj.MapW, proj.MapH,
@@ -2251,9 +2222,43 @@ namespace NeuralAIv2
 			}
 
 			json.append("]}}");
+		}
 
-			const uint32_t publishLen = static_cast<uint32_t>(std::min<size_t>(json.size(), TelemetryJsonBufBytes - 1u));
-			PublishTelemetry(snap, json.data(), publishLen);
+		void PublishTelemetryNow(bool finished, V2EndReason endReason, uint8_t winnerPolicySlot,
+			uint32_t viewRequest = 0u) noexcept
+		{
+			if (!IsTelemetryOpen())
+				return;
+
+			uint32_t avgUs = 0u;
+			uint32_t p99Us = 0u;
+			ComputeInferenceLatencyStats(avgUs, p99Us);
+
+			V2TelemetrySnapshot snap {};
+			snap.SlotIndex = (V2TrainSlot >= 0) ? static_cast<uint32_t>(V2TrainSlot) : 0u;
+			snap.MatchId = State.Control.MatchId;
+			snap.Frame = static_cast<uint32_t>(std::max(0, Unsorted::CurrentFrame));
+			snap.MaxFrames = State.EffectiveMaxFrames;
+			snap.MeasuredFps = State.MeasuredFps;
+			snap.AvgInferenceUs = avgUs;
+			snap.P99InferenceUs = p99Us;
+			snap.RolloutStepsWritten = GetRolloutStepsWritten();
+			snap.Finished = finished ? 1u : 0u;
+			snap.EndReason = static_cast<uint8_t>(endReason);
+			snap.WinnerPolicySlot = winnerPolicySlot;
+			snap.ScenarioId = static_cast<uint8_t>(std::min<uint16_t>(State.Control.ScenarioId, 255u));
+			snap.BrainRefusalCode[0] = State.BrainRefusalCode[0];
+			snap.BrainRefusalCode[1] = State.BrainRefusalCode[1];
+			snap.RuntimeErrorCode[0] = State.RuntimeErrorCode[0];
+			snap.RuntimeErrorCode[1] = State.RuntimeErrorCode[1];
+			snap.BrainFnv1a64[0] = State.BrainSlots[0].Fnv1a64;
+			snap.BrainFnv1a64[1] = State.BrainSlots[1].Fnv1a64;
+
+			SerializeTelemetryJson(State.TelemetryJsonScratch, snap, viewRequest);
+
+			const uint32_t publishLen = static_cast<uint32_t>(
+				std::min<size_t>(State.TelemetryJsonScratch.size(), TelemetryJsonBufBytes - 1u));
+			PublishTelemetry(snap, State.TelemetryJsonScratch.data(), publishLen);
 		}
 
 		void EmitTerminalRolloutSteps(int finalFrame) noexcept
@@ -3669,5 +3674,24 @@ namespace NeuralAIv2
 
 		if (it != State.FateIndexByUid.end() && it->second < State.Fates.size())
 			State.Fates[it->second].ProducerStepIdx = producerStepIdx;
+	}
+
+	bool BuildHumanReplayRadarJson(std::string& outJson) noexcept
+	{
+		outJson.clear();
+
+		if (HouseClass::Array.Count <= 0 || !ScenarioClass::Instance)
+			return false;
+
+		V2TelemetrySnapshot snap {};
+		snap.SlotIndex = 64u;
+		snap.MatchId = 0u;
+		snap.Frame = static_cast<uint32_t>(std::max(0, Unsorted::CurrentFrame));
+		snap.MaxFrames = 0u;
+		snap.MeasuredFps = 15u;
+		snap.ScenarioId = 0u;
+
+		SerializeTelemetryJson(outJson, snap, 0u);
+		return !outJson.empty();
 	}
 }
