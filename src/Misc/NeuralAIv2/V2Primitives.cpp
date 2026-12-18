@@ -1322,7 +1322,7 @@ namespace NeuralAIv2
 		case V2PrimitiveId::NavalStrikeZone:
 			return static_cast<uint16_t>(idleRoles & NavalRoles);
 		case V2PrimitiveId::SpecOpsZone:
-			return static_cast<uint16_t>(idleRoles & AssaultRoles);
+			return static_cast<uint16_t>(idleRoles & RoleBit(V2RoleId::SpecOpsEngSpy));
 		case V2PrimitiveId::ExpandOrFortifyZone:
 			return static_cast<uint16_t>(idleRoles & ExpandRoles);
 		case V2PrimitiveId::SuperweaponStrikeZone:

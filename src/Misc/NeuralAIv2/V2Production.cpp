@@ -136,7 +136,9 @@ namespace NeuralAIv2
 				|| pBld->OrePurifier
 				|| pBld->SensorArray
 				|| pBld->CloakGenerator
-				|| pBld->GapGenerator;
+				|| pBld->GapGenerator
+				|| pBld->Radar
+				|| pBld->SpySat;
 		}
 
 		bool IsPassiveTechBuildingV2(const BuildingTypeClass* pBld) noexcept
@@ -894,6 +896,7 @@ namespace NeuralAIv2
 		};
 
 		uint8_t poolCursor = 0u;
+		int blackoutPowerReserve = 0;
 
 		// Q0: Buildings
 		if (pHouse->ConYards.Count > 0)
@@ -1166,6 +1169,9 @@ namespace NeuralAIv2
 				// Hard Blackout Shield: during actual blackout, restrict Q0 to power-positive buildings if legal
 				if (outPool.InBlackout && !powerLegal.empty())
 				{
+					if (minPowerCost < INT32_MAX)
+						blackoutPowerReserve = minPowerCost;
+
 					const bool allowWait = !(money >= minPowerCost || hasActiveIncome);
 					q0.Open = true;
 					q0.LayerALocked = false;
@@ -1277,6 +1283,12 @@ namespace NeuralAIv2
 
 					const int cost = std::max(0, pInf->GetActualCost(pHouse));
 
+					if (blackoutPowerReserve > 0 && !isInProg
+						&& static_cast<int64_t>(money) < static_cast<int64_t>(blackoutPowerReserve) + cost)
+					{
+						continue;
+					}
+
 					if (!hasActiveIncome && !isInProg && !pInf->Engineer)
 					{
 						if (cost > money)
@@ -1372,6 +1384,16 @@ namespace NeuralAIv2
 
 						if (ownsUndeployedMcv >= 1 || (!rebuildMissingFactionCy && (pHouse->ConYards.Count + ownsUndeployedMcv) >= 3))
 							continue;
+
+						// Do not spend $3000 on an extra MCV while still lacking basic economy/combat core
+						if (pHouse->ConYards.Count >= 1)
+						{
+							if (rebuildMissingFactionCy && ownedRealCombatUnits < 4)
+								continue;
+
+							if (!rebuildMissingFactionCy && (ownedRefineries < 2 || ownedCombatVehs < 5))
+								continue;
+						}
 					}
 
 					if (!isNaval && savingForSoleMcv && !isMcv && !isInProg)
@@ -1420,6 +1442,12 @@ namespace NeuralAIv2
 
 						if (!enemyAirPresent && IsAAOnlyTechnoTypeV2(pUnit) && ownedAAOnlyUnits >= 1)
 							continue;
+					}
+
+					if (blackoutPowerReserve > 0 && !isInProg && !isEcoRec
+						&& static_cast<int64_t>(money) < static_cast<int64_t>(blackoutPowerReserve) + cost)
+					{
+						continue;
 					}
 
 					if (!hasActiveIncome && !isInProg && !isEcoRec)
@@ -1599,6 +1627,12 @@ namespace NeuralAIv2
 					}
 
 					const int cost = std::max(0, pAir->GetActualCost(pHouse));
+
+					if (blackoutPowerReserve > 0 && !isInProg
+						&& static_cast<int64_t>(money) < static_cast<int64_t>(blackoutPowerReserve) + cost)
+					{
+						continue;
+					}
 
 					if (!hasActiveIncome && !isInProg && !pAir->Carryall)
 					{
