@@ -796,14 +796,15 @@ namespace NeuralAIv2
 		return found;
 	}
 
-	bool HasAnyActiveBuildDirective(const HouseClass* pHouse) noexcept
+	int CountActiveBuildDirectives(const HouseClass* pHouse) noexcept
 	{
 		auto const* const pState = GetHouseTaskStateConst(pHouse);
 
 		if (!pState)
-			return false;
+			return 0;
 
 		const int32_t now = Unsorted::CurrentFrame;
+		int active = 0;
 
 		for (auto const& d : pState->BuildDirectives)
 		{
@@ -813,10 +814,15 @@ namespace NeuralAIv2
 				continue;
 			}
 
-			return true;
+			active++;
 		}
 
-		return false;
+		return active;
+	}
+
+	bool HasAnyActiveBuildDirective(const HouseClass* pHouse) noexcept
+	{
+		return CountActiveBuildDirectives(pHouse) > 0;
 	}
 
 	bool BuildingMatchesZoneDirective(const HouseClass* pHouse, const BuildingTypeClass* pBldType) noexcept
