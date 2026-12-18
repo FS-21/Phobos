@@ -247,6 +247,29 @@ namespace NeuralAIv2
 			return pExt && pExt->Carryall;
 		}
 
+		bool IsRepairOrUnarmedSupportUnitV2(const UnitTypeClass* pUnit) noexcept
+		{
+			if (!pUnit || pUnit->Harvester || pUnit->ResourceGatherer || pUnit->Weeder
+				|| pUnit->Enslaves != nullptr
+				|| pUnit->DeploysInto != nullptr
+				|| pUnit->Spawns != nullptr
+				|| pUnit->OpenTopped
+				|| IsTransportUnitV2(pUnit))
+			{
+				return false;
+			}
+
+			for (int i = 0; i < 2; ++i)
+			{
+				auto const* const pWep = pUnit->GetWeapon(i, false).WeaponType;
+
+				if (pWep && pWep->Damage > 0)
+					return false;
+			}
+
+			return true;
+		}
+
 		bool IsParasiteOrSuicideUnitV2(const UnitTypeClass* pUnit) noexcept
 		{
 			if (!pUnit)
@@ -710,6 +733,7 @@ namespace NeuralAIv2
 		}
 
 		int ownedTransports = 0;
+		int ownedSupportVehs = 0;
 		int ownedParasiteOrSuicideVeh = 0;
 		int ownedMindControlVeh = 0;
 		int ownedAAOnlyUnits = 0;
@@ -732,6 +756,8 @@ namespace NeuralAIv2
 
 			if (IsTransportUnitV2(pUnit->Type))
 				ownedTransports++;
+			else if (IsRepairOrUnarmedSupportUnitV2(pUnit->Type))
+				ownedSupportVehs++;
 			else if (IsParasiteOrSuicideUnitV2(pUnit->Type))
 				ownedParasiteOrSuicideVeh++;
 			else if (IsMindControlUnitV2(pUnit->Type))
@@ -1383,17 +1409,18 @@ namespace NeuralAIv2
 					{
 						const int ownedCyOfThisType = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pUnit->DeploysInto, pHouse);
 						const bool rebuildMissingFactionCy = (ownedCyOfThisType == 0) && (pHouse->ConYards.Count < 6);
+						const int maxNativeCy = ownedRefineries >= 4 ? 4 : 3;
 
-						if (ownsUndeployedMcv >= 1 || (!rebuildMissingFactionCy && (pHouse->ConYards.Count + ownsUndeployedMcv) >= 4))
+						if (ownsUndeployedMcv >= 1 || (!rebuildMissingFactionCy && (pHouse->ConYards.Count + ownsUndeployedMcv) >= maxNativeCy))
 							continue;
 
-						// Do not spend $3000 on an extra MCV while still lacking basic economy/combat core
+						// Require real eco + combat core before spending $3000 on an extra MCV (never bypass via high starting credits)
 						if (pHouse->ConYards.Count >= 1)
 						{
 							if (rebuildMissingFactionCy && ownedRealCombatUnits < 3)
 								continue;
 
-							if (!rebuildMissingFactionCy && (ownedRefineries < 1 || (ownedCombatVehs < 3 && money < 4500)))
+							if (!rebuildMissingFactionCy && (ownedRefineries < 2 || ownedCombatVehs < 4))
 								continue;
 						}
 					}
@@ -1415,7 +1442,7 @@ namespace NeuralAIv2
 							continue;
 					}
 
-					// v1-Inspired Support/Transport/Specialist Vehicle & Naval Caps: prevent Nighthawk/LCRF/TerrorDrone/idle-AA spam
+					// v1-Inspired Support/Transport/Specialist Vehicle & Naval Caps: prevent Nighthawk/LCRF/Repair/TerrorDrone/idle-AA spam
 					if (!isInProg && !isHarvUnit && !isMcv)
 					{
 						if (IsTransportUnitV2(pUnit))
@@ -1423,6 +1450,14 @@ namespace NeuralAIv2
 							const int maxTransports = mapNeedsWaterTransport ? 3 : 1;
 
 							if (ownedTransports >= maxTransports)
+								continue;
+						}
+
+						if (IsRepairOrUnarmedSupportUnitV2(pUnit))
+						{
+							const int maxSupport = ownedCombatVehs >= 6 ? 2 : 1;
+
+							if (ownedSupportVehs >= maxSupport)
 								continue;
 						}
 
@@ -1446,7 +1481,9 @@ namespace NeuralAIv2
 							continue;
 					}
 
-					if (blackoutPowerReserve > 0 && !isInProg && !isEcoRec
+					const bool soleHarvRecovery = isHarvUnit && ownedHarvesters == 0;
+
+					if (blackoutPowerReserve > 0 && !isInProg && !soleHarvRecovery
 						&& static_cast<int64_t>(money) < static_cast<int64_t>(blackoutPowerReserve) + cost)
 					{
 						continue;
