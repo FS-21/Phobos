@@ -6419,10 +6419,23 @@ namespace NeuralAIv1Muscles
 
 		::UpdateRepairTrips(pHouse);
 		::UpdatePassengerFill(pHouse);
-		std::array<int16_t, NeuralAI::OutputVectorSize> zeroScores {};
+		// Enable verified pure unit-level combat/survival micro reflexes (respecting V2LeaseMode)
+		// while keeping all macro/strategic slots (0..57, 69, 75, 78..83) at 0 so the v2 neural policy owns strategy.
+		std::array<int16_t, NeuralAI::OutputVectorSize> v2MicroScores {};
+		constexpr int16_t V2MicroReflexScore = 160;
+		constexpr size_t V2SafeMicroSlots[] = {
+			58u, 59u, 60u, 61u, 62u, 63u, 64u, 65u, 66u,
+			67u, 68u, 70u, 71u, 72u, 73u, 74u, 76u, 77u
+		};
+
+		for (const size_t slotIdx : V2SafeMicroSlots)
+		{
+			if (slotIdx < v2MicroScores.size())
+				v2MicroScores[slotIdx] = V2MicroReflexScore;
+		}
 
 		if (::V2MicroThunk)
-			::V2MicroThunk(pHouse, zeroScores);
+			::V2MicroThunk(pHouse, v2MicroScores);
 		::UpdateStuckUnits(pHouse);
 		::FreeSoldiersShutInBuildings(pHouse);
 		::UpdateIdleHarvesters(pHouse);
