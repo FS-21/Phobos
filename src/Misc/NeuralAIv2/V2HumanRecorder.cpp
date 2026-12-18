@@ -62,7 +62,9 @@ namespace NeuralAIv2
 		constexpr int32_t HumanScoutShift = 3;
 		constexpr int32_t HumanScoutSide = HumanVisionSide >> HumanScoutShift;
 		constexpr size_t HumanScoutCount = static_cast<size_t>(HumanScoutSide) * static_cast<size_t>(HumanScoutSide);
-		constexpr uint32_t HumanMaxFileBytes = 32u * 1024u * 1024u;
+		constexpr uint32_t HumanMaxFileBytes = 64u * 1024u * 1024u;
+		constexpr uint32_t HumanRadarSoftLimitBytes = 48u * 1024u * 1024u;
+		constexpr int32_t HumanRadarSampleIntervalFrames = 75;
 		constexpr uint32_t HumanTailReserveBytes = 64u * 1024u;
 		constexpr uint32_t HumanStagingBytes = 256u * 1024u;
 		constexpr size_t HumanMaxBldTypes = 2048u;
@@ -79,6 +81,7 @@ namespace NeuralAIv2
 		constexpr uint32_t KindTYPE = FourCC('T', 'Y', 'P', 'E');
 		constexpr uint32_t KindHPK2 = FourCC('H', 'P', 'K', '2');
 		constexpr uint32_t KindHACT = FourCC('H', 'A', 'C', 'T');
+		constexpr uint32_t KindVRAD = FourCC('V', 'R', 'A', 'D');
 		constexpr uint32_t KindTAIL = FourCC('T', 'A', 'I', 'L');
 
 		constexpr std::array<uint32_t, 256> BuildHumanCrcTable() noexcept
@@ -272,6 +275,60 @@ namespace NeuralAIv2
 				return true;
 			}
 		};
+
+		struct HumanRadarSlot
+		{
+			static constexpr uint32_t MaxPayloadBytes = 131072u;
+			uint32_t PayloadBytes { 0u };
+			uint8_t Data[MaxPayloadBytes] {};
+		};
+
+		class HumanRadarSpscRing
+		{
+		public:
+			static constexpr uint32_t Capacity = 4u;
+			static constexpr uint32_t Mask = Capacity - 1u;
+
+			alignas(64) std::atomic<uint32_t> WriteIdx { 0u };
+			alignas(64) std::atomic<uint32_t> ReadIdx { 0u };
+			std::unique_ptr<HumanRadarSlot[]> Slots;
+
+			bool Init() noexcept
+			{
+				WriteIdx.store(0u, std::memory_order_relaxed);
+				ReadIdx.store(0u, std::memory_order_relaxed);
+				Slots = std::make_unique<HumanRadarSlot[]>(Capacity);
+				return Slots != nullptr;
+			}
+
+			void Destroy() noexcept
+			{
+				Slots.reset();
+			}
+
+			bool TryPush(const void* src, uint32_t bytes, HANDLE wakeEvent,
+				const std::atomic<uint8_t>& sleeping) noexcept
+			{
+				if (!Slots || !src || bytes == 0u || bytes > HumanRadarSlot::MaxPayloadBytes)
+					return false;
+
+				const uint32_t w = WriteIdx.load(std::memory_order_relaxed);
+				const uint32_t r = ReadIdx.load(std::memory_order_acquire);
+
+				if ((w - r) >= Capacity)
+					return false;
+
+				HumanRadarSlot& slot = Slots[w & Mask];
+				slot.PayloadBytes = bytes;
+				std::memcpy(slot.Data, src, bytes);
+				WriteIdx.store(w + 1u, std::memory_order_release);
+
+				if (sleeping.load(std::memory_order_acquire) != 0u && wakeEvent)
+					SetEvent(wakeEvent);
+
+				return true;
+			}
+		};
 #pragma warning(pop)
 
 		struct PrivateOreBlock
@@ -324,6 +381,7 @@ namespace NeuralAIv2
 			int32_t LastSampleFrame { -100000 };
 			int32_t LastVisionFrame { -100000 };
 			int32_t LastTacticalSampleFrame { -100000 };
+			int32_t LastRadarSampleFrame { -100000 };
 			uint32_t PickSeqId { 0u };
 			uint32_t TotalPicks { 0u };
 			std::array<uint32_t, NUM_PROD_QUEUES> TotalPicksByQueue {};
@@ -357,6 +415,7 @@ namespace NeuralAIv2
 			std::unordered_map<DWORD, uint32_t> FactoryQueuedDepth;
 			std::unordered_map<DWORD, uint8_t> PrevUnitNode;
 			std::array<uint8_t, HumanRecSlot::MaxPayloadBytes> ScratchPickPayload {};
+			std::string ScratchRadarJson;
 
 			// Writer thread state and immutable startup metadata
 			std::string Token;
@@ -368,6 +427,7 @@ namespace NeuralAIv2
 			std::vector<uint8_t> InitialTypeTable;
 
 			HumanRecSpscRing Ring {};
+			HumanRadarSpscRing RadarRing {};
 			HANDLE WriterThread { nullptr };
 			std::atomic<uint8_t> WriteError { 0u };
 			std::atomic<uint8_t> AbortNoSidecar { 0u };
@@ -2574,9 +2634,38 @@ namespace NeuralAIv2
 			writeChunk(KindTYPE, pRt->InitialTypeTable.data(),
 				static_cast<uint32_t>(pRt->InitialTypeTable.size()), false);
 
+			auto drainRadarRing = [&]()
+			{
+				for (;;)
+				{
+					const uint32_t rr = pRt->RadarRing.ReadIdx.load(std::memory_order_relaxed);
+					const uint32_t rw = pRt->RadarRing.WriteIdx.load(std::memory_order_acquire);
+
+					if (rr == rw)
+						break;
+
+					const HumanRadarSlot& rSlot = pRt->RadarRing.Slots[rr & HumanRadarSpscRing::Mask];
+
+					if (bytesWrittenTotal + stage.size() + sizeof(HumanRecChunkHeader) + rSlot.PayloadBytes
+						<= HumanRadarSoftLimitBytes)
+					{
+						writeChunk(KindVRAD, rSlot.Data, rSlot.PayloadBytes, false);
+					}
+
+					pRt->RadarRing.ReadIdx.store(rr + 1u, std::memory_order_release);
+				}
+			};
+
 			for (;;)
 			{
 				bool drainedAny = false;
+
+				if (pRt->RadarRing.ReadIdx.load(std::memory_order_relaxed)
+					!= pRt->RadarRing.WriteIdx.load(std::memory_order_acquire))
+				{
+					drainedAny = true;
+					drainRadarRing();
+				}
 
 				for (;;)
 				{
@@ -2591,6 +2680,7 @@ namespace NeuralAIv2
 
 					if (slot.ChunkKind == KindTAIL && slot.PayloadBytes == sizeof(HumanRecTail))
 					{
+						drainRadarRing();
 						std::memcpy(&finalTail, slot.Data, sizeof(HumanRecTail));
 						finalTail.DroppedSlots = pRt->Ring.Dropped.load(std::memory_order_relaxed);
 						finalTail.ChunksBefore = chunkSeq;
@@ -2611,7 +2701,9 @@ namespace NeuralAIv2
 				{
 					// One final check in case producer pushed right before StopFlag
 					if (pRt->Ring.ReadIdx.load(std::memory_order_relaxed)
-						== pRt->Ring.WriteIdx.load(std::memory_order_acquire))
+						== pRt->Ring.WriteIdx.load(std::memory_order_acquire)
+						&& pRt->RadarRing.ReadIdx.load(std::memory_order_relaxed)
+						== pRt->RadarRing.WriteIdx.load(std::memory_order_acquire))
 					{
 						break;
 					}
@@ -2627,6 +2719,8 @@ namespace NeuralAIv2
 					// Re-check WriteIdx after setting Sleeping=1 to close lost-wakeup race
 					if (pRt->Ring.ReadIdx.load(std::memory_order_relaxed)
 						== pRt->Ring.WriteIdx.load(std::memory_order_acquire)
+						&& pRt->RadarRing.ReadIdx.load(std::memory_order_relaxed)
+						== pRt->RadarRing.WriteIdx.load(std::memory_order_acquire)
 						&& pRt->Ring.StopFlag.load(std::memory_order_acquire) == 0u)
 					{
 						if (pRt->Ring.WakeEvent)
@@ -2831,11 +2925,14 @@ namespace NeuralAIv2
 		if (!rt->Ring.Init())
 			return;
 
+		rt->RadarRing.Init();
+
 		unsigned threadId = 0u;
 		const uintptr_t hThread = _beginthreadex(nullptr, 0u, &HumanRecorderWriterThreadProc, rt.get(), 0u, &threadId);
 
 		if (hThread == 0u)
 		{
+			rt->RadarRing.Destroy();
 			rt->Ring.Destroy();
 			return;
 		}
@@ -2899,6 +2996,14 @@ namespace NeuralAIv2
 			tail.HumanFinalNetWorth = humanFinalNet;
 			tail.BestEnemyFinalNetWorth = bestEnemyNet;
 
+			if (BuildHumanReplayRadarJson(rt.ScratchRadarJson)
+				&& rt.ScratchRadarJson.size() <= HumanRadarSlot::MaxPayloadBytes)
+			{
+				rt.RadarRing.TryPush(rt.ScratchRadarJson.data(),
+					static_cast<uint32_t>(rt.ScratchRadarJson.size()),
+					rt.Ring.WakeEvent, rt.Ring.Sleeping);
+			}
+
 			rt.Ring.TryPush(KindTAIL, &tail, sizeof(tail));
 		}
 		else
@@ -2918,6 +3023,7 @@ namespace NeuralAIv2
 			rt.WriterThread = nullptr;
 		}
 
+		rt.RadarRing.Destroy();
 		rt.Ring.Destroy();
 		g_HumanRec.reset();
 	}
@@ -3205,6 +3311,19 @@ namespace NeuralAIv2
 		}
 
 		ObserveHumanTacticalMacroConst(rt, pHuman);
+
+		if (now - rt.LastRadarSampleFrame >= HumanRadarSampleIntervalFrames)
+		{
+			rt.LastRadarSampleFrame = now;
+
+			if (BuildHumanReplayRadarJson(rt.ScratchRadarJson)
+				&& rt.ScratchRadarJson.size() <= HumanRadarSlot::MaxPayloadBytes)
+			{
+				rt.RadarRing.TryPush(rt.ScratchRadarJson.data(),
+					static_cast<uint32_t>(rt.ScratchRadarJson.size()),
+					rt.Ring.WakeEvent, rt.Ring.Sleeping);
+			}
+		}
 	}
 
 	bool IsHumanRecorderActive() noexcept
