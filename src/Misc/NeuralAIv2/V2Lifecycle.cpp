@@ -19,6 +19,7 @@
 #include <BuildingClass.h>
 #include <BuildingTypeClass.h>
 #include <Ext/House/Body.h>
+#include <Ext/Rules/Body.h>
 #include <Ext/TechnoType/Body.h>
 #include <Ext/Unit/Body.h>
 #include <FactoryClass.h>
@@ -2873,6 +2874,27 @@ namespace NeuralAIv2
 
 		if (V2HeadlessMode && State.EffectiveMaxFrames == 0u && State.Control.ScenarioId == 0u)
 			State.EffectiveMaxFrames = 72000u;
+
+		// Non-headless INI / CnCNet Client selector: NeuralAI.Version=1 (default v1 legacy),
+		// 2 = Neural AI v2 (loads Resources\AIv2\ai_v2_brain.bin with automatic fallback to v1), 0 = Stock AI.
+		if (!V2HeadlessMode && !State.ControlLoaded && !State.Active)
+		{
+			auto const pRulesExt = RulesExt::Global();
+			int desiredVer = pRulesExt ? pRulesExt->NeuralAI_Version.Get() : 1;
+			const bool neuralEnabled = !pRulesExt || pRulesExt->NeuralAI_Enabled.Get();
+
+			// Optional per-match CnCNet client override in spawn.ini [Settings] NeuralAIVersion=0|1|2
+			const int spawnVer = static_cast<int>(GetPrivateProfileIntA("Settings", "NeuralAIVersion", -1, ".\\spawn.ini"));
+
+			if (spawnVer >= 0 && spawnVer <= 2)
+				desiredVer = spawnVer;
+
+			if (neuralEnabled && desiredVer == 2)
+			{
+				State.Active = true;
+				Debug::Log("[NeuralAIv2] Activated via NeuralAI.Version=2 (fallback to v1 if ai_v2_brain.bin unavailable).\n");
+			}
+		}
 
 		// Load PHV2BRN brains strictly from v2 SHM or v2 disk directory and validate into SSE2 policy slots
 		if (State.Active)

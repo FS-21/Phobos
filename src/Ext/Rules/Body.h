@@ -580,6 +580,7 @@ public:
 		Valueable<bool> ExtendedBuildingPlacing;
 
 		Valueable<bool> NeuralAI_Enabled;
+		Valueable<int> NeuralAI_Version;
 		// Types Neural AI must never build (e.g. a mod's AI-only variants or fake structures):
 		// the mod decides, the engine never matches type names.
 		ValueableVector<TechnoTypeClass*> NeuralAI_IgnoreTypes;
@@ -1098,6 +1099,7 @@ public:
 			, ExtendedBuildingPlacing { false }
 
 			, NeuralAI_Enabled { true }
+			, NeuralAI_Version { 1 }
 			, NeuralAI_IgnoreTypes {}
 			, NeuralAI_StyleVariance { 150 }
 		{ }
