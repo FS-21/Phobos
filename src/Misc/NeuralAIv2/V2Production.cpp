@@ -1029,7 +1029,19 @@ namespace NeuralAIv2
 					if (!isInProg && cat >= 0)
 					{
 						const int owned = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pBld, pHouse);
-						const int effCatCap = (cat == 0) ? std::min(facCatCaps[0], 2) : facCatCaps[static_cast<size_t>(cat)];
+						int effCatCap = facCatCaps[static_cast<size_t>(cat)];
+
+						if (cat == 0)
+						{
+							effCatCap = std::min(effCatCap, 2);
+						}
+						else if (cat == 1)
+						{
+							// Anti-bankruptcy War Factory ceiling: scale smoothly with real economy so $4 bases
+							// cannot spam 10+ empty War Factories, while rich booms still scale to 10..20 like v1.
+							const int ecoWfCap = std::max(2, ownedRefineries + (money >= 15000 ? 4 : 0));
+							effCatCap = std::min(effCatCap, ecoWfCap);
+						}
 
 						if (facCatCounts[static_cast<size_t>(cat)] >= effCatCap && owned > 0)
 							continue;
@@ -1122,7 +1134,7 @@ namespace NeuralAIv2
 						if (ownedRefineries >= 2 && pHouse->NumWarFactories == 0 && hasLegalWarFactory)
 							continue;
 
-						const int maxRefs = std::clamp(4 + pHouse->ConYards.Count * 2, 6, 10);
+						const int maxRefs = std::clamp(6 + pHouse->ConYards.Count * 3, 8, 22);
 
 						if (ownedRefineries >= maxRefs)
 							continue;
@@ -1425,7 +1437,7 @@ namespace NeuralAIv2
 					{
 						const int ownedCyOfThisType = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pUnit->DeploysInto, pHouse);
 						const bool rebuildMissingFactionCy = (ownedCyOfThisType == 0) && (pHouse->ConYards.Count < 6);
-						const int maxNativeCy = ownedRefineries >= 4 ? 4 : 3;
+						const int maxNativeCy = ownedRefineries >= 6 ? 6 : (ownedRefineries >= 3 ? 4 : 3);
 
 						if (ownsUndeployedMcv >= 1 || (!rebuildMissingFactionCy && (pHouse->ConYards.Count + ownsUndeployedMcv) >= maxNativeCy))
 							continue;
@@ -1452,7 +1464,7 @@ namespace NeuralAIv2
 					// Harvester Spam Shield: scale with refineries up to 10 so multi-outpost expansions boom like v1
 					if (!isNaval && isHarvUnit && !isInProg)
 					{
-						const int maxHarvs = std::clamp(ownedRefineries * 2, 2, 10);
+						const int maxHarvs = std::clamp(ownedRefineries * 2, 2, 24);
 
 						if (ownedHarvesters >= maxHarvs)
 							continue;

@@ -181,7 +181,7 @@ bool NeuralAI::IsEnabledForHouse(const HouseClass* pHouse)
 
 	if (auto const pRulesExt = RulesExt::Global())
 	{
-		if (!pRulesExt->NeuralAI_Enabled)
+		if (!pRulesExt->NeuralAI_Enabled || pRulesExt->NeuralAI_Version.Get() <= 0)
 			return false;
 	}
 
@@ -2356,7 +2356,7 @@ static bool IsNeuralHouseOnLoad(const HouseClass* pHouse)
 
 	auto const pRulesExt = RulesExt::Global();
 
-	return !pRulesExt || pRulesExt->NeuralAI_Enabled;
+	return !pRulesExt || (pRulesExt->NeuralAI_Enabled && pRulesExt->NeuralAI_Version.Get() > 0);
 }
 
 // The frame of strategy review number `done`, the milestones of ReviewIntent.

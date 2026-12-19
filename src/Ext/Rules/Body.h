@@ -636,6 +636,8 @@ class RulesExt
 		Nullable<Point2D> ProductionBar_Secondary_Offset;
 
 		Valueable<bool> NeuralAI_Enabled;
+		// Selector for Neural AI coexistence: 0 = Stock AI, 1 = Neural AI v1 (legacy default), 2 = Neural AI v2 (with v1 fallback).
+		Valueable<int> NeuralAI_Version;
 		// Types Neural AI must never build (e.g. a mod's AI-only variants or fake structures):
 		// the mod decides, the engine never matches type names.
 		ValueableVector<TechnoTypeClass*> NeuralAI_IgnoreTypes;
@@ -1003,7 +1005,8 @@ class RulesExt
 		      ProductionBar_Offset_ShieldDelta{{0, 0}}, ProductionBar_Secondary{false},
 		      ProductionBar_Secondary_ShowBoth{true}, ProductionBar_Secondary_Shape{},
 		      ProductionBar_Secondary_Palette{}, ProductionBar_Secondary_Pip{}, ProductionBar_Secondary_Pip_Empty{},
-		      ProductionBar_Secondary_Offset{}, NeuralAI_Enabled{true}, NeuralAI_IgnoreTypes{}, NeuralAI_StyleVariance{150}
+		      ProductionBar_Secondary_Offset{}, NeuralAI_Enabled{true}, NeuralAI_Version{1}, NeuralAI_IgnoreTypes{},
+		      NeuralAI_StyleVariance{150}
 		{
 		}
 

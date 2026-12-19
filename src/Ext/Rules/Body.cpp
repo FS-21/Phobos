@@ -936,6 +936,8 @@ void RulesExt::ExtData::LoadBeforeTypeData(RulesClass* pThis, CCINIClass* pINI)
 	this->ExtendedBuildingPlacing.Read(exINI, GameStrings::General, "ExtendedBuildingPlacing");
 	this->NeuralAI_Enabled.Read(exINI, GameStrings::General, "NeuralAI");
 	this->NeuralAI_Enabled.Read(exINI, GameStrings::AI, "NeuralAI");
+	this->NeuralAI_Version.Read(exINI, GameStrings::General, "NeuralAI.Version");
+	this->NeuralAI_Version.Read(exINI, GameStrings::AI, "NeuralAI.Version");
 	this->NeuralAI_StyleVariance.Read(exINI, GameStrings::AI, "NeuralAI.StyleVariance");
 }
 
@@ -1601,6 +1603,7 @@ template <typename T> void RulesExt::ExtData::Serialize(T& Stm)
 	    .Process(this->ProductionBar_Secondary_Pip_Empty)
 	    .Process(this->ProductionBar_Secondary_Offset)
 	    .Process(this->NeuralAI_Enabled)
+	    .Process(this->NeuralAI_Version)
 	    .Process(this->NeuralAI_IgnoreTypes)
 	    .Process(this->NeuralAI_StyleVariance);
 }
