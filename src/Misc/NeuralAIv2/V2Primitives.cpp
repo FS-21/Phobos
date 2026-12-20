@@ -417,7 +417,7 @@ namespace NeuralAIv2
 
 			int victimIdx = -1;
 			int32_t oldestFrame = INT32_MAX;
-			bool victimUrgent = true;
+			int victimTier = 3; // 0 = 0-unit directive/SW task, 1 = routine combat task, 2 = urgent defend/retreat
 
 			for (size_t i = 0; i < state.ActiveTasks.size(); ++i)
 			{
@@ -425,13 +425,17 @@ namespace NeuralAIv2
 				const bool urgent = t.Primitive == V2PrimitiveId::RetreatAndRegroup
 					|| (t.Primitive == V2PrimitiveId::DefendOrInterceptZone
 						&& t.Posture == static_cast<uint8_t>(V2Posture::HoldOrSpecial));
+				const bool nonUnitDirective = t.MemberUids.empty()
+					&& (t.Primitive == V2PrimitiveId::ExpandOrFortifyZone
+						|| t.Primitive == V2PrimitiveId::SuperweaponStrikeZone);
+				const int tier = nonUnitDirective ? 0 : (urgent ? 2 : 1);
 
-				if (victimIdx < 0 || (victimUrgent && !urgent)
-					|| (victimUrgent == urgent && t.CreatedFrame < oldestFrame))
+				if (victimIdx < 0 || tier < victimTier
+					|| (tier == victimTier && t.CreatedFrame < oldestFrame))
 				{
 					victimIdx = static_cast<int>(i);
 					oldestFrame = t.CreatedFrame;
-					victimUrgent = urgent;
+					victimTier = tier;
 				}
 			}
 
@@ -1270,6 +1274,7 @@ namespace NeuralAIv2
 		bool hasEligibleSpy = false;
 		bool hasEligibleHijacker = false;
 		bool hasEligibleArmedSpecOps = false;
+		bool hasEligibleMcv = false;
 		const CellStruct homeCell = SafeNodeCell(graph, 0u);
 		const int32_t now = Unsorted::CurrentFrame;
 		auto const* const pTaskState = GetHouseTaskStateConst(pHouse);
@@ -1321,6 +1326,9 @@ namespace NeuralAIv2
 				{
 					reassignableRoles |= roleBit;
 
+					if (isUnleased && IsDeployerVehicle(pFoot))
+						hasEligibleMcv = true;
+
 					if (role == V2RoleId::SpecOpsEngSpy)
 					{
 						if (auto const pInf = abstract_cast<const InfantryClass*>(pFoot))
@@ -1355,7 +1363,7 @@ namespace NeuralAIv2
 		outMasks.HasReadySuperweapon = HasReadyNonAutoFireSW(pHouse);
 		outMasks.HasAnyTransport = force.OwnTransportCapacity > 0
 			|| force.Roles[static_cast<size_t>(V2RoleId::TransportCarryall)].TotalCount > 0;
-		outMasks.HasOwnMcvOrDeployer = force.OwnMcvs > 0;
+		outMasks.HasOwnMcvOrDeployer = hasEligibleMcv;
 		outMasks.HasArmedSpecOps = hasEligibleArmedSpecOps || hasEligibleHijacker;
 
 		const uint8_t nCount = graph.NodeCount <= MAX_SPATIAL_NODES ? graph.NodeCount : MAX_SPATIAL_NODES;
@@ -1462,7 +1470,26 @@ namespace NeuralAIv2
 			}
 
 			if (stats.OwnBuildingCost > 0 || (meta.AnchorFlags & (AnchorOreField | AnchorNavalOrIsland | AnchorFrontline)) != 0u)
-				expandNodes |= bit;
+			{
+				V2BuildDirectiveKind existingDirKind = V2BuildDirectiveKind::None;
+				const bool alreadyHasDir = HasActiveBuildDirectiveForNode(pHouse, n, existingDirKind);
+				bool alreadyExpandingWithUnits = false;
+
+				if (pTaskState)
+				{
+					for (auto const& t : pTaskState->ActiveTasks)
+					{
+						if (t.Primitive == V2PrimitiveId::ExpandOrFortifyZone && t.TargetNodeId == n && !t.MemberUids.empty())
+						{
+							alreadyExpandingWithUnits = true;
+							break;
+						}
+					}
+				}
+
+				if ((!alreadyHasDir && !alreadyExpandingWithUnits) || (hasEligibleMcv && !alreadyExpandingWithUnits))
+					expandNodes |= bit;
+			}
 
 			if (hasEnemy || stats.OwnBuildingCost > 0 || stats.IntelStalenessQ10 >= 512)
 				swNodes |= bit;
@@ -1660,6 +1687,24 @@ namespace NeuralAIv2
 		if (PrimitiveRequiresUnits(primitive) && recruits.empty())
 			return V2TaskNone;
 
+		// Replace any duplicate 0-unit ExpandOrFortifyZone task on the same node in-place instead of flooding ActiveTasks
+		if (primitive == V2PrimitiveId::ExpandOrFortifyZone && recruits.empty())
+		{
+			for (size_t i = 0; i < pState->ActiveTasks.size(); ++i)
+			{
+				auto& existing = pState->ActiveTasks[i];
+
+				if (existing.Primitive == V2PrimitiveId::ExpandOrFortifyZone
+					&& existing.TargetNodeId == inOutAction.TargetNodeId
+					&& existing.MemberUids.empty())
+				{
+					TerminateTask(pHouse, existing, V2TaskState::Completed, OutcomePartial);
+					pState->ActiveTasks.erase(pState->ActiveTasks.begin() + static_cast<ptrdiff_t>(i));
+					break;
+				}
+			}
+		}
+
 		EnforceActiveTaskCapacity(pHouse, *pState);
 
 		V2TacticalTask task {};
@@ -1678,7 +1723,9 @@ namespace NeuralAIv2
 		task.LastProgressFrame = Unsorted::CurrentFrame;
 		task.MaxDurationFrames = (primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone) ? 7200
 			: ((primitive == V2PrimitiveId::SpecOpsZone) ? 5400
-				: ((primitive == V2PrimitiveId::ScoutZone || primitive == V2PrimitiveId::RetreatAndRegroup) ? 1800 : 3600));
+				: ((primitive == V2PrimitiveId::SuperweaponStrikeZone) ? 180
+					: ((primitive == V2PrimitiveId::ExpandOrFortifyZone && recruits.empty()) ? 900
+						: ((primitive == V2PrimitiveId::ScoutZone || primitive == V2PrimitiveId::RetreatAndRegroup) ? 1800 : 3600))));
 
 		V2LeaseMode initialMode = V2LeaseMode::Transit;
 
@@ -2319,6 +2366,25 @@ namespace NeuralAIv2
 			{
 				task.State = V2TaskState::Aborted;
 				continue;
+			}
+
+			if (task.Primitive == V2PrimitiveId::SuperweaponStrikeZone && elapsed >= 150)
+			{
+				task.OutcomeFlags |= OutcomeSuccess;
+				task.State = V2TaskState::Completed;
+				continue;
+			}
+
+			if (task.Primitive == V2PrimitiveId::ExpandOrFortifyZone && task.MemberUids.empty() && elapsed >= 60)
+			{
+				V2BuildDirectiveKind dirKind = V2BuildDirectiveKind::None;
+
+				if (!HasActiveBuildDirectiveForNode(pHouse, task.TargetNodeId, dirKind))
+				{
+					task.OutcomeFlags |= OutcomeSuccess;
+					task.State = V2TaskState::Completed;
+					continue;
+				}
 			}
 
 			if (task.Primitive == V2PrimitiveId::AirStrikeZone && elapsed >= 90 && airStillFlying == 0)
