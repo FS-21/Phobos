@@ -717,6 +717,64 @@ namespace NeuralAIv2
 			return center;
 		}
 
+		CellStruct ClampCellToGroundZone(CellStruct desired, CellStruct homeSelf, int homeZone) noexcept
+		{
+			if (homeZone <= 1)
+				return desired;
+
+			auto isUsableInZone = [&](CellStruct c) -> bool
+			{
+				if (!MapClass::Instance.IsWithinUsableArea(c, true))
+					return false;
+
+				auto const pCell = MapClass::Instance.TryGetCellAt(c);
+
+				if (!pCell || pCell->LandType == LandType::Water || pCell->LandType == LandType::Rock
+					|| pCell->GetBuilding())
+				{
+					return false;
+				}
+
+				return MapClass::Instance.GetMovementZoneType(c, MovementZone::Normal, false) == homeZone;
+			};
+
+			if (isUsableInZone(desired))
+				return desired;
+
+			// Step back toward homeSelf and probe locally so land anchors never strand armies on isolated cliffs/islands
+			for (int step = 0; step <= 8; ++step)
+			{
+				const int32_t wHome = step;
+				const int32_t wDes = 8 - step;
+				const CellStruct base {
+					static_cast<short>((static_cast<int32_t>(desired.X) * wDes + static_cast<int32_t>(homeSelf.X) * wHome) / 8),
+					static_cast<short>((static_cast<int32_t>(desired.Y) * wDes + static_cast<int32_t>(homeSelf.Y) * wHome) / 8)
+				};
+
+				for (int r = 0; r <= 8; r += 2)
+				{
+					for (int dy = -r; dy <= r; dy += 2)
+					{
+						for (int dx = -r; dx <= r; dx += 2)
+						{
+							if (r > 0 && std::abs(dx) != r && std::abs(dy) != r)
+								continue;
+
+							const CellStruct cand {
+								static_cast<short>(base.X + dx),
+								static_cast<short>(base.Y + dy)
+							};
+
+							if (isUsableInZone(cand))
+								return cand;
+						}
+					}
+				}
+			}
+
+			return homeSelf;
+		}
+
 		CellStruct ResolveAnchorZoneCell(uint8_t anchorZone, int sideRole, CellStruct homeSelf, CellStruct homeEnemy) noexcept
 		{
 			auto tryWaypoint = [](int wpIdx) -> CellStruct
@@ -734,6 +792,7 @@ namespace NeuralAIv2
 
 			const int32_t dx = static_cast<int32_t>(homeEnemy.X) - static_cast<int32_t>(homeSelf.X);
 			const int32_t dy = static_cast<int32_t>(homeEnemy.Y) - static_cast<int32_t>(homeSelf.Y);
+			const int homeZone = MapClass::Instance.GetMovementZoneType(homeSelf, MovementZone::Normal, false);
 
 			switch (anchorZone)
 			{
@@ -743,53 +802,49 @@ namespace NeuralAIv2
 			case 1: // ForwardStaging
 			{
 				const CellStruct wp = tryWaypoint(sideRole == 0 ? 2 : 3);
-
-				if (wp != CellStruct::Empty)
-					return wp;
-
-				return CellStruct {
-					static_cast<short>(homeSelf.X + (dx * 35) / 100),
-					static_cast<short>(homeSelf.Y + (dy * 35) / 100)
-				};
+				const CellStruct raw = (wp != CellStruct::Empty)
+					? wp
+					: CellStruct {
+						static_cast<short>(homeSelf.X + (dx * 35) / 100),
+						static_cast<short>(homeSelf.Y + (dy * 35) / 100)
+					};
+				return ClampCellToGroundZone(raw, homeSelf, homeZone);
 			}
 
 			case 2: // BridgeApproach
 			{
 				const CellStruct wp = tryWaypoint(sideRole == 0 ? 4 : 5);
-
-				if (wp != CellStruct::Empty)
-					return wp;
-
-				return CellStruct {
-					static_cast<short>(homeSelf.X + (dx * 42) / 100),
-					static_cast<short>(homeSelf.Y + (dy * 42) / 100)
-				};
+				const CellStruct raw = (wp != CellStruct::Empty)
+					? wp
+					: CellStruct {
+						static_cast<short>(homeSelf.X + (dx * 42) / 100),
+						static_cast<short>(homeSelf.Y + (dy * 42) / 100)
+					};
+				return ClampCellToGroundZone(raw, homeSelf, homeZone);
 			}
 
 			case 3: // FlankA
 			{
 				const CellStruct wp = tryWaypoint(4);
-
-				if (wp != CellStruct::Empty)
-					return wp;
-
-				return CellStruct {
-					static_cast<short>(homeSelf.X + dx / 2 - dy / 4),
-					static_cast<short>(homeSelf.Y + dy / 2 + dx / 4)
-				};
+				const CellStruct raw = (wp != CellStruct::Empty)
+					? wp
+					: CellStruct {
+						static_cast<short>(homeSelf.X + dx / 2 - dy / 4),
+						static_cast<short>(homeSelf.Y + dy / 2 + dx / 4)
+					};
+				return ClampCellToGroundZone(raw, homeSelf, homeZone);
 			}
 
 			case 4: // FlankB
 			{
 				const CellStruct wp = tryWaypoint(5);
-
-				if (wp != CellStruct::Empty)
-					return wp;
-
-				return CellStruct {
-					static_cast<short>(homeSelf.X + dx / 2 + dy / 4),
-					static_cast<short>(homeSelf.Y + dy / 2 - dx / 4)
-				};
+				const CellStruct raw = (wp != CellStruct::Empty)
+					? wp
+					: CellStruct {
+						static_cast<short>(homeSelf.X + dx / 2 + dy / 4),
+						static_cast<short>(homeSelf.Y + dy / 2 - dx / 4)
+					};
+				return ClampCellToGroundZone(raw, homeSelf, homeZone);
 			}
 
 			case 5: // CoastWater
@@ -1054,8 +1109,17 @@ namespace NeuralAIv2
 
 			if (targetCell == CellStruct::Empty)
 			{
+				const int reqZone = (!isAir && !pType->Naval)
+					? MapClass::Instance.GetMovementZoneType(anchor, MovementZone::Normal, false)
+					: -1;
 				targetCell = MapClass::Instance.NearByLocation(
-					anchor, speed, -1, mZone, false, 1, 1, true, false, false, false, CellStruct::Empty, false, false);
+					anchor, speed, reqZone > 1 ? reqZone : -1, mZone, false, 1, 1, true, false, false, false, CellStruct::Empty, false, false);
+
+				if (targetCell == CellStruct::Empty)
+				{
+					targetCell = MapClass::Instance.NearByLocation(
+						anchor, speed, -1, mZone, false, 1, 1, true, false, false, false, CellStruct::Empty, false, false);
+				}
 			}
 
 			if (targetCell == CellStruct::Empty || !MapClass::Instance.IsWithinUsableArea(targetCell, true))

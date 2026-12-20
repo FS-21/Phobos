@@ -607,6 +607,13 @@ namespace NeuralAIv2
 					continue;
 				}
 
+				if (primitive == V2PrimitiveId::ScoutZone && pFoot->WhatAmI() == AbstractType::Infantry
+					&& static_cast<const InfantryClass*>(pFoot)->Type
+					&& static_cast<const InfantryClass*>(pFoot)->Type->Engineer)
+				{
+					continue;
+				}
+
 				if (primitive == V2PrimitiveId::AirStrikeZone)
 				{
 					auto const pAir = abstract_cast<AircraftClass*>(pFoot);
@@ -2135,6 +2142,18 @@ namespace NeuralAIv2
 					}
 
 					continue;
+				}
+
+				if (task.Primitive == V2PrimitiveId::SpecOpsZone
+					&& (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard))
+				{
+					if (auto* const pInf = abstract_cast<InfantryClass*>(pFoot))
+					{
+						BuildingClass* const pSpecTarget = FindSpecOpsBuildingInNode(pHouse, task.AnchorCell, task.Posture);
+
+						if (DispatchSpecOpsInfantryByCapability(pHouse, task, pInf, task.AnchorCell, pSpecTarget, true))
+							continue;
+					}
 				}
 
 				if ((task.Primitive == V2PrimitiveId::ExpandOrFortifyZone
