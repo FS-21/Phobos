@@ -146,6 +146,11 @@ namespace NeuralAIv2
 			if (!pBld)
 				return false;
 
+			auto const pExt = TechnoTypeExt::TryFetch(pBld);
+
+			if (pExt && !pExt->ResourceProductions.empty())
+				return false;
+
 			return !pBld->ConstructionYard
 				&& !pBld->IsBaseDefense
 				&& pBld->BuildCat != BuildCat::Combat
@@ -165,7 +170,7 @@ namespace NeuralAIv2
 				&& !pBld->SensorArray
 				&& !pBld->CloakGenerator
 				&& !pBld->GapGenerator
-				&& pBld->NumberOfDocks <= 0
+				&& pBld->NumberOfDocks <= 1
 				&& pBld->Storage <= 0
 				&& !pBld->Bunker
 				&& !pBld->CanBeOccupied
