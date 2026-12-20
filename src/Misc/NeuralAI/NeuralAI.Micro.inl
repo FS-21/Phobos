@@ -6273,6 +6273,11 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// field
 		if (pType->DeploysInto && pType->DeploysInto->ConstructionYard)
 		{
+			// For Neural AI v2, once the house already has a ConYard, expansion MCVs are controlled
+			// strictly by v2's neural ExpandOrFortifyZone / AmphibiousAssault tasks (never hijacked
+			// by v1's home-island MCV watchdog or v1's "for a economy" ferry ops).
+			if (useV2 && pHouse->ConYards.Count >= 1)
+				continue;
 			// A yard unfolding is the engine's: no rule below gives that MCV an order (matches
 			// #11445-#11450: MCVs ordered to unfold were sent elsewhere by them, three times one MCV).
 			// When the engine refuses the deploy it clears the foundation for the next try, so a yard
