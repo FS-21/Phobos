@@ -21,9 +21,11 @@
 #include <WarheadTypeClass.h>
 #include <WeaponTypeClass.h>
 
+#include <Ext/BuildingType/Body.h>
 #include <Ext/House/Body.h>
 #include <Ext/Rules/Body.h>
 #include <Ext/SWType/Body.h>
+#include <Ext/TechnoType/Body.h>
 #include <Utilities/Debug.h>
 
 #include <algorithm>
@@ -386,8 +388,238 @@ namespace NeuralAIv2
 			return HouseExt::IsAvailableToHouse(pHouse, pType);
 		}
 
+		BuildingTypeClass* FindHouseOwnConYardType(HouseClass* pHouse) noexcept
+		{
+			if (!pHouse)
+				return nullptr;
+
+			if (pHouse->ConYards.Count > 0 && pHouse->ConYards[0] && pHouse->ConYards[0]->Type)
+				return pHouse->ConYards[0]->Type;
+
+			for (auto const pUnit : UnitClass::Array)
+			{
+				if (pUnit && pUnit->IsAlive && !pUnit->InLimbo && pUnit->Owner == pHouse
+					&& pUnit->Type && pUnit->Type->DeploysInto && pUnit->Type->DeploysInto->ConstructionYard)
+				{
+					return pUnit->Type->DeploysInto;
+				}
+			}
+
+			if (RulesClass::Instance)
+			{
+				const int sideIdx = pHouse->Type ? pHouse->Type->SideIndex : pHouse->SideIndex;
+
+				if (sideIdx >= 0 && sideIdx < RulesClass::Instance->BaseUnit.Count)
+				{
+					if (auto const pBase = RulesClass::Instance->BaseUnit.GetItem(sideIdx))
+					{
+						if (pBase->DeploysInto && pBase->DeploysInto->ConstructionYard)
+							return pBase->DeploysInto;
+					}
+				}
+
+				for (auto const pBase : RulesClass::Instance->BaseUnit)
+				{
+					if (pBase && pBase->DeploysInto && pBase->DeploysInto->ConstructionYard
+						&& IsBuildableForHouseScenario(pHouse, pBase))
+					{
+						return pBase->DeploysInto;
+					}
+				}
+			}
+
+			return nullptr;
+		}
+
+		bool HasPrereqInTechSet(int idx, const std::vector<bool>& unlockedBlds, int depth = 0) noexcept
+		{
+			if (idx >= 0)
+				return static_cast<size_t>(idx) < unlockedBlds.size() && unlockedBlds[static_cast<size_t>(idx)];
+
+			if (depth >= 4)
+				return false;
+
+			auto const pRulesExt = RulesExt::Global();
+
+			if (!pRulesExt)
+				return false;
+
+			const int absIdx = std::abs(idx);
+
+			if (absIdx >= pRulesExt->GenericPrerequisites.Count)
+				return false;
+
+			auto const& group = pRulesExt->GenericPrerequisites.GetItem(absIdx);
+
+			for (int subIdx : group)
+			{
+				if (HasPrereqInTechSet(subIdx, unlockedBlds, depth + 1))
+					return true;
+			}
+
+			return false;
+		}
+
+		bool IsItemUnlockedByTechTree(const TechnoTypeClass* pItem, const std::vector<bool>& unlockedBlds) noexcept
+		{
+			if (!pItem || unlockedBlds.empty())
+				return true;
+
+			if (pItem->BuildLimit == 0
+				|| pItem->RequiresStolenAlliedTech
+				|| pItem->RequiresStolenSovietTech
+				|| pItem->RequiresStolenThirdTech)
+			{
+				return false;
+			}
+
+			auto const pItemExt = TechnoTypeExt::Fetch(pItem);
+
+			if (!pItemExt || pItemExt->ConsideredSecretLabTech)
+				return false;
+
+			if (pItem->WhatAmI() == AbstractType::BuildingType)
+			{
+				auto const pBld = static_cast<const BuildingTypeClass*>(pItem);
+
+				if (pBld->PowersUpBuilding[0] != '\0')
+				{
+					const int parentIdx = BuildingTypeClass::FindIndex(pBld->PowersUpBuilding);
+
+					if (parentIdx < 0 || !HasPrereqInTechSet(parentIdx, unlockedBlds))
+						return false;
+				}
+			}
+
+			for (int ovIdx : pItem->PrerequisiteOverride)
+			{
+				if (HasPrereqInTechSet(ovIdx, unlockedBlds))
+					return true;
+			}
+
+			const bool hasMain = !pItemExt->Prerequisite.empty();
+			bool mainOk = hasMain;
+
+			if (hasMain)
+			{
+				for (int reqIdx : pItemExt->Prerequisite)
+				{
+					if (!HasPrereqInTechSet(reqIdx, unlockedBlds))
+					{
+						mainOk = false;
+						break;
+					}
+				}
+			}
+
+			if (mainOk)
+				return true;
+
+			if (pItemExt->Prerequisite_Lists.Get() > 0 && !pItemExt->Prerequisite_ListVector.empty())
+			{
+				for (const auto& list : pItemExt->Prerequisite_ListVector)
+				{
+					if (list.Count == 0)
+						continue;
+
+					bool listOk = true;
+
+					for (int reqIdx : list)
+					{
+						if (!HasPrereqInTechSet(reqIdx, unlockedBlds))
+						{
+							listOk = false;
+							break;
+						}
+					}
+
+					if (listOk)
+						return true;
+				}
+			}
+
+			return false;
+		}
+
+		// Compute transitive own-faction building closure starting solely from the house's own Construction Yard,
+		// preventing cross-faction buildings/units whose Owner= lists all countries for stolen ConYard gameplay.
+		std::vector<bool> BuildFactionTechTree(HouseClass* pHouse) noexcept
+		{
+			const size_t nBlds = static_cast<size_t>(std::max(0, BuildingTypeClass::Array.Count));
+			std::vector<bool> unlocked(nBlds, false);
+
+			auto const pOwnCy = FindHouseOwnConYardType(pHouse);
+
+			if (!pOwnCy || pOwnCy->ArrayIndex < 0 || static_cast<size_t>(pOwnCy->ArrayIndex) >= nBlds)
+				return {};
+
+			unlocked[static_cast<size_t>(pOwnCy->ArrayIndex)] = true;
+
+			auto addSwLimboBuildings = [&](const BuildingTypeClass* pBld) noexcept
+			{
+				auto const pBldExt = BuildingTypeExt::Fetch(pBld);
+
+				if (!pBldExt)
+					return;
+
+				const int swCount = pBldExt->GetSuperWeaponCount();
+
+				for (int s = 0; s < swCount; ++s)
+				{
+					const int swIdx = pBldExt->GetSuperWeaponIndex(s);
+
+					if (swIdx < 0 || swIdx >= SuperWeaponTypeClass::Array.Count)
+						continue;
+
+					auto const pSwType = SuperWeaponTypeClass::Array.GetItem(swIdx);
+					auto const pSwExt = pSwType ? SWTypeExt::Fetch(pSwType) : nullptr;
+
+					if (!pSwExt)
+						continue;
+
+					for (auto const pDeliv : pSwExt->LimboDelivery_Types)
+					{
+						if (pDeliv && pDeliv->ArrayIndex >= 0 && static_cast<size_t>(pDeliv->ArrayIndex) < nBlds)
+							unlocked[static_cast<size_t>(pDeliv->ArrayIndex)] = true;
+					}
+				}
+			};
+
+			addSwLimboBuildings(pOwnCy);
+
+			for (int pass = 0; pass < 8; ++pass)
+			{
+				bool changed = false;
+
+				for (auto const pBld : BuildingTypeClass::Array)
+				{
+					if (!pBld || pBld->ArrayIndex < 0 || static_cast<size_t>(pBld->ArrayIndex) >= nBlds)
+						continue;
+
+					if (unlocked[static_cast<size_t>(pBld->ArrayIndex)])
+						continue;
+
+					if (!IsBuildableForHouseScenario(pHouse, pBld) || pBld->Wall)
+						continue;
+
+					if (IsItemUnlockedByTechTree(pBld, unlocked))
+					{
+						unlocked[static_cast<size_t>(pBld->ArrayIndex)] = true;
+						addSwLimboBuildings(pBld);
+						changed = true;
+					}
+				}
+
+				if (!changed)
+					break;
+			}
+
+			return unlocked;
+		}
+
 		TechnoTypeClass* ResolveUnitForRole(HouseClass* pHouse, uint8_t roleId, bool preferStealth,
-			bool preferEngineer, bool preferHarvesterOnly, bool preferMcv, bool preferSpy, ScenarioRng& rng) noexcept
+			bool preferEngineer, bool preferHarvesterOnly, bool preferMcv, bool preferSpy,
+			const std::vector<bool>& factionTechTree, ScenarioRng& rng) noexcept
 		{
 			if (!pHouse || roleId >= NUM_FORCE_ROLES)
 				return nullptr;
@@ -395,77 +627,92 @@ namespace NeuralAIv2
 			const V2RoleId targetRole = static_cast<V2RoleId>(roleId);
 			std::vector<TechnoTypeClass*> matches;
 
-			auto collectFrom = [&](auto& arr)
+			auto collectPass = [&](bool enforceFactionTree)
 			{
-				for (auto const pItem : arr)
+				auto collectFrom = [&](auto& arr)
 				{
-					TechnoTypeClass* pType = pItem;
-
-					if (!IsBuildableForHouseScenario(pHouse, pType))
-						continue;
-
-					if (preferMcv && !IsMcvUnitType(pType))
-						continue;
-
-					if (preferHarvesterOnly && !IsHarvesterOnlyType(pType))
-						continue;
-
-					if (preferEngineer)
+					for (auto const pItem : arr)
 					{
-						if (pType->WhatAmI() != AbstractType::InfantryType
-							|| !static_cast<const InfantryTypeClass*>(pType)->Engineer)
+						TechnoTypeClass* pType = pItem;
+
+						if (!IsBuildableForHouseScenario(pHouse, pType))
+							continue;
+
+						if (enforceFactionTree && !factionTechTree.empty()
+							&& !IsItemUnlockedByTechTree(pType, factionTechTree))
 						{
 							continue;
 						}
-					}
 
-					if (preferSpy)
-					{
-						if (pType->WhatAmI() != AbstractType::InfantryType)
+						if (preferMcv && !IsMcvUnitType(pType))
 							continue;
 
-						auto const pInf = static_cast<const InfantryTypeClass*>(pType);
-
-						if (!pInf->Infiltrate || !pInf->Agent)
+						if (preferHarvesterOnly && !IsHarvesterOnlyType(pType))
 							continue;
-					}
 
-					if (preferStealth)
-					{
-						const bool stealthy = pType->Cloakable || pType->Sensors
-							|| (pType->WhatAmI() == AbstractType::InfantryType
-								&& static_cast<const InfantryTypeClass*>(pType)->Infiltrate);
+						if (preferEngineer)
+						{
+							if (pType->WhatAmI() != AbstractType::InfantryType
+								|| !static_cast<const InfantryTypeClass*>(pType)->Engineer)
+							{
+								continue;
+							}
+						}
 
-						if (!stealthy)
+						if (preferSpy)
+						{
+							if (pType->WhatAmI() != AbstractType::InfantryType)
+								continue;
+
+							auto const pInf = static_cast<const InfantryTypeClass*>(pType);
+
+							if (!pInf->Infiltrate || !pInf->Agent)
+								continue;
+						}
+
+						if (preferStealth)
+						{
+							const bool stealthy = pType->Cloakable || pType->Sensors
+								|| (pType->WhatAmI() == AbstractType::InfantryType
+									&& static_cast<const InfantryTypeClass*>(pType)->Infiltrate);
+
+							if (!stealthy)
+								continue;
+						}
+
+						if (!preferEngineer && !preferHarvesterOnly && !preferStealth && !preferMcv && !preferSpy
+							&& ClassifySpawnUnitRole(pType) != targetRole)
+						{
 							continue;
-					}
+						}
 
-					if (!preferEngineer && !preferHarvesterOnly && !preferStealth && !preferMcv && !preferSpy
-						&& ClassifySpawnUnitRole(pType) != targetRole)
-					{
-						continue;
+						matches.push_back(pType);
 					}
+				};
 
-					matches.push_back(pType);
-				}
+				collectFrom(UnitTypeClass::Array);
+				collectFrom(InfantryTypeClass::Array);
+				collectFrom(AircraftTypeClass::Array);
 			};
 
-			collectFrom(UnitTypeClass::Array);
-			collectFrom(InfantryTypeClass::Array);
-			collectFrom(AircraftTypeClass::Array);
+			collectPass(true);
+
+			// Only relax faction-tree filter if this faction genuinely lacks any unit for the requested role (e.g. CABAL amphibious transport)
+			if (matches.empty() && !factionTechTree.empty())
+				collectPass(false);
 
 			// Deterministic fallback chain when a faction lacks an exact niche role
 			if (matches.empty() && preferMcv)
-				return ResolveUnitForRole(pHouse, static_cast<uint8_t>(V2RoleId::HarvesterMCV), false, false, true, false, false, rng);
+				return ResolveUnitForRole(pHouse, static_cast<uint8_t>(V2RoleId::HarvesterMCV), false, false, true, false, false, factionTechTree, rng);
 
 			if (matches.empty() && preferSpy)
-				return ResolveUnitForRole(pHouse, static_cast<uint8_t>(V2RoleId::SpecOpsEngSpy), true, false, false, false, false, rng);
+				return ResolveUnitForRole(pHouse, static_cast<uint8_t>(V2RoleId::SpecOpsEngSpy), true, false, false, false, false, factionTechTree, rng);
 
 			if (matches.empty() && preferStealth)
-				return ResolveUnitForRole(pHouse, static_cast<uint8_t>(V2RoleId::RaiderFast), false, false, false, false, false, rng);
+				return ResolveUnitForRole(pHouse, static_cast<uint8_t>(V2RoleId::RaiderFast), false, false, false, false, false, factionTechTree, rng);
 
 			if (matches.empty() && preferEngineer)
-				return ResolveUnitForRole(pHouse, static_cast<uint8_t>(V2RoleId::InfantryGarrison), false, false, false, false, false, rng);
+				return ResolveUnitForRole(pHouse, static_cast<uint8_t>(V2RoleId::InfantryGarrison), false, false, false, false, false, factionTechTree, rng);
 
 			if (matches.empty() && !preferHarvesterOnly)
 			{
@@ -490,7 +737,7 @@ namespace NeuralAIv2
 				const uint8_t nextRole = FallbackRole[roleId];
 
 				if (nextRole != roleId)
-					return ResolveUnitForRole(pHouse, nextRole, false, false, false, false, false, rng);
+					return ResolveUnitForRole(pHouse, nextRole, false, false, false, false, false, factionTechTree, rng);
 			}
 
 			if (matches.empty())
@@ -588,47 +835,67 @@ namespace NeuralAIv2
 			return false;
 		}
 
-		BuildingTypeClass* ResolveBuildingForRole(HouseClass* pHouse, uint8_t roleId) noexcept
+		BuildingTypeClass* ResolveBuildingForRole(HouseClass* pHouse, uint8_t roleId,
+			const std::vector<bool>& factionTechTree) noexcept
 		{
 			if (!pHouse)
 				return nullptr;
 
-			std::vector<BuildingTypeClass*> matches;
-
 			if (roleId == RoleBldConYard)
 			{
-				for (auto const pUnit : UnitTypeClass::Array)
+				if (auto const pOwnCy = FindHouseOwnConYardType(pHouse))
+					return pOwnCy;
+			}
+
+			std::vector<BuildingTypeClass*> matches;
+
+			auto collectBuildings = [&](bool enforceFactionTree)
+			{
+				if (roleId == RoleBldConYard)
 				{
-					if (!IsBuildableForHouseScenario(pHouse, pUnit) || !pUnit->DeploysInto)
-						continue;
-
-					auto const pCy = pUnit->DeploysInto;
-
-					if (pCy->ConstructionYard && !pCy->Insignificant && !pCy->InvisibleInGame && !pCy->Wall
-						&& std::find(matches.begin(), matches.end(), pCy) == matches.end())
+					for (auto const pUnit : UnitTypeClass::Array)
 					{
-						matches.push_back(pCy);
-					}
-				}
-
-				if (matches.empty())
-				{
-					for (auto const pBld : BuildingTypeClass::Array)
-					{
-						if (!pBld || !pBld->ConstructionYard || pBld->Insignificant || pBld->InvisibleInGame || pBld->Wall)
+						if (!IsBuildableForHouseScenario(pHouse, pUnit) || !pUnit->DeploysInto)
 							continue;
 
-						if (HouseExt::IsAvailableToHouse(pHouse, pBld))
-							matches.push_back(pBld);
+						auto const pCy = pUnit->DeploysInto;
+
+						if (pCy->ConstructionYard && !pCy->Insignificant && !pCy->InvisibleInGame && !pCy->Wall
+							&& std::find(matches.begin(), matches.end(), pCy) == matches.end())
+						{
+							matches.push_back(pCy);
+						}
 					}
+
+					if (matches.empty())
+					{
+						for (auto const pBld : BuildingTypeClass::Array)
+						{
+							if (!pBld || !pBld->ConstructionYard || pBld->Insignificant || pBld->InvisibleInGame || pBld->Wall)
+								continue;
+
+							if (HouseExt::IsAvailableToHouse(pHouse, pBld))
+								matches.push_back(pBld);
+						}
+					}
+
+					return;
 				}
-			}
-			else
-			{
+
 				for (auto const pBld : BuildingTypeClass::Array)
 				{
 					if (!IsBuildableForHouseScenario(pHouse, pBld) || pBld->Wall)
 						continue;
+
+					if (enforceFactionTree && !factionTechTree.empty())
+					{
+						if (pBld->ArrayIndex < 0
+							|| static_cast<size_t>(pBld->ArrayIndex) >= factionTechTree.size()
+							|| !factionTechTree[static_cast<size_t>(pBld->ArrayIndex)])
+						{
+							continue;
+						}
+					}
 
 					// Upgrade plugs (e.g. GDIPOWRUP) are not standalone buildings except major SW plugs (e.g. GDI Ion Cannon)
 					if (roleId != RoleBldSuperweapon && pBld->PowersUpBuilding[0] != '\0')
@@ -690,36 +957,50 @@ namespace NeuralAIv2
 					if (match)
 						matches.push_back(pBld);
 				}
-			}
 
-			// Fallback for Superweapon if strict filter found none (e.g. non-standard combat SW)
-			if (matches.empty() && roleId == RoleBldSuperweapon)
-			{
-				for (auto const pBld : BuildingTypeClass::Array)
+				// Fallback for Superweapon if strict filter found none (e.g. non-standard combat SW)
+				if (matches.empty() && roleId == RoleBldSuperweapon)
 				{
-					if (IsBuildableForHouseScenario(pHouse, pBld) && !pBld->Wall
-						&& !pBld->ConstructionYard
-						&& (IsMajorCombatSuperweaponIndex(pBld->SuperWeapon)
-							|| IsMajorCombatSuperweaponIndex(pBld->SuperWeapon2)))
+					for (auto const pBld : BuildingTypeClass::Array)
 					{
-						matches.push_back(pBld);
+						if (IsBuildableForHouseScenario(pHouse, pBld) && !pBld->Wall
+							&& !pBld->ConstructionYard
+							&& (!enforceFactionTree || factionTechTree.empty()
+								|| (pBld->ArrayIndex >= 0
+									&& static_cast<size_t>(pBld->ArrayIndex) < factionTechTree.size()
+									&& factionTechTree[static_cast<size_t>(pBld->ArrayIndex)]))
+							&& (IsMajorCombatSuperweaponIndex(pBld->SuperWeapon)
+								|| IsMajorCombatSuperweaponIndex(pBld->SuperWeapon2)))
+						{
+							matches.push_back(pBld);
+						}
 					}
 				}
-			}
 
-			// Fallback for AT/AI defense if strict cost tier found none
-			if (matches.empty() && (roleId == RoleBldDefenseAT || roleId == RoleBldDefenseAI))
-			{
-				for (auto const pBld : BuildingTypeClass::Array)
+				// Fallback for AT/AI defense if strict cost tier found none
+				if (matches.empty() && (roleId == RoleBldDefenseAT || roleId == RoleBldDefenseAI))
 				{
-					if (IsBuildableForHouseScenario(pHouse, pBld) && !pBld->Wall && pBld->IsBaseDefense
-						&& pBld->PowersUpBuilding[0] == '\0'
-						&& HasWeaponMatching(pBld, false, true, 0))
+					for (auto const pBld : BuildingTypeClass::Array)
 					{
-						matches.push_back(pBld);
+						if (IsBuildableForHouseScenario(pHouse, pBld) && !pBld->Wall && pBld->IsBaseDefense
+							&& pBld->PowersUpBuilding[0] == '\0'
+							&& (!enforceFactionTree || factionTechTree.empty()
+								|| (pBld->ArrayIndex >= 0
+									&& static_cast<size_t>(pBld->ArrayIndex) < factionTechTree.size()
+									&& factionTechTree[static_cast<size_t>(pBld->ArrayIndex)]))
+							&& HasWeaponMatching(pBld, false, true, 0))
+						{
+							matches.push_back(pBld);
+						}
 					}
 				}
-			}
+			};
+
+			collectBuildings(true);
+
+			// Only relax faction-tree filter if this faction truly has no building of that role (e.g. Yuri/Soviet/CABAL Helipad)
+			if (matches.empty() && !factionTechTree.empty() && roleId != RoleBldAirfield)
+				collectBuildings(false);
 
 			if (matches.empty())
 				return nullptr;
@@ -1884,13 +2165,15 @@ namespace NeuralAIv2
 
 		const CellStruct homeA = GetHouseHomeCell(pRoleA);
 		const CellStruct homeB = GetHouseHomeCell(pRoleB);
+		const std::vector<bool> techTreeA = BuildFactionTechTree(pRoleA);
+		const std::vector<bool> techTreeB = BuildFactionTechTree(pRoleB);
 
 		int spawnedCount = 0;
 
 		// Ensure each side has at least one Construction Yard before spawning buildings (skip Role A on S20 recovery drill)
 		if (pRoleA->ConYards.Count == 0 && ctrl.ScenarioId != 20u)
 		{
-			if (auto const pCyType = ResolveBuildingForRole(pRoleA, RoleBldConYard))
+			if (auto const pCyType = ResolveBuildingForRole(pRoleA, RoleBldConYard, techTreeA))
 			{
 				if (auto const pCy = SpawnBuildingAt(pRoleA, pCyType, homeA, 0u, 100u))
 				{
@@ -1903,7 +2186,7 @@ namespace NeuralAIv2
 
 		if (pRoleB->ConYards.Count == 0)
 		{
-			if (auto const pCyType = ResolveBuildingForRole(pRoleB, RoleBldConYard))
+			if (auto const pCyType = ResolveBuildingForRole(pRoleB, RoleBldConYard, techTreeB))
 			{
 				if (auto const pCy = SpawnBuildingAt(pRoleB, pCyType, homeB, 0u, 100u))
 				{
@@ -1918,6 +2201,7 @@ namespace NeuralAIv2
 		{
 			const int sideRole = (entry.SideSlot == 0u) ? 0 : 1;
 			HouseClass* pOwner = (sideRole == 0) ? pRoleA : pRoleB;
+			const std::vector<bool>& ownerTechTree = (sideRole == 0) ? techTreeA : techTreeB;
 			const CellStruct homeSelf = (sideRole == 0) ? homeA : homeB;
 			const CellStruct homeEnemy = (sideRole == 0) ? homeB : homeA;
 			CellStruct anchor = ResolveAnchorZoneCell(entry.AnchorZone, sideRole, homeSelf, homeEnemy);
@@ -1934,12 +2218,22 @@ namespace NeuralAIv2
 
 			if (entry.RoleId >= RoleBldConYard)
 			{
-				BuildingTypeClass* pBldType = ResolveBuildingForRole(pOwner, entry.RoleId);
+				int spawnTimes = count;
+
+				if (entry.RoleId == RoleBldConYard)
+				{
+					spawnTimes = std::max(0, count - pOwner->ConYards.Count);
+
+					if (spawnTimes <= 0)
+						continue;
+				}
+
+				BuildingTypeClass* pBldType = ResolveBuildingForRole(pOwner, entry.RoleId, ownerTechTree);
 
 				if (!pBldType)
 					continue;
 
-				for (int i = 0; i < count; ++i)
+				for (int i = 0; i < spawnTimes; ++i)
 				{
 					if (SpawnBuildingAt(pOwner, pBldType, anchor, entry.VetLevel, entry.HealthPct))
 						spawnedCount++;
@@ -1957,7 +2251,8 @@ namespace NeuralAIv2
 					&& (entry.Flags & SpawnFlagPreferSpy) != 0u);
 
 				TechnoTypeClass* pUnitType = ResolveUnitForRole(
-					pOwner, entry.RoleId, preferStealth, preferEngineer, preferHarvOnly, preferMcv, preferSpy, rng);
+					pOwner, entry.RoleId, preferStealth, preferEngineer, preferHarvOnly, preferMcv, preferSpy,
+					ownerTechTree, rng);
 
 				if (!pUnitType)
 					continue;
