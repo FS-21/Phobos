@@ -21,6 +21,7 @@
 #include <UnitTypeClass.h>
 #include <Unsorted.h>
 #include <Ext/SWType/Body.h>
+#include <Ext/Unit/Body.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -132,51 +133,101 @@ namespace NeuralAIv2
 				&& !pUnit->Type->ResourceGatherer;
 		}
 
+		bool HouseHasConYardInZoneV2(const HouseClass* pHouse, int zone) noexcept
+		{
+			if (!pHouse || zone <= 1)
+				return false;
+
+			for (auto const pCy : pHouse->ConYards)
+			{
+				if (pCy && pCy->IsAlive && !pCy->InLimbo
+					&& MapClass::Instance.GetMovementZoneType(pCy->GetMapCoords(), MovementZone::Normal, false) == zone)
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		void ArmColonyBuildDirectiveV2(HouseClass* pHouse, uint16_t taskId, uint8_t targetNodeId,
+			CellStruct anchorCell, int groundZone) noexcept
+		{
+			if (!pHouse || groundZone <= 1 || anchorCell == CellStruct::Empty)
+				return;
+
+			if (HouseHasConYardInZoneV2(pHouse, groundZone))
+				return;
+
+			const int now = Unsorted::CurrentFrame;
+			ZoneBuildDirective colonyDir {};
+			colonyDir.TaskId = taskId;
+			colonyDir.TargetNodeId = targetNodeId;
+			colonyDir.Kind = V2BuildDirectiveKind::ExpandBase;
+			colonyDir.Priority = 3u;
+			colonyDir.AnchorCell = anchorCell;
+			colonyDir.GroundZone = groundZone;
+			colonyDir.CreatedFrame = now;
+			colonyDir.UntilFrame = now + 3600;
+			colonyDir.BuildingsWanted = 3u;
+			SetZoneBuildDirective(pHouse, colonyDir);
+		}
+
 		bool CanDeployMcvFootprintAtV2(const HouseClass* pHouse, const FootClass* pFoot,
 			const BuildingTypeClass* pBldType, CellStruct centerCell) noexcept
 		{
 			if (!pHouse || !pFoot || !pBldType)
 				return false;
 
+			// Exact YR UnitClass::TryToDeploy foundation offset (matches FindDeployFoundationNear).
 			const int w = std::max<int>(1, pBldType->GetFoundationWidth());
 			const int h = std::max<int>(1, pBldType->GetFoundationHeight(false));
-			const int offX = w / 2;
-			const int offY = h / 2;
+			const CellStruct deployOffset = (w > 2 || h > 2) ? CellStruct { -1, -1 } : CellStruct { 0, 0 };
 
-			for (int dy = 0; dy < h; ++dy)
+			for (auto pFoundCell = pBldType->GetFoundationData(true);
+				pFoundCell && *pFoundCell != CellStruct { 0x7FFF, 0x7FFF };
+				++pFoundCell)
 			{
-				for (int dx = 0; dx < w; ++dx)
+				const CellStruct c {
+					static_cast<short>(centerCell.X + deployOffset.X + pFoundCell->X),
+					static_cast<short>(centerCell.Y + deployOffset.Y + pFoundCell->Y)
+				};
+
+				if (!MapClass::Instance.IsWithinUsableArea(c, true))
+					return false;
+
+				auto const pCell = MapClass::Instance.TryGetCellAt(c);
+
+				if (!pCell || pCell->SlopeIndex != 0 || pCell->GetBuilding()
+					|| pCell->GetContainedTiberiumValue() > 0)
 				{
-					const CellStruct c {
-						static_cast<short>(centerCell.X - offX + dx),
-						static_cast<short>(centerCell.Y - offY + dy)
-					};
+					return false;
+				}
 
-					if (!MapClass::Instance.IsWithinUsableArea(c, true))
-						return false;
+				if (pCell->LandType != LandType::Clear && pCell->LandType != LandType::Road
+					&& pCell->LandType != LandType::Rough)
+				{
+					return false;
+				}
 
-					auto const pCell = MapClass::Instance.TryGetCellAt(c);
+				for (auto pObj = pCell->FirstObject; pObj; pObj = pObj->NextObject)
+				{
+					if (pObj == pFoot)
+						continue;
 
-					if (!pCell || pCell->SlopeIndex != 0 || pCell->GetBuilding()
-						|| pCell->GetContainedTiberiumValue() > 0)
+					if (pObj->WhatAmI() == AbstractType::Building
+						|| pObj->WhatAmI() == AbstractType::Terrain)
 					{
 						return false;
 					}
 
-					if (pCell->LandType != LandType::Clear && pCell->LandType != LandType::Road
-						&& pCell->LandType != LandType::Rough)
+					if (auto const pOtherUnit = abstract_cast<UnitClass*>(pObj))
 					{
-						return false;
-					}
-
-					for (auto pObj = pCell->FirstObject; pObj; pObj = pObj->NextObject)
-					{
-						if (pObj == pFoot)
-							continue;
-
-						if (pObj->WhatAmI() == AbstractType::Building
-							|| pObj->WhatAmI() == AbstractType::Terrain
-							|| pObj->WhatAmI() == AbstractType::Unit)
+						if (pOtherUnit->Owner != pHouse || !pOtherUnit->Type
+							|| pOtherUnit->Type->DeploysInto != nullptr
+							|| pOtherUnit->Type->Harvester
+							|| pOtherUnit->Type->ResourceGatherer
+							|| pOtherUnit->Type->Passengers > 0)
 						{
 							return false;
 						}
@@ -188,7 +239,7 @@ namespace NeuralAIv2
 		}
 
 		CellStruct FindValidMcvDeployCellNearV2(const HouseClass* pHouse, const FootClass* pFoot,
-			CellStruct anchor) noexcept
+			CellStruct anchor, CellStruct excludeCell = CellStruct::Empty) noexcept
 		{
 			if (!pHouse || !pFoot || pFoot->WhatAmI() != AbstractType::Unit || anchor == CellStruct::Empty)
 				return anchor;
@@ -200,42 +251,205 @@ namespace NeuralAIv2
 				return anchor;
 
 			const CellStruct cur = pFoot->GetMapCoords();
-
-			if (ManhattanDist(cur, anchor) <= 8 && CanDeployMcvFootprintAtV2(pHouse, pFoot, pCyType, cur))
-				return cur;
-
 			const int anchorZone = MapClass::Instance.GetMovementZoneType(anchor, MovementZone::Normal, false);
+			const int curZone = MapClass::Instance.GetMovementZoneType(cur, MovementZone::Normal, pFoot->OnBridge);
 
-			for (int r = 1; r <= 12; ++r)
+			if (cur != excludeCell && (anchorZone <= 1 || curZone == anchorZone)
+				&& ManhattanDist(cur, anchor) <= 10
+				&& CanDeployMcvFootprintAtV2(pHouse, pFoot, pCyType, cur))
 			{
-				for (int dy = -r; dy <= r; ++dy)
+				return cur;
+			}
+
+			auto searchAround = [&](CellStruct origin, int requiredZone, int maxRing) -> CellStruct
+			{
+				for (int r = 0; r <= maxRing; ++r)
 				{
-					for (int dx = -r; dx <= r; ++dx)
+					for (int dy = -r; dy <= r; ++dy)
 					{
-						if (std::abs(dx) != r && std::abs(dy) != r)
-							continue;
-
-						const CellStruct cand {
-							static_cast<short>(anchor.X + dx),
-							static_cast<short>(anchor.Y + dy)
-						};
-
-						if (!MapClass::Instance.IsWithinUsableArea(cand, true))
-							continue;
-
-						if (anchorZone > 1
-							&& MapClass::Instance.GetMovementZoneType(cand, MovementZone::Normal, false) != anchorZone)
+						for (int dx = -r; dx <= r; ++dx)
 						{
-							continue;
-						}
+							if (r > 0 && std::abs(dx) != r && std::abs(dy) != r)
+								continue;
 
-						if (CanDeployMcvFootprintAtV2(pHouse, pFoot, pCyType, cand))
-							return cand;
+							const CellStruct cand {
+								static_cast<short>(origin.X + dx),
+								static_cast<short>(origin.Y + dy)
+							};
+
+							if (cand == excludeCell || !MapClass::Instance.IsWithinUsableArea(cand, true))
+								continue;
+
+							if (requiredZone > 1
+								&& MapClass::Instance.GetMovementZoneType(cand, MovementZone::Normal, false) != requiredZone)
+							{
+								continue;
+							}
+
+							if (CanDeployMcvFootprintAtV2(pHouse, pFoot, pCyType, cand))
+								return cand;
+						}
 					}
 				}
+
+				return CellStruct::Empty;
+			};
+
+			const CellStruct nearAnchor = searchAround(anchor, anchorZone, 14);
+
+			if (nearAnchor != CellStruct::Empty)
+				return nearAnchor;
+
+			if (curZone > 1)
+			{
+				const CellStruct nearCur = searchAround(cur, curZone, 14);
+
+				if (nearCur != CellStruct::Empty)
+					return nearCur;
 			}
 
 			return anchor;
+		}
+
+		bool TryUnpackDeployerV2(HouseClass* pHouse, UnitClass* pUnit) noexcept
+		{
+			if (!pHouse || !pUnit || !pUnit->IsAlive || pUnit->InLimbo || !pUnit->Type || !pUnit->Type->DeploysInto)
+				return false;
+
+			if (pUnit->IsDeploying)
+				return true;
+
+			auto const pCyType = pUnit->Type->DeploysInto;
+			const int w = std::max<int>(1, pCyType->GetFoundationWidth());
+			const int h = std::max<int>(1, pCyType->GetFoundationHeight(false));
+			const CellStruct deployOffset = (w > 2 || h > 2) ? CellStruct { -1, -1 } : CellStruct { 0, 0 };
+			const CellStruct here = pUnit->GetMapCoords();
+
+			// Ask idle friendly non-harvester/non-deployer escorts standing on the foundation to step aside.
+			for (auto pFoundCell = pCyType->GetFoundationData(true);
+				pFoundCell && *pFoundCell != CellStruct { 0x7FFF, 0x7FFF };
+				++pFoundCell)
+			{
+				const CellStruct fc {
+					static_cast<short>(here.X + deployOffset.X + pFoundCell->X),
+					static_cast<short>(here.Y + deployOffset.Y + pFoundCell->Y)
+				};
+
+				auto const pCell = MapClass::Instance.TryGetCellAt(fc);
+
+				if (!pCell)
+					continue;
+
+				for (auto pObj = pCell->FirstObject; pObj; pObj = pObj->NextObject)
+				{
+					auto const pOther = abstract_cast<FootClass*>(pObj);
+
+					if (!pOther || pOther == pUnit || !pOther->IsAlive || pOther->InLimbo)
+						continue;
+
+					if (pOther->Owner != pHouse && !pHouse->IsAlliedWith(pOther->Owner))
+						continue;
+
+					if (pOther->CurrentMission == Mission::Move)
+						continue;
+
+					if (auto const pOtherUnit = abstract_cast<UnitClass*>(pOther))
+					{
+						if (pOtherUnit->Type && (pOtherUnit->Type->Harvester || pOtherUnit->Type->ResourceGatherer))
+							continue;
+
+						if (pOtherUnit->Type && pOtherUnit->Type->DeploysInto != nullptr && pOtherUnit->UniqueID <= pUnit->UniqueID)
+							continue;
+					}
+
+					pOther->Scatter(CoordStruct::Empty, true, false);
+				}
+			}
+
+			if (!UnitExt::CanDeployIntoBuilding(pUnit))
+				return false;
+
+			// Exact engine-safe deploy sequence (UnitClass::TryToDeploy aborts if Destination != nullptr).
+			const bool hadDest = (pUnit->Destination != nullptr);
+			pUnit->SetDestination(nullptr, true);
+			pUnit->ClearNavigationList();
+			pUnit->SetTarget(nullptr);
+
+			if (pUnit->CurrentMission != Mission::Unload)
+			{
+				pUnit->QueueMission(Mission::Unload, true);
+			}
+			else if (hadDest && !pUnit->IsDeploying)
+			{
+				pUnit->MissionStatus = 0;
+			}
+
+			return true;
+		}
+
+		void GuideAndDeployMcvOnSameLandmassV2(HouseClass* pHouse, UnitClass* pUnit,
+			CellStruct anchorCell, uint16_t taskId, uint8_t targetNodeId) noexcept
+		{
+			if (!pHouse || !pUnit || !pUnit->IsAlive || pUnit->InLimbo || !pUnit->Type || !pUnit->Type->DeploysInto)
+				return;
+
+			const CellStruct here = pUnit->GetMapCoords();
+			const int mcvZone = MapClass::Instance.GetMovementZoneType(here, MovementZone::Normal, pUnit->OnBridge);
+
+			if (pUnit->IsDeploying)
+			{
+				ArmColonyBuildDirectiveV2(pHouse, taskId, targetNodeId, here, mcvZone);
+				return;
+			}
+
+			if (pUnit->CurrentMission == Mission::Unload && pUnit->Destination == nullptr)
+			{
+				ArmColonyBuildDirectiveV2(pHouse, taskId, targetNodeId, here, mcvZone);
+				return;
+			}
+
+			const CellStruct goal = (anchorCell != CellStruct::Empty) ? anchorCell : here;
+			const int goalZone = MapClass::Instance.GetMovementZoneType(goal, MovementZone::Normal, false);
+			const CellStruct searchAnchor = (mcvZone > 1 && goalZone == mcvZone) ? goal : here;
+
+			// If already close to the target (or standing on a clean foundation on a newly colonized island), try unpacking immediately.
+			const bool onUncolonizedIsland = (mcvZone > 1 && !HouseHasConYardInZoneV2(pHouse, mcvZone));
+
+			if ((ManhattanDist(here, searchAnchor) <= 10 || (onUncolonizedIsland && ManhattanDist(here, searchAnchor) > 28))
+				&& TryUnpackDeployerV2(pHouse, pUnit))
+			{
+				ArmColonyBuildDirectiveV2(pHouse, taskId, targetNodeId, here, mcvZone);
+				return;
+			}
+
+			CellStruct deploySpot = FindValidMcvDeployCellNearV2(pHouse, pUnit, searchAnchor);
+
+			if (here == deploySpot || (ManhattanDist(here, deploySpot) <= 1 && pUnit->CurrentMission != Mission::Move))
+			{
+				if (TryUnpackDeployerV2(pHouse, pUnit))
+				{
+					ArmColonyBuildDirectiveV2(pHouse, taskId, targetNodeId, here, mcvZone);
+					return;
+				}
+
+				// Engine refused the current cell: step to an alternative valid foundation cell nearby.
+				const CellStruct altSpot = FindValidMcvDeployCellNearV2(pHouse, pUnit, searchAnchor, here);
+
+				if (altSpot != CellStruct::Empty && altSpot != here)
+					deploySpot = altSpot;
+			}
+
+			if (deploySpot != CellStruct::Empty && deploySpot != here)
+			{
+				if (pUnit->CurrentMission != Mission::Move && pUnit->QueuedMission != Mission::Move)
+				{
+					if (CellClass* const pDeployCell = MapClass::Instance.TryGetCellAt(deploySpot))
+					{
+						ArmColonyBuildDirectiveV2(pHouse, taskId, targetNodeId, deploySpot, mcvZone);
+						NeuralAIv1Muscles::IssueMoveOrder(pUnit, pDeployCell, 1.0);
+					}
+				}
+			}
 		}
 
 		inline bool IsHarvesterUnit(const FootClass* pFoot) noexcept
@@ -416,7 +630,7 @@ namespace NeuralAIv2
 
 			int victimIdx = -1;
 			int32_t oldestFrame = INT32_MAX;
-			int victimTier = 3; // 0 = 0-unit directive/SW task, 1 = routine combat task, 2 = urgent defend/retreat
+			int victimTier = 4; // 0 = 0-unit directive/SW, 1 = routine combat, 2 = urgent defend/retreat, 3 = in-flight MCV/colonization
 
 			for (size_t i = 0; i < state.ActiveTasks.size(); ++i)
 			{
@@ -427,7 +641,11 @@ namespace NeuralAIv2
 				const bool nonUnitDirective = t.MemberUids.empty()
 					&& (t.Primitive == V2PrimitiveId::ExpandOrFortifyZone
 						|| t.Primitive == V2PrimitiveId::SuperweaponStrikeZone);
-				const int tier = nonUnitDirective ? 0 : (urgent ? 2 : 1);
+				const bool activeMcvColonization = !t.MemberUids.empty()
+					&& (t.Primitive == V2PrimitiveId::ExpandOrFortifyZone
+						|| t.Primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone)
+					&& (t.RoleMask & RoleBit(V2RoleId::HarvesterMCV)) != 0u;
+				const int tier = nonUnitDirective ? 0 : (activeMcvColonization ? 3 : (urgent ? 2 : 1));
 
 				if (victimIdx < 0 || tier < victimTier
 					|| (tier == victimTier && t.CreatedFrame < oldestFrame))
@@ -584,54 +802,70 @@ namespace NeuralAIv2
 				if (role == V2RoleId::HarvesterMCV && IsHarvesterUnit(pFoot))
 					continue;
 
-				// Guard expansion MCVs: never unpack redundantly near an existing ConYard on the same landmass,
-				// and never suicide-ferry an MCV straight into an active fortified enemy base.
-				if ((primitive == V2PrimitiveId::ExpandOrFortifyZone
-						|| primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone)
-					&& IsDeployerVehicle(pFoot))
+				// Guard expansion MCVs: never interrupt an unfolding MCV, never pull an MCV off an
+				// uncolonized island it already landed on, never unpack redundantly near an existing
+				// ConYard on the same landmass, and never suicide-ferry into an active fortified enemy base.
+				if (IsDeployerVehicle(pFoot))
 				{
-					const int targetZone = MapClass::Instance.GetMovementZoneType(targetCell, MovementZone::Normal, false);
-					const int mcvZone = MapClass::Instance.GetMovementZoneType(pFoot->GetMapCoords(), MovementZone::Normal, pFoot->OnBridge);
-					bool activeEnemyBaseNode = false;
+					auto const pUnitMcv = static_cast<const UnitClass*>(pFoot);
 
-					for (uint8_t ni = 0u; ni < graph.NodeCount; ++ni)
-					{
-						const CellStruct nodeCell { graph.NodeMeta[ni].CellX, graph.NodeMeta[ni].CellY };
-
-						if (ManhattanDist(nodeCell, targetCell) <= 8
-							&& (graph.NodeMeta[ni].AnchorFlags & AnchorEnemyBase) != 0u
-							&& graph.NodeStats[ni].EnemyBuildingCost > 0)
-						{
-							activeEnemyBaseNode = true;
-							break;
-						}
-					}
-
-					if (activeEnemyBaseNode)
+					if (pUnitMcv->IsDeploying || pUnitMcv->CurrentMission == Mission::Unload)
 						continue;
 
-					if (pHouse->ConYards.Count >= 1)
+					const int mcvZone = MapClass::Instance.GetMovementZoneType(pFoot->GetMapCoords(), MovementZone::Normal, pFoot->OnBridge);
+					const int homeZone = graph.NodeCount > 0 ? graph.NodeMeta[0].GroundZone : -1;
+
+					if (pUnitMcv->Type && pUnitMcv->Type->DeploysInto && pUnitMcv->Type->DeploysInto->ConstructionYard
+						&& mcvZone > 1 && mcvZone != homeZone && !HouseHasConYardInZoneV2(pHouse, mcvZone))
 					{
-						bool tooCloseToOwnCy = false;
+						continue;
+					}
 
-						for (auto const pCy : pHouse->ConYards)
+					if (primitive == V2PrimitiveId::ExpandOrFortifyZone
+						|| primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone)
+					{
+						const int targetZone = MapClass::Instance.GetMovementZoneType(targetCell, MovementZone::Normal, false);
+						bool activeEnemyBaseNode = false;
+
+						for (uint8_t ni = 0u; ni < graph.NodeCount; ++ni)
 						{
-							if (!pCy || !pCy->IsAlive || pCy->InLimbo)
-								continue;
+							const CellStruct nodeCell { graph.NodeMeta[ni].CellX, graph.NodeMeta[ni].CellY };
 
-							const CellStruct cyCell = pCy->GetMapCoords();
-							const int cyZone = MapClass::Instance.GetMovementZoneType(cyCell, MovementZone::Normal, false);
-							const int minDist = (cyZone > 1 && targetZone == cyZone && mcvZone == cyZone) ? 24 : 14;
-
-							if (ManhattanDist(cyCell, targetCell) <= minDist)
+							if (ManhattanDist(nodeCell, targetCell) <= 8
+								&& (graph.NodeMeta[ni].AnchorFlags & AnchorEnemyBase) != 0u
+								&& graph.NodeStats[ni].EnemyBuildingCost > 0)
 							{
-								tooCloseToOwnCy = true;
+								activeEnemyBaseNode = true;
 								break;
 							}
 						}
 
-						if (tooCloseToOwnCy)
+						if (activeEnemyBaseNode)
 							continue;
+
+						if (pHouse->ConYards.Count >= 1)
+						{
+							bool tooCloseToOwnCy = false;
+
+							for (auto const pCy : pHouse->ConYards)
+							{
+								if (!pCy || !pCy->IsAlive || pCy->InLimbo)
+									continue;
+
+								const CellStruct cyCell = pCy->GetMapCoords();
+								const int cyZone = MapClass::Instance.GetMovementZoneType(cyCell, MovementZone::Normal, false);
+								const int minDist = (cyZone > 1 && targetZone == cyZone && mcvZone == cyZone) ? 24 : 14;
+
+								if (ManhattanDist(cyCell, targetCell) <= minDist)
+								{
+									tooCloseToOwnCy = true;
+									break;
+								}
+							}
+
+							if (tooCloseToOwnCy)
+								continue;
+						}
 					}
 				}
 
@@ -2121,21 +2355,19 @@ namespace NeuralAIv2
 			{
 				if (IsDeployerVehicle(r.Foot))
 				{
+					auto const pUnitMcv = static_cast<UnitClass*>(r.Foot);
 					const CellStruct deploySpot = FindValidMcvDeployCellNearV2(pHouse, r.Foot, anchorCell);
 					const int mcvZone = MapClass::Instance.GetMovementZoneType(r.Foot->GetMapCoords(), MovementZone::Normal, r.Foot->OnBridge);
 
 					if (mcvZone > 1 && task.TargetGroundZone > 1 && mcvZone != task.TargetGroundZone)
-						task.MaxDurationFrames = 7200;
-
-					if (ManhattanDist(r.Foot->GetMapCoords(), deploySpot) <= 2)
 					{
-						r.Foot->SetDestination(nullptr, true);
-						r.Foot->QueueMission(Mission::Unload, true);
-						SetUnitLeaseMode(pHouse, r.Foot->UniqueID, V2LeaseMode::EnterOrDeploy, taskPrio, deploySpot);
+						task.MaxDurationFrames = 7200;
+						IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot, deploySpot, true, false);
 					}
 					else
 					{
-						IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot, deploySpot, true, false);
+						SetUnitLeaseMode(pHouse, r.Foot->UniqueID, V2LeaseMode::EnterOrDeploy, taskPrio, deploySpot);
+						GuideAndDeployMcvOnSameLandmassV2(pHouse, pUnitMcv, anchorCell, task.TaskId, task.TargetNodeId);
 					}
 				}
 				else
@@ -2210,6 +2442,7 @@ namespace NeuralAIv2
 			int32_t inZoneCount = 0;
 			int32_t inTransitCount = 0;
 			int32_t airStillFlying = 0;
+			int32_t aliveDeployerCount = 0;
 			int32_t commitPower = 0;
 
 			std::erase_if(task.MemberUids, [&](DWORD uid)
@@ -2328,46 +2561,22 @@ namespace NeuralAIv2
 						|| task.Primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone)
 					&& IsDeployerVehicle(pFoot))
 				{
-					const CellStruct deploySpot = FindValidMcvDeployCellNearV2(pHouse, pFoot, task.AnchorCell);
+					++aliveDeployerCount;
+					auto const pUnitMcv = static_cast<UnitClass*>(pFoot);
 					const int mcvZone = MapClass::Instance.GetMovementZoneType(pFoot->GetMapCoords(), MovementZone::Normal, pFoot->OnBridge);
+					const int targetZone = MapClass::Instance.GetMovementZoneType(task.AnchorCell, MovementZone::Normal, false);
 
-					if (ManhattanDist(pFoot->GetMapCoords(), deploySpot) <= 2)
+					if (mcvZone > 1 && targetZone > 1 && mcvZone != targetZone)
 					{
-						pFoot->SetDestination(nullptr, true);
-						pFoot->QueueMission(Mission::Unload, true);
-
-						// Ensure a fresh high-priority ExpandBase build directive is active on a newly colonized island
-						// so refineries and power immediately build at the new colony ConYard instead of back at home
-						bool hasCyInZone = false;
-
-						for (auto const pCy : pHouse->ConYards)
+						if (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard)
 						{
-							if (pCy && pCy->IsAlive && !pCy->InLimbo
-								&& MapClass::Instance.GetMovementZoneType(pCy->GetMapCoords(), MovementZone::Normal, false) == mcvZone)
-							{
-								hasCyInZone = true;
-								break;
-							}
-						}
-
-						if (mcvZone > 1 && !hasCyInZone)
-						{
-							ZoneBuildDirective colonyDir {};
-							colonyDir.TaskId = task.TaskId;
-							colonyDir.TargetNodeId = task.TargetNodeId;
-							colonyDir.Kind = V2BuildDirectiveKind::ExpandBase;
-							colonyDir.Priority = 3u;
-							colonyDir.AnchorCell = deploySpot;
-							colonyDir.GroundZone = mcvZone;
-							colonyDir.CreatedFrame = now;
-							colonyDir.UntilFrame = now + 3600;
-							colonyDir.BuildingsWanted = 3u;
-							SetZoneBuildDirective(pHouse, colonyDir);
+							const CellStruct deploySpot = FindValidMcvDeployCellNearV2(pHouse, pFoot, task.AnchorCell);
+							IssueMemberGroundOrTransportOrder(pHouse, task, pFoot, deploySpot, true, false);
 						}
 					}
-					else if (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard)
+					else
 					{
-						IssueMemberGroundOrTransportOrder(pHouse, task, pFoot, deploySpot, true, false);
+						GuideAndDeployMcvOnSameLandmassV2(pHouse, pUnitMcv, task.AnchorCell, task.TaskId, task.TargetNodeId);
 					}
 
 					continue;
@@ -2510,7 +2719,8 @@ namespace NeuralAIv2
 						|| (task.Primitive == V2PrimitiveId::NavalStrikeZone
 							&& graph.NodeStats[task.TargetNodeId].EnemyNavalVal > 0));
 
-				if (!nodeHasEnemy && task.Posture != static_cast<uint8_t>(V2Posture::HoldOrSpecial))
+				if (!nodeHasEnemy && aliveDeployerCount == 0
+					&& task.Posture != static_cast<uint8_t>(V2Posture::HoldOrSpecial))
 				{
 					task.OutcomeFlags |= OutcomeSuccess;
 					task.State = V2TaskState::Completed;
@@ -2529,6 +2739,34 @@ namespace NeuralAIv2
 
 			return false;
 		});
+
+		// Island-colonization safety sweep: any free v2 MCV that already crossed water onto an
+		// uncolonized non-home island (e.g. after its transport task ended) must unpack there
+		// and arm a fresh ExpandBase directive instead of sitting packed on the beach.
+		const int homeZone = graph.NodeCount > 0 ? graph.NodeMeta[0].GroundZone : -1;
+
+		for (auto const pUnit : UnitClass::Array)
+		{
+			if (!pUnit || pUnit->Owner != pHouse || !pUnit->IsAlive || pUnit->InLimbo
+				|| !pUnit->Type || !pUnit->Type->DeploysInto || !pUnit->Type->DeploysInto->ConstructionYard)
+			{
+				continue;
+			}
+
+			if (auto const* pLease = FindUnitLease(*pState, pUnit->UniqueID))
+			{
+				if (pLease->Mode == V2LeaseMode::TransportOp)
+					continue;
+			}
+
+			const CellStruct here = pUnit->GetMapCoords();
+			const int mcvZone = MapClass::Instance.GetMovementZoneType(here, MovementZone::Normal, pUnit->OnBridge);
+
+			if (mcvZone > 1 && mcvZone != homeZone && !HouseHasConYardInZoneV2(pHouse, mcvZone))
+			{
+				GuideAndDeployMcvOnSameLandmassV2(pHouse, pUnit, here, 0u, 0u);
+			}
+		}
 	}
 
 	// V2Bridge.h transport-op callbacks (NeuralOpClient::CommanderTask)
@@ -2552,6 +2790,16 @@ namespace NeuralAIv2
 		if (!pTask)
 		{
 			DetachUnitFromTask(pHouse, pFoot->UniqueID, taskId);
+
+			if (IsDeployerVehicle(pFoot))
+			{
+				auto const pUnitMcv = static_cast<UnitClass*>(pFoot);
+				const CellStruct fallbackGoal = (targetCell != CellStruct::Empty) ? targetCell : pFoot->GetMapCoords();
+				V2SyncArchiveTarget(pFoot, fallbackGoal);
+				GuideAndDeployMcvOnSameLandmassV2(pHouse, pUnitMcv, fallbackGoal, taskId, targetNodeId);
+				return;
+			}
+
 			V2SyncArchiveTarget(pFoot, pFoot->GetMapCoords());
 			pFoot->QueueMission(Mission::Guard, false);
 			return;
@@ -2594,9 +2842,9 @@ namespace NeuralAIv2
 
 		if (IsDeployerVehicle(pFoot))
 		{
-			// Walk landed MCV inland from beach to a valid 4x4 deployable cell before unpacking,
-			// extend task lifetime so it never expires mid-walk, and arm a fresh ExpandBase directive on the new island!
-			const CellStruct deploySpot = FindValidMcvDeployCellNearV2(pHouse, pFoot, goalCell);
+			// Extend task lifetime so the landed MCV never expires mid-walk, arm a fresh ExpandBase
+			// directive on the new island, and guide it onto a real engine-verified deploy cell!
+			auto const pUnitMcv = static_cast<UnitClass*>(pFoot);
 			const int now = Unsorted::CurrentFrame;
 			const int32_t neededDur = (now - pTask->CreatedFrame) + 2400;
 
@@ -2606,50 +2854,10 @@ namespace NeuralAIv2
 			const int mcvZone = landedZone > 1
 				? landedZone
 				: MapClass::Instance.GetMovementZoneType(pFoot->GetMapCoords(), MovementZone::Normal, pFoot->OnBridge);
-			bool hasCyInZone = false;
-
-			for (auto const pCy : pHouse->ConYards)
-			{
-				if (pCy && pCy->IsAlive && !pCy->InLimbo
-					&& MapClass::Instance.GetMovementZoneType(pCy->GetMapCoords(), MovementZone::Normal, false) == mcvZone)
-				{
-					hasCyInZone = true;
-					break;
-				}
-			}
-
-			if (mcvZone > 1 && !hasCyInZone)
-			{
-				ZoneBuildDirective colonyDir {};
-				colonyDir.TaskId = pTask->TaskId;
-				colonyDir.TargetNodeId = pTask->TargetNodeId;
-				colonyDir.Kind = V2BuildDirectiveKind::ExpandBase;
-				colonyDir.Priority = 3u;
-				colonyDir.AnchorCell = deploySpot;
-				colonyDir.GroundZone = mcvZone;
-				colonyDir.CreatedFrame = now;
-				colonyDir.UntilFrame = now + 3600;
-				colonyDir.BuildingsWanted = 3u;
-				SetZoneBuildDirective(pHouse, colonyDir);
-			}
-
-			if (ManhattanDist(pFoot->GetMapCoords(), deploySpot) <= 2)
-			{
-				pFoot->SetDestination(nullptr, true);
-				pFoot->QueueMission(Mission::Unload, true);
-				SetUnitLeaseMode(pHouse, pFoot->UniqueID, V2LeaseMode::EnterOrDeploy, V2TaskPriority::RoutineTask, deploySpot);
-			}
-			else if (CellClass* const pDeployCell = MapClass::Instance.TryGetCellAt(deploySpot))
-			{
-				SetUnitLeaseMode(pHouse, pFoot->UniqueID, V2LeaseMode::Transit, V2TaskPriority::RoutineTask, deploySpot);
-				NeuralAIv1Muscles::IssueMoveOrder(pFoot, pDeployCell, 2.0);
-			}
-			else
-			{
-				pFoot->SetDestination(nullptr, true);
-				pFoot->QueueMission(Mission::Unload, true);
-			}
-
+			const CellStruct deploySpot = FindValidMcvDeployCellNearV2(pHouse, pFoot, goalCell);
+			ArmColonyBuildDirectiveV2(pHouse, pTask->TaskId, pTask->TargetNodeId, deploySpot, mcvZone);
+			SetUnitLeaseMode(pHouse, pFoot->UniqueID, V2LeaseMode::EnterOrDeploy, V2TaskPriority::RoutineTask, deploySpot);
+			GuideAndDeployMcvOnSameLandmassV2(pHouse, pUnitMcv, goalCell, pTask->TaskId, pTask->TargetNodeId);
 			return;
 		}
 
