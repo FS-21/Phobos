@@ -619,7 +619,7 @@ namespace NeuralAIv2
 
 		TechnoTypeClass* ResolveUnitForRole(HouseClass* pHouse, uint8_t roleId, bool preferStealth,
 			bool preferEngineer, bool preferHarvesterOnly, bool preferMcv, bool preferSpy,
-			const std::vector<bool>& factionTechTree, ScenarioRng& rng) noexcept
+			bool preferInfantryTransport, const std::vector<bool>& factionTechTree, ScenarioRng& rng) noexcept
 		{
 			if (!pHouse || roleId >= NUM_FORCE_ROLES)
 				return nullptr;
@@ -649,6 +649,25 @@ namespace NeuralAIv2
 
 						if (preferHarvesterOnly && !IsHarvesterOnlyType(pType))
 							continue;
+
+						if (preferInfantryTransport)
+						{
+							// Require an actual passenger-carrying amphibious/air transport (not vehicle-only 0-passenger Carryall)
+							if (pType->Passengers < 3 || pType->OpenTopped)
+								continue;
+
+							const bool waterCapable = pType->WhatAmI() == AbstractType::AircraftType
+								|| pType->Naval
+								|| pType->SpeedType == SpeedType::Hover
+								|| pType->SpeedType == SpeedType::Amphibious
+								|| pType->MovementZone == MovementZone::Amphibious
+								|| pType->MovementZone == MovementZone::AmphibiousCrusher
+								|| pType->MovementZone == MovementZone::AmphibiousDestroyer
+								|| pType->MovementZone == MovementZone::Fly;
+
+							if (!waterCapable)
+								continue;
+						}
 
 						if (preferEngineer)
 						{
@@ -681,7 +700,7 @@ namespace NeuralAIv2
 						}
 
 						if (!preferEngineer && !preferHarvesterOnly && !preferStealth && !preferMcv && !preferSpy
-							&& ClassifySpawnUnitRole(pType) != targetRole)
+							&& !preferInfantryTransport && ClassifySpawnUnitRole(pType) != targetRole)
 						{
 							continue;
 						}
@@ -702,17 +721,20 @@ namespace NeuralAIv2
 				collectPass(false);
 
 			// Deterministic fallback chain when a faction lacks an exact niche role
+			if (matches.empty() && preferInfantryTransport)
+				return ResolveUnitForRole(pHouse, roleId, false, false, false, false, false, false, factionTechTree, rng);
+
 			if (matches.empty() && preferMcv)
-				return ResolveUnitForRole(pHouse, static_cast<uint8_t>(V2RoleId::HarvesterMCV), false, false, true, false, false, factionTechTree, rng);
+				return ResolveUnitForRole(pHouse, static_cast<uint8_t>(V2RoleId::HarvesterMCV), false, false, true, false, false, false, factionTechTree, rng);
 
 			if (matches.empty() && preferSpy)
-				return ResolveUnitForRole(pHouse, static_cast<uint8_t>(V2RoleId::SpecOpsEngSpy), true, false, false, false, false, factionTechTree, rng);
+				return ResolveUnitForRole(pHouse, static_cast<uint8_t>(V2RoleId::SpecOpsEngSpy), true, false, false, false, false, false, factionTechTree, rng);
 
 			if (matches.empty() && preferStealth)
-				return ResolveUnitForRole(pHouse, static_cast<uint8_t>(V2RoleId::RaiderFast), false, false, false, false, false, factionTechTree, rng);
+				return ResolveUnitForRole(pHouse, static_cast<uint8_t>(V2RoleId::RaiderFast), false, false, false, false, false, false, factionTechTree, rng);
 
 			if (matches.empty() && preferEngineer)
-				return ResolveUnitForRole(pHouse, static_cast<uint8_t>(V2RoleId::InfantryGarrison), false, false, false, false, false, factionTechTree, rng);
+				return ResolveUnitForRole(pHouse, static_cast<uint8_t>(V2RoleId::InfantryGarrison), false, false, false, false, false, false, factionTechTree, rng);
 
 			if (matches.empty() && !preferHarvesterOnly)
 			{
@@ -737,7 +759,7 @@ namespace NeuralAIv2
 				const uint8_t nextRole = FallbackRole[roleId];
 
 				if (nextRole != roleId)
-					return ResolveUnitForRole(pHouse, nextRole, false, false, false, false, false, factionTechTree, rng);
+					return ResolveUnitForRole(pHouse, nextRole, false, false, false, false, false, false, factionTechTree, rng);
 			}
 
 			if (matches.empty())
@@ -2249,10 +2271,12 @@ namespace NeuralAIv2
 				const bool preferHarvOnly = (entry.RoleId == static_cast<uint8_t>(V2RoleId::HarvesterMCV) && !preferMcv);
 				const bool preferSpy = (entry.RoleId == static_cast<uint8_t>(V2RoleId::SpecOpsEngSpy)
 					&& (entry.Flags & SpawnFlagPreferSpy) != 0u);
+				const bool preferInfTransport = (ctrl.ScenarioId == 7u
+					&& entry.RoleId == static_cast<uint8_t>(V2RoleId::TransportCarryall));
 
 				TechnoTypeClass* pUnitType = ResolveUnitForRole(
 					pOwner, entry.RoleId, preferStealth, preferEngineer, preferHarvOnly, preferMcv, preferSpy,
-					ownerTechTree, rng);
+					preferInfTransport, ownerTechTree, rng);
 
 				if (!pUnitType)
 					continue;

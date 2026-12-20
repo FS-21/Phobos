@@ -25,6 +25,7 @@ namespace NeuralAIv2
 		bool HasReadySuperweapon { false };
 		bool HasAnyTransport { false };
 		bool HasOwnMcvOrDeployer { false };
+		bool HasArmedSpecOps { false };
 	};
 
 	// Computes deterministic primitive and per-primitive node masks from fog-fair spatial and force state
