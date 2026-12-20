@@ -836,16 +836,24 @@ namespace NeuralAIv2
 
 		int32_t FindNearestUsefulWaterZone(CellStruct center) noexcept
 		{
-			static constexpr int32_t Dirs[8][2] = {
-				{ 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 },
-				{ 1, 1 }, { 1, -1 }, { -1, 1 }, { -1, -1 }
+			// 16 compass rays out to 30 cells so nodes near the center of large islands
+			// (e.g. island_exp.map / S22, 30-50 cells wide) reliably detect their surrounding sea.
+			static constexpr int32_t Dirs[16][2] = {
+				{ 2, 0 }, { -2, 0 }, { 0, 2 }, { 0, -2 },
+				{ 2, 2 }, { 2, -2 }, { -2, 2 }, { -2, -2 },
+				{ 2, 1 }, { 2, -1 }, { -2, 1 }, { -2, -1 },
+				{ 1, 2 }, { -1, 2 }, { 1, -2 }, { -1, -2 }
 			};
+			static constexpr int32_t Scales[10] = { 1, 2, 3, 4, 5, 7, 9, 11, 13, 15 };
 
-			for (int32_t r = 2; r <= 10; r += 2)
+			for (const int32_t sc : Scales)
 			{
 				for (const auto& d : Dirs)
 				{
-					const CellStruct c { static_cast<short>(center.X + d[0] * r), static_cast<short>(center.Y + d[1] * r) };
+					const CellStruct c {
+						static_cast<short>(center.X + d[0] * sc),
+						static_cast<short>(center.Y + d[1] * sc)
+					};
 					const auto* pCell = MapClass::Instance.TryGetCellAt(c);
 
 					if (!pCell || pCell->LandType != LandType::Water)

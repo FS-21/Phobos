@@ -224,7 +224,7 @@ namespace NeuralAIv2
 						if (!MapClass::Instance.IsWithinUsableArea(cand, true))
 							continue;
 
-						if (anchorZone > 0
+						if (anchorZone > 1
 							&& MapClass::Instance.GetMovementZoneType(cand, MovementZone::Normal, false) != anchorZone)
 						{
 							continue;
@@ -455,11 +455,17 @@ namespace NeuralAIv2
 
 		inline bool IsAmphibOrAirTransportTypeV2(const TechnoTypeClass* pType) noexcept
 		{
-			if (!pType || pType->Passengers <= 0)
+			if (!pType)
 				return false;
 
 			if (pType->WhatAmI() == AbstractType::AircraftType)
-				return true;
+			{
+				auto const pAirType = static_cast<const AircraftTypeClass*>(pType);
+				return pAirType->Carryall || pAirType->Passengers > 0;
+			}
+
+			if (pType->Passengers <= 0)
+				return false;
 
 			return pType->Naval
 				|| pType->MovementZone == MovementZone::Amphibious
@@ -1382,7 +1388,7 @@ namespace NeuralAIv2
 				scoutNodes |= bit;
 			}
 
-			if (n > 0u && (waterCross || (hasAmphibOrAirTransport && hasEnemy)))
+			if (n > 0u && (waterCross || (hasAmphibOrAirTransport && (hasEnemy || !groundReach))))
 				assaultNodes |= bit;
 
 			if (hasEnemy || stats.OwnUnderAttackUrgency > 0)
@@ -1771,7 +1777,17 @@ namespace NeuralAIv2
 			const bool backdoor = task.Posture == static_cast<uint8_t>(V2Posture::Aggressive);
 
 			for (auto const& r : recruits)
-				IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot, anchorCell, false, backdoor);
+			{
+				if (IsDeployerVehicle(r.Foot))
+				{
+					const CellStruct deploySpot = FindValidMcvDeployCellNearV2(pHouse, r.Foot, anchorCell);
+					IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot, deploySpot, true, false);
+				}
+				else
+				{
+					IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot, anchorCell, false, backdoor);
+				}
+			}
 
 			if (task.Posture == static_cast<uint8_t>(V2Posture::HoldOrSpecial))
 			{
@@ -2121,7 +2137,9 @@ namespace NeuralAIv2
 					continue;
 				}
 
-				if (task.Primitive == V2PrimitiveId::ExpandOrFortifyZone && IsDeployerVehicle(pFoot))
+				if ((task.Primitive == V2PrimitiveId::ExpandOrFortifyZone
+						|| task.Primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone)
+					&& IsDeployerVehicle(pFoot))
 				{
 					const CellStruct deploySpot = FindValidMcvDeployCellNearV2(pHouse, pFoot, task.AnchorCell);
 
@@ -2340,8 +2358,26 @@ namespace NeuralAIv2
 
 		if (IsDeployerVehicle(pFoot))
 		{
-			pFoot->SetDestination(nullptr, true);
-			pFoot->QueueMission(Mission::Unload, true);
+			// Walk landed MCV inland from beach to a valid 4x4 deployable cell before unpacking!
+			const CellStruct deploySpot = FindValidMcvDeployCellNearV2(pHouse, pFoot, goalCell);
+
+			if (ManhattanDist(pFoot->GetMapCoords(), deploySpot) <= 2)
+			{
+				pFoot->SetDestination(nullptr, true);
+				pFoot->QueueMission(Mission::Unload, true);
+				SetUnitLeaseMode(pHouse, pFoot->UniqueID, V2LeaseMode::EnterOrDeploy, V2TaskPriority::RoutineTask, deploySpot);
+			}
+			else if (CellClass* const pDeployCell = MapClass::Instance.TryGetCellAt(deploySpot))
+			{
+				SetUnitLeaseMode(pHouse, pFoot->UniqueID, V2LeaseMode::Transit, V2TaskPriority::RoutineTask, deploySpot);
+				NeuralAIv1Muscles::IssueMoveOrder(pFoot, pDeployCell, 2.0);
+			}
+			else
+			{
+				pFoot->SetDestination(nullptr, true);
+				pFoot->QueueMission(Mission::Unload, true);
+			}
+
 			return;
 		}
 
