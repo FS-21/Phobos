@@ -1265,6 +1265,11 @@ namespace NeuralAIv2
 		uint16_t reassignableRoles = 0u;
 		uint16_t retreatEligibleRoles = 0u;
 		bool hasAmphibOrAirTransport = false;
+		bool hasInfantryWaterTransport = false;
+		bool hasEligibleEngineer = false;
+		bool hasEligibleSpy = false;
+		bool hasEligibleHijacker = false;
+		bool hasEligibleArmedSpecOps = false;
 		const CellStruct homeCell = SafeNodeCell(graph, 0u);
 		const int32_t now = Unsorted::CurrentFrame;
 		auto const* const pTaskState = GetHouseTaskStateConst(pHouse);
@@ -1286,7 +1291,12 @@ namespace NeuralAIv2
 				continue;
 
 			if (IsAmphibOrAirTransportTypeV2(pType))
+			{
 				hasAmphibOrAirTransport = true;
+
+				if (pType->Passengers > 0)
+					hasInfantryWaterTransport = true;
+			}
 
 			const V2RoleId role = GetCachedRoleId(pType);
 
@@ -1308,7 +1318,28 @@ namespace NeuralAIv2
 				}
 
 				if (airOk)
+				{
 					reassignableRoles |= roleBit;
+
+					if (role == V2RoleId::SpecOpsEngSpy)
+					{
+						if (auto const pInf = abstract_cast<const InfantryClass*>(pFoot))
+						{
+							if (pInf->Type && pInf->Type->Engineer)
+								hasEligibleEngineer = true;
+							else if (pInf->Type && pInf->Type->Infiltrate && pInf->Type->Agent)
+								hasEligibleSpy = true;
+							else if (pInf->Type && pInf->Type->VehicleThief)
+								hasEligibleHijacker = true;
+							else
+								hasEligibleArmedSpecOps = true;
+						}
+						else
+						{
+							hasEligibleArmedSpecOps = true;
+						}
+					}
+				}
 			}
 
 			if ((roleBit & RetreatRoles) != 0u
@@ -1325,17 +1356,22 @@ namespace NeuralAIv2
 		outMasks.HasAnyTransport = force.OwnTransportCapacity > 0
 			|| force.Roles[static_cast<size_t>(V2RoleId::TransportCarryall)].TotalCount > 0;
 		outMasks.HasOwnMcvOrDeployer = force.OwnMcvs > 0;
+		outMasks.HasArmedSpecOps = hasEligibleArmedSpecOps || hasEligibleHijacker;
 
 		const uint8_t nCount = graph.NodeCount <= MAX_SPATIAL_NODES ? graph.NodeCount : MAX_SPATIAL_NODES;
 		const uint32_t allNodesMask = (nCount >= 32u) ? 0xFFFFFFFFu : ((1u << nCount) - 1u);
 		const uint32_t nonHomeNodesMask = allNodesMask & ~1u;
+
+		const uint16_t scoutEligibleRoles = outMasks.HasArmedSpecOps
+			? outMasks.RoleHasEligibleUnitMask
+			: static_cast<uint16_t>(outMasks.RoleHasEligibleUnitMask & ~RoleBit(V2RoleId::SpecOpsEngSpy));
 
 		const bool hasGround = (outMasks.RoleHasEligibleUnitMask & GroundCombatRoles) != 0u;
 		const bool hasHarass = (outMasks.RoleHasEligibleUnitMask & HarassRoles) != 0u;
 		const bool hasIdleDefend = (outMasks.RoleHasEligibleUnitMask & DefendRoles) != 0u;
 		const bool hasPreemptDefend = (outMasks.RoleHasPreemptableMask & DefendRoles) != 0u;
 		const bool hasRetreat = (outMasks.RoleHasRetreatEligibleMask & RetreatRoles) != 0u;
-		const bool hasScout = (outMasks.RoleHasEligibleUnitMask & ScoutRoles) != 0u;
+		const bool hasScout = (scoutEligibleRoles & ScoutRoles) != 0u;
 		const bool hasAir = (outMasks.RoleHasEligibleUnitMask & AirRoles) != 0u;
 		const bool hasNaval = (outMasks.RoleHasEligibleUnitMask & NavalRoles) != 0u;
 		const bool hasSpecOps = (outMasks.RoleHasEligibleUnitMask & RoleBit(V2RoleId::SpecOpsEngSpy)) != 0u;
@@ -1406,10 +1442,23 @@ namespace NeuralAIv2
 			if (meta.WaterZone > 0 || (meta.AnchorFlags & AnchorNavalOrIsland) != 0u || stats.EnemyNavalVal > 0)
 				navalNodes |= bit;
 
-			if (stats.NeutralTechScore > 0 || stats.EnemyBuildingCost > 0 || stats.EnemyGroundArmyVal > 0
-				|| (meta.AnchorFlags & (AnchorTechBuilding | AnchorBridge | AnchorEnemyBase)) != 0u)
+			if (n > 0u && (groundReach || hasInfantryWaterTransport))
 			{
-				specOpsNodes |= bit;
+				const bool hasTechOrBld = stats.NeutralTechScore > 0
+					|| (meta.AnchorFlags & AnchorTechBuilding) != 0u
+					|| stats.EnemyBuildingCost > 0
+					|| (meta.AnchorFlags & AnchorEnemyBase) != 0u;
+				const bool hasBrokenBridge = (edgeFromHome & EdgeBit::BrokenBridge) != 0u;
+				const bool hasEnemyBld = stats.EnemyBuildingCost > 0 || (meta.AnchorFlags & AnchorEnemyBase) != 0u;
+				const bool specMatch = (hasEligibleEngineer && (hasTechOrBld || hasBrokenBridge))
+					|| (hasEligibleSpy && hasEnemyBld)
+					|| (hasEligibleHijacker && stats.EnemyGroundArmyVal > 0)
+					|| (hasEligibleArmedSpecOps && (hasEnemyBld || stats.EnemyGroundArmyVal > 0))
+					|| (!hasEligibleEngineer && !hasEligibleSpy && !hasEligibleHijacker && !hasEligibleArmedSpecOps
+						&& (hasTechOrBld || stats.EnemyGroundArmyVal > 0));
+
+				if (specMatch)
+					specOpsNodes |= bit;
 			}
 
 			if (stats.OwnBuildingCost > 0 || (meta.AnchorFlags & (AnchorOreField | AnchorNavalOrIsland | AnchorFrontline)) != 0u)
@@ -1512,12 +1561,15 @@ namespace NeuralAIv2
 		(void)targetNodeId;
 
 		const uint16_t idleRoles = baseMasks.RoleHasEligibleUnitMask;
+		const uint16_t nonEngSpyIdleRoles = baseMasks.HasArmedSpecOps
+			? idleRoles
+			: static_cast<uint16_t>(idleRoles & ~RoleBit(V2RoleId::SpecOpsEngSpy));
 		const uint16_t preemptRoles = baseMasks.RoleHasPreemptableMask;
 
 		switch (primitive)
 		{
 		case V2PrimitiveId::AttackZone:
-			return static_cast<uint16_t>(idleRoles & (AssaultRoles | RoleBit(V2RoleId::AirStrike)));
+			return static_cast<uint16_t>(nonEngSpyIdleRoles & (AssaultRoles | RoleBit(V2RoleId::AirStrike)));
 		case V2PrimitiveId::HarassEcoZone:
 			return static_cast<uint16_t>(idleRoles & HarassRoles);
 		case V2PrimitiveId::DefendOrInterceptZone:
@@ -1526,7 +1578,7 @@ namespace NeuralAIv2
 		case V2PrimitiveId::RetreatAndRegroup:
 			return static_cast<uint16_t>(baseMasks.RoleHasRetreatEligibleMask & RetreatRoles);
 		case V2PrimitiveId::ScoutZone:
-			return static_cast<uint16_t>(idleRoles & ScoutRoles);
+			return static_cast<uint16_t>(nonEngSpyIdleRoles & ScoutRoles);
 		case V2PrimitiveId::AmphibiousOrAirborneAssaultZone:
 			return static_cast<uint16_t>(idleRoles & (AssaultRoles | RoleBit(V2RoleId::HarvesterMCV)));
 		case V2PrimitiveId::AirStrikeZone:
