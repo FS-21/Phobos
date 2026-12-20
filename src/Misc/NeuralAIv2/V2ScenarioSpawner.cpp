@@ -13,6 +13,8 @@
 #include <MapClass.h>
 #include <RulesClass.h>
 #include <ScenarioClass.h>
+#include <SuperClass.h>
+#include <SuperWeaponTypeClass.h>
 #include <TechnoClass.h>
 #include <UnitClass.h>
 #include <UnitTypeClass.h>
@@ -21,6 +23,7 @@
 
 #include <Ext/House/Body.h>
 #include <Ext/Rules/Body.h>
+#include <Ext/SWType/Body.h>
 #include <Utilities/Debug.h>
 
 #include <algorithm>
@@ -119,6 +122,7 @@ namespace NeuralAIv2
 			CellStruct HomeCellB { CellStruct::Empty };
 			int32_t TechHoldFramesA { 0 };
 			int32_t TechHoldFramesB { 0 };
+			bool SwPrecharged { false };
 			std::vector<DWORD> InitialRushUids;
 			std::array<int32_t, MAX_HOUSES> ObjectiveQ16 {};
 
@@ -146,6 +150,7 @@ namespace NeuralAIv2
 				this->HomeCellB = CellStruct::Empty;
 				this->TechHoldFramesA = 0;
 				this->TechHoldFramesB = 0;
+				this->SwPrecharged = false;
 				this->InitialRushUids.clear();
 				this->ObjectiveQ16.fill(0);
 			}
@@ -509,6 +514,80 @@ namespace NeuralAIv2
 			return matches[static_cast<size_t>(pickIdx)];
 		}
 
+		bool IsScenarioAirUnit(const TechnoClass* pTechno) noexcept
+		{
+			if (!pTechno || !pTechno->IsAlive || pTechno->InLimbo)
+				return false;
+
+			if (pTechno->WhatAmI() == AbstractType::Aircraft)
+				return true;
+
+			auto const pType = pTechno->GetTechnoType();
+
+			if (!pType || pTechno->WhatAmI() == AbstractType::Building)
+				return false;
+
+			return pType->JumpJet || pType->ConsideredAircraft || pType->MovementZone == MovementZone::Fly;
+		}
+
+		bool IsMajorCombatSuperweaponIndex(int swIdx) noexcept
+		{
+			if (swIdx < 0 || swIdx >= SuperWeaponTypeClass::Array.Count)
+				return false;
+
+			auto const pSwType = SuperWeaponTypeClass::Array.GetItem(swIdx);
+
+			if (!pSwType)
+				return false;
+
+			if (pSwType->Type == SuperWeaponType::ForceShield
+				|| pSwType->Type == SuperWeaponType::ChronoWarp
+				|| pSwType->Type == SuperWeaponType::SpyPlane
+				|| pSwType->Type == SuperWeaponType::PsychicReveal
+				|| pSwType->Type == SuperWeaponType::ParaDrop
+				|| pSwType->Type == SuperWeaponType::AmerParaDrop)
+			{
+				return false;
+			}
+
+			if (auto const pExt = SWTypeExt::Fetch(pSwType))
+			{
+				if (pExt->SW_AutoFire || !pExt->SW_AllowAI)
+					return false;
+
+				if (!pExt->LimboDelivery_Types.empty() || !pExt->LimboKill_IDs.empty() || !pExt->Convert_Pairs.empty())
+					return false;
+			}
+
+			return true;
+		}
+
+		bool IsMajorSuperweaponBuildingType(const BuildingTypeClass* pBld) noexcept
+		{
+			if (!pBld || pBld->TechLevel < 9)
+				return false;
+
+			return IsMajorCombatSuperweaponIndex(pBld->SuperWeapon)
+				|| IsMajorCombatSuperweaponIndex(pBld->SuperWeapon2);
+		}
+
+		bool BuildingHasMajorSuperweapon(const BuildingClass* pBld) noexcept
+		{
+			if (!pBld || !pBld->Type)
+				return false;
+
+			if (IsMajorSuperweaponBuildingType(pBld->Type))
+				return true;
+
+			for (auto const pUpg : pBld->Upgrades)
+			{
+				if (pUpg && IsMajorSuperweaponBuildingType(pUpg))
+					return true;
+			}
+
+			return false;
+		}
+
 		BuildingTypeClass* ResolveBuildingForRole(HouseClass* pHouse, uint8_t roleId) noexcept
 		{
 			if (!pHouse)
@@ -551,6 +630,10 @@ namespace NeuralAIv2
 					if (!IsBuildableForHouseScenario(pHouse, pBld) || pBld->Wall)
 						continue;
 
+					// Upgrade plugs (e.g. GDIPOWRUP) are not standalone buildings except major SW plugs (e.g. GDI Ion Cannon)
+					if (roleId != RoleBldSuperweapon && pBld->PowersUpBuilding[0] != '\0')
+						continue;
+
 					bool match = false;
 
 					switch (roleId)
@@ -577,10 +660,12 @@ namespace NeuralAIv2
 						match = pBld->Radar;
 						break;
 					case RoleBldTechLab:
+						// Battle Labs across factions often carry ForceShieldSpecial and start at TechLevel 5 (GDI/CABAL)
 						match = !pBld->IsBaseDefense && !pBld->ConstructionYard
 							&& pBld->Factory == AbstractType::None && !pBld->Refinery
-							&& pBld->PowerBonus <= 0 && pBld->SuperWeapon < 0
-							&& pBld->TechLevel >= 6 && pBld->Cost >= 1500;
+							&& !pBld->ResourceDestination && !pBld->Radar && !pBld->UnitRepair
+							&& pBld->PowerBonus <= 0 && !IsMajorSuperweaponBuildingType(pBld)
+							&& pBld->TechLevel >= 5 && pBld->Cost >= 1500;
 						break;
 					case RoleBldDefenseAT:
 						match = pBld->IsBaseDefense && HasWeaponMatching(pBld, false, true, 0) && pBld->Cost >= 800;
@@ -595,7 +680,7 @@ namespace NeuralAIv2
 						match = pBld->UnitRepair;
 						break;
 					case RoleBldSuperweapon:
-						match = pBld->HasSuperWeapon() && !pBld->ConstructionYard && !pBld->Refinery
+						match = IsMajorSuperweaponBuildingType(pBld) && !pBld->ConstructionYard && !pBld->Refinery
 							&& pBld->Factory == AbstractType::None && !pBld->IsBaseDefense;
 						break;
 					default:
@@ -607,13 +692,15 @@ namespace NeuralAIv2
 				}
 			}
 
-			// Fallback for Superweapon if strict filter found none (e.g. offensive SW defense)
+			// Fallback for Superweapon if strict filter found none (e.g. non-standard combat SW)
 			if (matches.empty() && roleId == RoleBldSuperweapon)
 			{
 				for (auto const pBld : BuildingTypeClass::Array)
 				{
 					if (IsBuildableForHouseScenario(pHouse, pBld) && !pBld->Wall
-						&& pBld->HasSuperWeapon() && !pBld->ConstructionYard)
+						&& !pBld->ConstructionYard
+						&& (IsMajorCombatSuperweaponIndex(pBld->SuperWeapon)
+							|| IsMajorCombatSuperweaponIndex(pBld->SuperWeapon2)))
 					{
 						matches.push_back(pBld);
 					}
@@ -626,6 +713,7 @@ namespace NeuralAIv2
 				for (auto const pBld : BuildingTypeClass::Array)
 				{
 					if (IsBuildableForHouseScenario(pHouse, pBld) && !pBld->Wall && pBld->IsBaseDefense
+						&& pBld->PowersUpBuilding[0] == '\0'
 						&& HasWeaponMatching(pBld, false, true, 0))
 					{
 						matches.push_back(pBld);
@@ -647,7 +735,7 @@ namespace NeuralAIv2
 				return pA->ArrayIndex < pB->ArrayIndex;
 			});
 
-			return (roleId == RoleBldDefenseAT) ? matches.back() : matches.front();
+			return (roleId == RoleBldDefenseAT || roleId == RoleBldSuperweapon) ? matches.back() : matches.front();
 		}
 
 		CellStruct GetHouseHomeCell(HouseClass* pHouse) noexcept
@@ -1019,6 +1107,52 @@ namespace NeuralAIv2
 			if (!pHouse || !pBldType)
 				return nullptr;
 
+			// Support building-upgrade superweapons (e.g. GDI Ion Cannon plug TSGAPLUG3 on GAPLUG)
+			if (pBldType->PowersUpBuilding[0] != '\0')
+			{
+				BuildingClass* pParent = nullptr;
+
+				for (auto const pOwned : pHouse->Buildings)
+				{
+					if (pOwned && pOwned->IsAlive && !pOwned->InLimbo
+						&& pOwned->CanUpgradeBuilding(pBldType, pHouse))
+					{
+						pParent = pOwned;
+						break;
+					}
+				}
+
+				if (!pParent)
+				{
+					if (auto const pParentType = BuildingTypeClass::Find(pBldType->PowersUpBuilding))
+						pParent = SpawnBuildingAt(pHouse, pParentType, anchor, 0u, 100u);
+				}
+
+				if (!pParent || !pParent->CanUpgradeBuilding(pBldType, pHouse))
+					return nullptr;
+
+				auto const pUpg = static_cast<BuildingClass*>(pBldType->CreateObject(pHouse));
+
+				if (!pUpg)
+					return nullptr;
+
+				const CoordStruct parentCoord = pParent->GetCoords();
+				++Unsorted::ScenarioInit;
+				const bool attached = pUpg->Unlimbo(parentCoord, DirType::North);
+				--Unsorted::ScenarioInit;
+
+				if (!attached)
+				{
+					pUpg->UnInit();
+					return nullptr;
+				}
+
+				pHouse->RecheckTechTree = true;
+				pHouse->RecheckPower = true;
+				pHouse->RecheckRadar = true;
+				return pParent;
+			}
+
 			const CellStruct cell = FindBuildingSpawnCell(pHouse, pBldType, anchor);
 
 			if (cell == CellStruct::Empty)
@@ -1049,8 +1183,54 @@ namespace NeuralAIv2
 			return pBld;
 		}
 
+		CellStruct FindPassableCellInGroundZone(CellStruct anchor, SpeedType speed, MovementZone mZone,
+			int requiredZone, int minRadius, int maxRadius, bool allowOccupiedContent) noexcept
+		{
+			if (requiredZone <= 1)
+				return CellStruct::Empty;
+
+			for (int r = minRadius; r <= maxRadius; ++r)
+			{
+				for (int dy = -r; dy <= r; ++dy)
+				{
+					for (int dx = -r; dx <= r; ++dx)
+					{
+						if (r > 0 && std::abs(dx) != r && std::abs(dy) != r)
+							continue;
+
+						const CellStruct cand {
+							static_cast<short>(anchor.X + dx),
+							static_cast<short>(anchor.Y + dy)
+						};
+
+						if (!MapClass::Instance.IsWithinUsableArea(cand, true))
+							continue;
+
+						if (MapClass::Instance.GetMovementZoneType(cand, MovementZone::Normal, false) != requiredZone)
+							continue;
+
+						auto const pCandCell = MapClass::Instance.TryGetCellAt(cand);
+
+						if (!pCandCell || pCandCell->GetBuilding())
+							continue;
+
+						if (!allowOccupiedContent && pCandCell->GetContent())
+							continue;
+
+						if (!pCandCell->IsClearToMove(speed, true, true, -1, mZone, -1, true))
+							continue;
+
+						return cand;
+					}
+				}
+			}
+
+			return CellStruct::Empty;
+		}
+
 		FootClass* SpawnFootAt(HouseClass* pHouse, TechnoTypeClass* pType, CellStruct anchor,
-			CellStruct enemyHome, uint8_t vetLevel, uint8_t healthPct, uint16_t flags) noexcept
+			CellStruct homeSelf, CellStruct enemyHome, int requiredGroundZone,
+			uint8_t vetLevel, uint8_t healthPct, uint16_t flags) noexcept
 		{
 			if (!pHouse || !pType || pType->WhatAmI() == AbstractType::BuildingType)
 				return nullptr;
@@ -1064,58 +1244,41 @@ namespace NeuralAIv2
 
 			CellStruct targetCell = CellStruct::Empty;
 
-			// Place spawned MCVs on open perimeter ground (r=5..12) rather than trapped inside base buildings
-			if (!isAir && !pType->Naval && IsMcvUnitType(pType))
+			if (!isAir && !pType->Naval)
 			{
-				const int homeZone = MapClass::Instance.GetMovementZoneType(anchor, MovementZone::Normal, false);
+				const int effectiveZone = (requiredGroundZone > 1)
+					? requiredGroundZone
+					: MapClass::Instance.GetMovementZoneType(anchor, MovementZone::Normal, false);
 
-				for (int r = 5; r <= 12 && targetCell == CellStruct::Empty; ++r)
+				// Keep MCVs on open perimeter ground (r=5..14), and lock all ground spawns to homeZone
+				// so jitter near cliffs/rivers never strands land units in disconnected pockets (e.g. zone 10/7)
+				if (effectiveZone > 1)
 				{
-					for (int dy = -r; dy <= r && targetCell == CellStruct::Empty; ++dy)
-					{
-						for (int dx = -r; dx <= r; ++dx)
-						{
-							if (std::abs(dx) != r && std::abs(dy) != r)
-								continue;
+					if (IsMcvUnitType(pType))
+						targetCell = FindPassableCellInGroundZone(anchor, speed, mZone, effectiveZone, 5, 14, false);
 
-							const CellStruct cand {
-								static_cast<short>(anchor.X + dx),
-								static_cast<short>(anchor.Y + dy)
-							};
+					if (targetCell == CellStruct::Empty)
+						targetCell = FindPassableCellInGroundZone(anchor, speed, mZone, effectiveZone, 0, 16, false);
 
-							if (!MapClass::Instance.IsWithinUsableArea(cand, true))
-								continue;
+					if (targetCell == CellStruct::Empty && homeSelf != CellStruct::Empty && homeSelf != anchor)
+						targetCell = FindPassableCellInGroundZone(homeSelf, speed, mZone, effectiveZone, 2, 16, false);
 
-							if (homeZone > 1
-								&& MapClass::Instance.GetMovementZoneType(cand, MovementZone::Normal, false) != homeZone)
-							{
-								continue;
-							}
-
-							auto const pCandCell = MapClass::Instance.TryGetCellAt(cand);
-
-							if (!pCandCell || pCandCell->GetBuilding() || pCandCell->GetContent()
-								|| !pCandCell->IsClearToMove(speed, true, true, -1, mZone, -1, true))
-							{
-								continue;
-							}
-
-							targetCell = cand;
-							break;
-						}
-					}
+					if (targetCell == CellStruct::Empty)
+						targetCell = FindPassableCellInGroundZone(anchor, speed, mZone, effectiveZone, 0, 16, true);
 				}
 			}
 
 			if (targetCell == CellStruct::Empty)
 			{
 				const int reqZone = (!isAir && !pType->Naval)
-					? MapClass::Instance.GetMovementZoneType(anchor, MovementZone::Normal, false)
+					? ((requiredGroundZone > 1)
+						? requiredGroundZone
+						: MapClass::Instance.GetMovementZoneType(anchor, MovementZone::Normal, false))
 					: -1;
 				targetCell = MapClass::Instance.NearByLocation(
 					anchor, speed, reqZone > 1 ? reqZone : -1, mZone, false, 1, 1, true, false, false, false, CellStruct::Empty, false, false);
 
-				if (targetCell == CellStruct::Empty)
+				if (targetCell == CellStruct::Empty && (isAir || pType->Naval || requiredGroundZone <= 1))
 				{
 					targetCell = MapClass::Instance.NearByLocation(
 						anchor, speed, -1, mZone, false, 1, 1, true, false, false, false, CellStruct::Empty, false, false);
@@ -1123,7 +1286,7 @@ namespace NeuralAIv2
 			}
 
 			if (targetCell == CellStruct::Empty || !MapClass::Instance.IsWithinUsableArea(targetCell, true))
-				targetCell = anchor;
+				targetCell = (!isAir && !pType->Naval && requiredGroundZone > 1 && homeSelf != CellStruct::Empty) ? homeSelf : anchor;
 
 			auto const pCell = MapClass::Instance.TryGetCellAt(targetCell);
 
@@ -1339,21 +1502,22 @@ namespace NeuralAIv2
 				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || pBld->Type->Wall)
 					continue;
 
+				const bool hasMajorSw = BuildingHasMajorSuperweapon(pBld);
 				const bool isKey = pBld->Type->ConstructionYard
 					|| pBld->Type->Refinery
 					|| pBld->Type->ResourceDestination
 					|| pBld->Type->PowerBonus > pBld->Type->PowerDrain
 					|| pBld->Type->Factory != AbstractType::None
-					|| pBld->Type->HasSuperWeapon()
+					|| hasMajorSw
 					|| pBld->Type->Radar
-					|| (pBld->Type->TechLevel >= 6 && pBld->Type->Cost >= 1500);
+					|| (pBld->Type->TechLevel >= 5 && pBld->Type->Cost >= 1500);
 
 				if (!isKey)
 					continue;
 
 				const int maxHp = std::max(1, pBld->Type->Strength);
 				const int hp = std::clamp(pBld->Health, 0, maxHp);
-				const int baseW = pBld->Type->HasSuperWeapon() ? 3500
+				const int baseW = hasMajorSw ? 3500
 					: (pBld->Type->ConstructionYard ? 3000 : std::max(600, pBld->Type->Cost));
 				val += static_cast<int32_t>((static_cast<int64_t>(baseW) * hp) / maxHp);
 			}
@@ -1370,7 +1534,7 @@ namespace NeuralAIv2
 
 			for (auto const pBld : pHouse->Buildings)
 			{
-				if (pBld && pBld->IsAlive && !pBld->InLimbo && pBld->Type && pBld->Type->HasSuperWeapon())
+				if (pBld && pBld->IsAlive && !pBld->InLimbo && BuildingHasMajorSuperweapon(pBld))
 					count++;
 			}
 
@@ -1798,6 +1962,9 @@ namespace NeuralAIv2
 				if (!pUnitType)
 					continue;
 
+				const int homeZone = MapClass::Instance.GetMovementZoneType(homeSelf, MovementZone::Normal, false);
+				const int reqGroundZone = (entry.AnchorZone <= 4u && homeZone > 1) ? homeZone : -1;
+
 				for (int i = 0; i < count; ++i)
 				{
 					CellStruct unitAnchor = anchor;
@@ -1808,8 +1975,8 @@ namespace NeuralAIv2
 						unitAnchor.Y = static_cast<short>(unitAnchor.Y + rng.Range(-2, 2));
 					}
 
-					if (FootClass* pFoot = SpawnFootAt(pOwner, pUnitType, unitAnchor, homeEnemy,
-						entry.VetLevel, entry.HealthPct, entry.Flags))
+					if (FootClass* pFoot = SpawnFootAt(pOwner, pUnitType, unitAnchor, homeSelf, homeEnemy,
+						reqGroundZone, entry.VetLevel, entry.HealthPct, entry.Flags))
 					{
 						spawnedCount++;
 
@@ -1834,7 +2001,7 @@ namespace NeuralAIv2
 			if (pTechno->WhatAmI() == AbstractType::Building && static_cast<const BuildingTypeClass*>(pType)->IsBaseDefense)
 				ScenarioState.InitialRoleBDefenses++;
 
-			if (pTechno->WhatAmI() == AbstractType::Aircraft)
+			if (IsScenarioAirUnit(pTechno))
 				ScenarioState.InitialRoleBAir++;
 
 			if (pType->Cloakable || (pTechno->WhatAmI() == AbstractType::Infantry
@@ -2020,9 +2187,9 @@ namespace NeuralAIv2
 		{
 			int aliveAir = 0;
 
-			for (auto const pAir : AircraftClass::Array)
+			for (auto const pFoot : FootClass::Array)
 			{
-				if (pAir && pAir->IsAlive && !pAir->InLimbo && pAir->Owner == pRoleB)
+				if (pFoot && pFoot->Owner == pRoleB && IsScenarioAirUnit(pFoot))
 					aliveAir++;
 			}
 
@@ -2392,6 +2559,33 @@ namespace NeuralAIv2
 		case 18: // Spy Infiltration & Spec-Ops Sabotage
 		case 19: // Air Strike & Backdoor Drop Offense
 		{
+			// On S17 (5400-frame drill), deterministically pre-charge granted major combat SWs to 1500 frames (~100s)
+			// once tech tree grants them, so both sides genuinely race to snipe AND fire SuperweaponStrikeZone (Prim 11)
+			if (ScenarioState.ScenarioId == 17u && frame >= 30 && !ScenarioState.SwPrecharged)
+			{
+				auto prechargeHouseSw = [](HouseClass* pHouse) noexcept
+				{
+					if (!pHouse)
+						return;
+
+					for (auto const pSuper : pHouse->Supers)
+					{
+						if (!pSuper || !pSuper->IsPresent || pSuper->IsReady || !pSuper->Type)
+							continue;
+
+						if (!IsMajorCombatSuperweaponIndex(pSuper->Type->ArrayIndex))
+							continue;
+
+						if (pSuper->GetRechargeTime() >= 1800 && pSuper->RechargeTimer.GetTimeLeft() > 1500)
+							pSuper->RechargeTimer.Start(1500);
+					}
+				};
+
+				prechargeHouseSw(pRoleA);
+				prechargeHouseSw(pRoleB);
+				ScenarioState.SwPrecharged = true;
+			}
+
 			const int32_t nwA = ComputeHouseNetWorthInt(pRoleA);
 			const int32_t nwB = ComputeHouseNetWorthInt(pRoleB);
 			const int64_t sum = std::max<int64_t>(1LL, static_cast<int64_t>(nwA) + static_cast<int64_t>(nwB));

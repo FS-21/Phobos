@@ -607,11 +607,13 @@ namespace NeuralAIv2
 					continue;
 				}
 
-				if (primitive == V2PrimitiveId::ScoutZone && pFoot->WhatAmI() == AbstractType::Infantry
-					&& static_cast<const InfantryClass*>(pFoot)->Type
-					&& static_cast<const InfantryClass*>(pFoot)->Type->Engineer)
+				if ((primitive == V2PrimitiveId::ScoutZone || primitive == V2PrimitiveId::AttackZone)
+					&& pFoot->WhatAmI() == AbstractType::Infantry)
 				{
-					continue;
+					auto const pInfType = static_cast<const InfantryClass*>(pFoot)->Type;
+
+					if (pInfType && (pInfType->Engineer || (pInfType->Infiltrate && pInfType->Agent)))
+						continue;
 				}
 
 				if (primitive == V2PrimitiveId::AirStrikeZone)
@@ -1910,6 +1912,14 @@ namespace NeuralAIv2
 					{
 						if (DispatchSpecOpsInfantryByCapability(pHouse, task, pInf, anchorCell, pSpecTarget, true))
 							continue;
+
+						// Unarmed Engineers/Spies heading to a still-shrouded neutral tech landmark must move safely (not AttackMove)
+						if (pInf->Type && (pInf->Type->Engineer || (pInf->Type->Infiltrate && pInf->Type->Agent)))
+						{
+							IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot,
+								pSpecTarget ? pSpecTarget->GetMapCoords() : anchorCell, true, false);
+							continue;
+						}
 					}
 
 					if (pSpecTarget)
@@ -2144,15 +2154,26 @@ namespace NeuralAIv2
 					continue;
 				}
 
-				if (task.Primitive == V2PrimitiveId::SpecOpsZone
-					&& (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard))
+				if (task.Primitive == V2PrimitiveId::SpecOpsZone)
 				{
 					if (auto* const pInf = abstract_cast<InfantryClass*>(pFoot))
 					{
-						BuildingClass* const pSpecTarget = FindSpecOpsBuildingInNode(pHouse, task.AnchorCell, task.Posture);
+						const bool isEnterSpecialist = pInf->Type
+							&& (pInf->Type->Engineer || (pInf->Type->Infiltrate && pInf->Type->Agent) || pInf->Type->VehicleThief);
+						const bool needsSpecDispatch = (pFoot->CurrentMission == Mission::Guard
+								|| pFoot->CurrentMission == Mission::Area_Guard)
+							|| (isEnterSpecialist && pFoot->CurrentMission != Mission::Enter);
 
-						if (DispatchSpecOpsInfantryByCapability(pHouse, task, pInf, task.AnchorCell, pSpecTarget, true))
-							continue;
+						if (needsSpecDispatch)
+						{
+							BuildingClass* pSpecTarget = FindSpecOpsBuildingInNode(pHouse, task.AnchorCell, task.Posture);
+
+							if (!pSpecTarget && pInf->Type && pInf->Type->Engineer)
+								pSpecTarget = FindSpecOpsBuildingInNode(pHouse, pInf->GetMapCoords(), static_cast<uint8_t>(V2Posture::Standard));
+
+							if (DispatchSpecOpsInfantryByCapability(pHouse, task, pInf, task.AnchorCell, pSpecTarget, true))
+								continue;
+						}
 					}
 				}
 
