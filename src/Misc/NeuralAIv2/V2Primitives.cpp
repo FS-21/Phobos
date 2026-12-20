@@ -570,7 +570,7 @@ namespace NeuralAIv2
 
 				auto const pType = pFoot->GetTechnoType();
 
-				if (!pType)
+				if (!pType || pFoot->SlaveOwner != nullptr || pType->Slaved)
 					continue;
 
 				const V2RoleId role = GetCachedRoleId(pType);
@@ -1273,7 +1273,7 @@ namespace NeuralAIv2
 
 			auto const pType = pFoot->GetTechnoType();
 
-			if (!pType)
+			if (!pType || pFoot->SlaveOwner != nullptr || pType->Slaved)
 				continue;
 
 			if (IsAmphibOrAirTransportTypeV2(pType))

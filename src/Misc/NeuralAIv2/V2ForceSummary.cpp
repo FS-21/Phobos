@@ -225,6 +225,10 @@ namespace NeuralAIv2
 			if (what == AbstractType::InfantryType)
 			{
 				const auto* pInf = static_cast<const InfantryTypeClass*>(pType);
+
+				if (pInf->Slaved)
+					return V2RoleId::HarvesterMCV;
+
 				const auto* pW0 = pInf->GetWeapon(0, false).WeaponType;
 				const auto* pW1 = pInf->GetWeapon(1, false).WeaponType;
 
@@ -590,7 +594,10 @@ namespace NeuralAIv2
 				continue;
 			}
 
-			// Mobile own unit / infantry / aircraft
+			// Mobile own unit / infantry / aircraft (skip enslaved miner workers controlled by their SlaveOwner)
+			if (pTech->SlaveOwner != nullptr || pType->Slaved)
+				continue;
+
 			const V2RoleId role = info.Role;
 			const size_t rIdx = static_cast<size_t>(role);
 			const V2CommitState state = ClassifyV2CommitState(pHouse, pTech);

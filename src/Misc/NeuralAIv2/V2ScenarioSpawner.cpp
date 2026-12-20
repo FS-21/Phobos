@@ -20,6 +20,7 @@
 #include <WeaponTypeClass.h>
 
 #include <Ext/House/Body.h>
+#include <Ext/Rules/Body.h>
 #include <Utilities/Debug.h>
 
 #include <algorithm>
@@ -355,13 +356,23 @@ namespace NeuralAIv2
 
 		bool IsBuildableForHouseScenario(HouseClass* pHouse, TechnoTypeClass* pType) noexcept
 		{
-			if (!pHouse || !pType || pType->Insignificant)
+			if (!pHouse || !pType || pType->Insignificant || pType->Slaved)
 				return false;
 
-			if (pType->WhatAmI() == AbstractType::BuildingType
-				&& static_cast<const BuildingTypeClass*>(pType)->InvisibleInGame)
+			if (auto const pRulesExt = RulesExt::Global())
 			{
-				return false;
+				auto const& ignored = pRulesExt->NeuralAI_IgnoreTypes;
+
+				if (std::find(ignored.begin(), ignored.end(), pType) != ignored.end())
+					return false;
+			}
+
+			if (pType->WhatAmI() == AbstractType::BuildingType)
+			{
+				auto const pBldType = static_cast<const BuildingTypeClass*>(pType);
+
+				if (pBldType->InvisibleInGame || HouseExt::IsDisabledFromShell(pHouse, pBldType))
+					return false;
 			}
 
 			if (pType->TechLevel < 0 || pType->TechLevel > std::max(10, pHouse->TechLevel))
@@ -808,7 +819,8 @@ namespace NeuralAIv2
 			}
 		}
 
-		bool CanPlaceBuildingFootprint(BuildingTypeClass* pBldType, HouseClass* pHouse, CellStruct topLeft) noexcept
+		bool CanPlaceBuildingFootprint(BuildingTypeClass* pBldType, HouseClass* pHouse, CellStruct topLeft,
+			bool requireMargin) noexcept
 		{
 			if (!pBldType || !pHouse)
 				return false;
@@ -846,6 +858,29 @@ namespace NeuralAIv2
 				}
 			}
 
+			if (requireMargin && !pBldType->Naval)
+			{
+				for (int dy = -1; dy <= h; ++dy)
+				{
+					for (int dx = -1; dx <= w; ++dx)
+					{
+						if (dx >= 0 && dx < w && dy >= 0 && dy < h)
+							continue;
+
+						const CellStruct mc {
+							static_cast<short>(topLeft.X + dx),
+							static_cast<short>(topLeft.Y + dy)
+						};
+
+						if (auto const pMargin = MapClass::Instance.TryGetCellAt(mc))
+						{
+							if (pMargin->GetBuilding())
+								return false;
+						}
+					}
+				}
+			}
+
 			auto const pOriginCell = MapClass::Instance.TryGetCellAt(topLeft);
 			const SpeedType speed = (pBldType->SpeedType != SpeedType::None)
 				? pBldType->SpeedType
@@ -857,6 +892,30 @@ namespace NeuralAIv2
 		{
 			if (pBldType->Naval)
 				anchor = FindNearestWaterCell(anchor);
+
+			// First pass keeps a 1-cell vehicle corridor around land buildings so MCVs/tanks never get boxed in
+			if (!pBldType->Naval)
+			{
+				for (int r = 0; r <= 18; ++r)
+				{
+					for (int dy = -r; dy <= r; ++dy)
+					{
+						for (int dx = -r; dx <= r; ++dx)
+						{
+							if (r > 0 && std::abs(dx) != r && std::abs(dy) != r)
+								continue;
+
+							const CellStruct cand {
+								static_cast<short>(anchor.X + dx),
+								static_cast<short>(anchor.Y + dy)
+							};
+
+							if (CanPlaceBuildingFootprint(pBldType, pHouse, cand, true))
+								return cand;
+						}
+					}
+				}
+			}
 
 			for (int r = 0; r <= 18; ++r)
 			{
@@ -872,7 +931,7 @@ namespace NeuralAIv2
 							static_cast<short>(anchor.Y + dy)
 						};
 
-						if (CanPlaceBuildingFootprint(pBldType, pHouse, cand))
+						if (CanPlaceBuildingFootprint(pBldType, pHouse, cand, false))
 							return cand;
 					}
 				}
@@ -948,8 +1007,56 @@ namespace NeuralAIv2
 			if (pType->Naval)
 				anchor = FindNearestWaterCell(anchor);
 
-			CellStruct targetCell = MapClass::Instance.NearByLocation(
-				anchor, speed, -1, mZone, false, 1, 1, true, false, false, false, CellStruct::Empty, false, false);
+			CellStruct targetCell = CellStruct::Empty;
+
+			// Place spawned MCVs on open perimeter ground (r=5..12) rather than trapped inside base buildings
+			if (!isAir && !pType->Naval && IsMcvUnitType(pType))
+			{
+				const int homeZone = MapClass::Instance.GetMovementZoneType(anchor, MovementZone::Normal, false);
+
+				for (int r = 5; r <= 12 && targetCell == CellStruct::Empty; ++r)
+				{
+					for (int dy = -r; dy <= r && targetCell == CellStruct::Empty; ++dy)
+					{
+						for (int dx = -r; dx <= r; ++dx)
+						{
+							if (std::abs(dx) != r && std::abs(dy) != r)
+								continue;
+
+							const CellStruct cand {
+								static_cast<short>(anchor.X + dx),
+								static_cast<short>(anchor.Y + dy)
+							};
+
+							if (!MapClass::Instance.IsWithinUsableArea(cand, true))
+								continue;
+
+							if (homeZone > 1
+								&& MapClass::Instance.GetMovementZoneType(cand, MovementZone::Normal, false) != homeZone)
+							{
+								continue;
+							}
+
+							auto const pCandCell = MapClass::Instance.TryGetCellAt(cand);
+
+							if (!pCandCell || pCandCell->GetBuilding() || pCandCell->GetContent()
+								|| !pCandCell->IsClearToMove(speed, true, true, -1, mZone, -1, true))
+							{
+								continue;
+							}
+
+							targetCell = cand;
+							break;
+						}
+					}
+				}
+			}
+
+			if (targetCell == CellStruct::Empty)
+			{
+				targetCell = MapClass::Instance.NearByLocation(
+					anchor, speed, -1, mZone, false, 1, 1, true, false, false, false, CellStruct::Empty, false, false);
+			}
 
 			if (targetCell == CellStruct::Empty || !MapClass::Instance.IsWithinUsableArea(targetCell, true))
 				targetCell = anchor;
