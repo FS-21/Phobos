@@ -887,9 +887,11 @@ namespace NeuralAIv2
 					}
 				}
 
+				const bool freshSpecOps = t.Primitive == V2PrimitiveId::SpecOpsZone
+					&& now >= t.CreatedFrame && (now - t.CreatedFrame) < 1200;
 				const bool protectedStrategicOp = !t.MemberUids.empty()
 					&& (hasInFlightFerryOrDeploy
-						|| t.Primitive == V2PrimitiveId::SpecOpsZone
+						|| freshSpecOps
 						|| ((t.Primitive == V2PrimitiveId::ExpandOrFortifyZone
 								|| t.Primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone)
 							&& (t.RoleMask & RoleBit(V2RoleId::HarvesterMCV)) != 0u));
@@ -1022,7 +1024,7 @@ namespace NeuralAIv2
 
 		std::vector<RecruitCandidate> RecruitUnitsForTask(HouseClass* pHouse, V2HouseRuntimeState& state,
 			const V2SpatialGraph& graph, V2PrimitiveId primitive, uint8_t targetNodeId, uint16_t roleMask, uint8_t forceFrac,
-			CellStruct targetCell, CellStruct homeCell, bool allowPreemptRoutine)
+			CellStruct targetCell, CellStruct homeCell, bool allowPreemptRoutine, int32_t ownTransportCapacity)
 		{
 			std::vector<RecruitCandidate> pool;
 
@@ -1391,6 +1393,38 @@ namespace NeuralAIv2
 
 			if (primitive == V2PrimitiveId::DefendOrInterceptZone && !defendHasThreat && keepCount > 10u)
 				keepCount = 10u;
+
+			if (primitive == V2PrimitiveId::HarassEcoZone && keepCount > 16u)
+				keepCount = 16u;
+
+			if (primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone)
+			{
+				// Never freeze 100+ troops in a beach ferry queue behind 1-2 transports: keep all deployers
+				// plus at most clamp(2x transport capacity, 12..24) combat/specialist assault troops.
+				const size_t maxAssaultTroops = static_cast<size_t>(std::clamp(ownTransportCapacity * 2, 12, 24));
+
+				if (keepCount > maxAssaultTroops)
+				{
+					std::vector<RecruitCandidate> kept;
+					kept.reserve(maxAssaultTroops + 2u);
+					size_t troopCount = 0u;
+
+					for (auto const& c : pool)
+					{
+						if (IsDeployerVehicle(c.Foot))
+						{
+							kept.push_back(c);
+						}
+						else if (troopCount < maxAssaultTroops)
+						{
+							kept.push_back(c);
+							++troopCount;
+						}
+					}
+
+					return kept;
+				}
+			}
 
 			// Anti-trickle cohesion floor: bring at least 2 units on Assault/NavalStrike when >= 2 eligible units exist
 			if ((primitive == V2PrimitiveId::AttackZone || primitive == V2PrimitiveId::NavalStrikeZone)
@@ -2576,31 +2610,94 @@ namespace NeuralAIv2
 		uint32_t activeRetreatNodeMask = 0u;
 		int activeQuietDefendCount = 0;
 		uint32_t activeDefendNodeMask = 0u;
+		std::array<uint8_t, MAX_SPATIAL_NODES> activeDefendCountByNode {};
+		int activeScoutCount = 0;
+		uint32_t activeScoutNodeMask = 0u;
+		int activeHarassCount = 0;
+		uint32_t activeHarassNodeMask = 0u;
+		int activeAmphibCount = 0;
+		uint32_t activeAmphibNodeMask = 0u;
+		int activeAirCount = 0;
+		uint32_t activeAirNodeMask = 0u;
+		int activeSpecOpsCount = 0;
+		uint32_t activeSpecOpsNodeMask = 0u;
+		int activeExpandCount = 0;
+		uint32_t activeExpandUnitsNodeMask = 0u;
 
 		if (pTaskState)
 		{
 			for (auto const& t : pTaskState->ActiveTasks)
 			{
+				if (t.Primitive == V2PrimitiveId::ExpandOrFortifyZone)
+				{
+					++activeExpandCount;
+
+					if (!t.MemberUids.empty() && t.TargetNodeId < MAX_SPATIAL_NODES)
+						activeExpandUnitsNodeMask |= (1u << t.TargetNodeId);
+
+					continue;
+				}
+
 				if (t.MemberUids.empty())
 					continue;
 
-				if (t.Primitive == V2PrimitiveId::RetreatAndRegroup)
+				const uint32_t nBit = t.TargetNodeId < MAX_SPATIAL_NODES ? (1u << t.TargetNodeId) : 0u;
+
+				switch (t.Primitive)
 				{
+				case V2PrimitiveId::RetreatAndRegroup:
 					++activeRetreatCount;
+					activeRetreatNodeMask |= nBit;
+					break;
+				case V2PrimitiveId::DefendOrInterceptZone:
+					activeDefendNodeMask |= nBit;
 
 					if (t.TargetNodeId < MAX_SPATIAL_NODES)
-						activeRetreatNodeMask |= (1u << t.TargetNodeId);
-				}
-				else if (t.Primitive == V2PrimitiveId::DefendOrInterceptZone)
-				{
-					if (t.TargetNodeId < MAX_SPATIAL_NODES)
-						activeDefendNodeMask |= (1u << t.TargetNodeId);
+						++activeDefendCountByNode[t.TargetNodeId];
 
 					if (!NodeHasActiveThreatV2(graph, t.TargetNodeId))
 						++activeQuietDefendCount;
+
+					break;
+				case V2PrimitiveId::ScoutZone:
+					++activeScoutCount;
+					activeScoutNodeMask |= nBit;
+					break;
+				case V2PrimitiveId::HarassEcoZone:
+					++activeHarassCount;
+					activeHarassNodeMask |= nBit;
+					break;
+				case V2PrimitiveId::AmphibiousOrAirborneAssaultZone:
+					++activeAmphibCount;
+					activeAmphibNodeMask |= nBit;
+					break;
+				case V2PrimitiveId::AirStrikeZone:
+					++activeAirCount;
+					activeAirNodeMask |= nBit;
+					break;
+				case V2PrimitiveId::SpecOpsZone:
+					++activeSpecOpsCount;
+					activeSpecOpsNodeMask |= nBit;
+					break;
+				default:
+					break;
 				}
 			}
 		}
+
+		bool anyKnownEnemyBuilding = false;
+
+		for (uint8_t n = 0u; n < nCount; ++n)
+		{
+			if (graph.NodeStats[n].EnemyBuildingCost > 0)
+			{
+				anyKnownEnemyBuilding = true;
+				break;
+			}
+		}
+
+		const int maxSimultaneousScouts = anyKnownEnemyBuilding ? 2 : 3;
+		const int maxSimultaneousExpands = hasEligibleMcv ? 3 : 2;
 
 		for (uint8_t n = 0u; n < nCount; ++n)
 		{
@@ -2628,7 +2725,7 @@ namespace NeuralAIv2
 					probeAttackNodes |= bit;
 			}
 
-			if (n > 0u)
+			if (n > 0u && activeHarassCount < 2 && (activeHarassNodeMask & bit) == 0u)
 			{
 				if (stats.EnemyEcoVal > 0 || stats.EnemyBuildingCost > 0 || (meta.AnchorFlags & AnchorEnemyBase) != 0u)
 					harassNodes |= bit;
@@ -2640,10 +2737,11 @@ namespace NeuralAIv2
 			const bool isUrgentThreat = IsUrgentOwnThreatNodeV2(graph, n);
 			const bool nodeHasThreat = isUrgentThreat || NodeHasActiveThreatV2(graph, n);
 
-			if (isUrgentThreat)
+			if (isUrgentThreat && activeDefendCountByNode[n] < 2u)
 				urgentDefendNodes |= bit;
 
 			if (nodeHasThreat
+				&& activeDefendCountByNode[n] < 2u
 				&& (isOwnNode || isUrgentThreat || (meta.AnchorFlags & AnchorEnemyBase) == 0u))
 			{
 				defendNodes |= bit;
@@ -2662,22 +2760,30 @@ namespace NeuralAIv2
 				retreatNodes |= bit;
 			}
 
-			if (n > 0u && (stats.IntelStalenessQ10 >= 256 || stats.VisionStateQ10 < 1024
-				|| (meta.AnchorFlags & AnchorUnscoutedSt) != 0u))
+			if (n > 0u && activeScoutCount < maxSimultaneousScouts && (activeScoutNodeMask & bit) == 0u
+				&& (stats.IntelStalenessQ10 >= 256 || stats.VisionStateQ10 < 1024
+					|| (meta.AnchorFlags & AnchorUnscoutedSt) != 0u))
 			{
 				scoutNodes |= bit;
 			}
 
-			if (n > 0u && (waterCross || (hasAmphibOrAirTransport && (hasEnemy || !groundReach))))
+			if (n > 0u && activeAmphibCount < 2 && (activeAmphibNodeMask & bit) == 0u
+				&& (waterCross || (hasAmphibOrAirTransport && (hasEnemy || !groundReach))))
+			{
 				assaultNodes |= bit;
+			}
 
-			if (hasEnemy || stats.OwnUnderAttackUrgency > 0)
+			if (activeAirCount < 2 && (activeAirNodeMask & bit) == 0u
+				&& (hasEnemy || stats.OwnUnderAttackUrgency > 0))
+			{
 				airNodes |= bit;
+			}
 
 			if (meta.WaterZone > 0 || (meta.AnchorFlags & AnchorNavalOrIsland) != 0u || stats.EnemyNavalVal > 0)
 				navalNodes |= bit;
 
-			if (n > 0u && (groundReach || hasInfantryWaterTransport))
+			if (n > 0u && activeSpecOpsCount < 2 && (activeSpecOpsNodeMask & bit) == 0u
+				&& (groundReach || hasInfantryWaterTransport))
 			{
 				const bool hasTechOrBld = stats.NeutralTechScore > 0
 					|| (meta.AnchorFlags & AnchorTechBuilding) != 0u
@@ -2693,27 +2799,11 @@ namespace NeuralAIv2
 						&& (hasTechOrBld || stats.EnemyGroundArmyVal > 0));
 
 				if (specMatch)
-				{
-					bool alreadyActiveSpecOps = false;
-
-					if (pTaskState)
-					{
-						for (auto const& t : pTaskState->ActiveTasks)
-						{
-							if (t.Primitive == V2PrimitiveId::SpecOpsZone && t.TargetNodeId == n && !t.MemberUids.empty())
-							{
-								alreadyActiveSpecOps = true;
-								break;
-							}
-						}
-					}
-
-					if (!alreadyActiveSpecOps)
-						specOpsNodes |= bit;
-				}
+					specOpsNodes |= bit;
 			}
 
-			if (stats.OwnBuildingCost > 0 || (meta.AnchorFlags & (AnchorOreField | AnchorNavalOrIsland | AnchorFrontline)) != 0u)
+			if (activeExpandCount < maxSimultaneousExpands
+				&& (stats.OwnBuildingCost > 0 || (meta.AnchorFlags & (AnchorOreField | AnchorNavalOrIsland | AnchorFrontline)) != 0u))
 			{
 				const bool canReachExpand = groundReach || stats.OwnBuildingCost > 0
 					|| (hasEligibleMcv && hasMcvWaterTransport
@@ -2723,19 +2813,7 @@ namespace NeuralAIv2
 				{
 					V2BuildDirectiveKind existingDirKind = V2BuildDirectiveKind::None;
 					const bool alreadyHasDir = HasActiveBuildDirectiveForNode(pHouse, n, existingDirKind);
-					bool alreadyExpandingWithUnits = false;
-
-					if (pTaskState)
-					{
-						for (auto const& t : pTaskState->ActiveTasks)
-						{
-							if (t.Primitive == V2PrimitiveId::ExpandOrFortifyZone && t.TargetNodeId == n && !t.MemberUids.empty())
-							{
-								alreadyExpandingWithUnits = true;
-								break;
-							}
-						}
-					}
+					const bool alreadyExpandingWithUnits = (activeExpandUnitsNodeMask & bit) != 0u;
 
 					if ((!alreadyHasDir && !alreadyExpandingWithUnits) || (hasEligibleMcv && !alreadyExpandingWithUnits))
 						expandNodes |= bit;
@@ -2754,8 +2832,8 @@ namespace NeuralAIv2
 		if (harassNodes == 0u)
 			harassNodes = probeHarassNodes;
 
-		if (scoutNodes == 0u)
-			scoutNodes = nonHomeNodesMask;
+		if (scoutNodes == 0u && activeScoutCount < maxSimultaneousScouts)
+			scoutNodes = nonHomeNodesMask & ~activeScoutNodeMask;
 
 		if (hasGround && attackNodes != 0u)
 		{
@@ -2904,7 +2982,6 @@ namespace NeuralAIv2
 	uint16_t ExecuteTacticalAction(HouseClass* pHouse, const V2SpatialGraph& graph,
 		const V2OwnForceSummary& force, V2TacticalAction& inOutAction) noexcept
 	{
-		(void)force;
 		inOutAction.IssuedTaskId = V2TaskNone;
 		const auto primitive = static_cast<V2PrimitiveId>(inOutAction.PrimitiveId);
 
@@ -2918,6 +2995,25 @@ namespace NeuralAIv2
 
 		if (PrimitiveRequiresUnits(primitive) && inOutAction.RoleMask == 0u)
 			return V2TaskNone;
+
+		// Prevent fragmenting AttackZone/NavalStrikeZone into duplicate identical-role micro-tasks on the same node
+		if (primitive == V2PrimitiveId::AttackZone || primitive == V2PrimitiveId::NavalStrikeZone)
+		{
+			const int32_t nowFrame = Unsorted::CurrentFrame;
+
+			for (auto const& existing : pState->ActiveTasks)
+			{
+				if (existing.Primitive == primitive
+					&& existing.TargetNodeId == inOutAction.TargetNodeId
+					&& existing.RoleMask == inOutAction.RoleMask
+					&& existing.MemberUids.size() >= 4u
+					&& nowFrame >= existing.CreatedFrame
+					&& (nowFrame - existing.CreatedFrame) < 300)
+				{
+					return V2TaskNone;
+				}
+			}
+		}
 
 		const CellStruct anchorCell = SafeNodeCell(graph, inOutAction.TargetNodeId);
 
@@ -2935,7 +3031,7 @@ namespace NeuralAIv2
 		if (inOutAction.RoleMask != 0u)
 		{
 			recruits = RecruitUnitsForTask(pHouse, *pState, graph, primitive, inOutAction.TargetNodeId, inOutAction.RoleMask,
-				inOutAction.ForceFrac, anchorCell, homeCell, allowPreempt);
+				inOutAction.ForceFrac, anchorCell, homeCell, allowPreempt, force.OwnTransportCapacity);
 		}
 
 		if (PrimitiveRequiresUnits(primitive) && recruits.empty())

@@ -236,6 +236,48 @@ namespace NeuralAIv2
 			return pInf && ((pInf->Infiltrate && pInf->Agent) || pInf->VehicleThief);
 		}
 
+		bool IsIvanBombInfantryV2(const InfantryTypeClass* pInf) noexcept
+		{
+			if (!pInf)
+				return false;
+
+			auto const* const pWep = pInf->GetWeapon(0, false).WeaponType;
+			return pWep && pWep->Warhead && pWep->Warhead->IvanBomb;
+		}
+
+		bool IsMindControlOrChaosInfantryV2(const InfantryTypeClass* pInf) noexcept
+		{
+			if (!pInf)
+				return false;
+
+			auto const* const pWep = pInf->GetWeapon(0, false).WeaponType;
+			return pWep && pWep->Warhead && (pWep->Warhead->MindControl || pWep->Warhead->Psychedelic);
+		}
+
+		bool IsHealerInfantryV2(const InfantryTypeClass* pInf) noexcept
+		{
+			if (!pInf || pInf->Engineer)
+				return false;
+
+			bool hasHeal = false;
+
+			for (int i = 0; i < 2; ++i)
+			{
+				auto const* const pWep = pInf->GetWeapon(i, false).WeaponType;
+
+				if (!pWep)
+					continue;
+
+				if (pWep->Damage > 0)
+					return false;
+
+				if (pWep->Damage < 0)
+					hasHeal = true;
+			}
+
+			return hasHeal;
+		}
+
 		bool IsTransportUnitV2(const UnitTypeClass* pUnit) noexcept
 		{
 			if (!pUnit || pUnit->Harvester || pUnit->ResourceGatherer || pUnit->Weeder
@@ -316,7 +358,7 @@ namespace NeuralAIv2
 				return false;
 
 			auto const* const pWep = pUnit->GetWeapon(0, false).WeaponType;
-			return pWep && pWep->Warhead && pWep->Warhead->MindControl;
+			return pWep && pWep->Warhead && (pWep->Warhead->MindControl || pWep->Warhead->Psychedelic);
 		}
 
 		uint32_t CandidateFactionBucketV2(const V2CandEntry& e) noexcept
@@ -748,6 +790,9 @@ namespace NeuralAIv2
 		int ownedSuicideInf = 0;
 		int ownedEngineers = 0;
 		int ownedSpies = 0;
+		int ownedIvanInf = 0;
+		int ownedMindControlInf = 0;
+		int ownedHealerInf = 0;
 		int ownedAAOnlyInf = 0;
 		int ownedCombatInf = 0;
 
@@ -764,6 +809,12 @@ namespace NeuralAIv2
 				ownedEngineers++;
 			else if (IsSpyInfantryV2(pInf->Type))
 				ownedSpies++;
+			else if (IsIvanBombInfantryV2(pInf->Type))
+				ownedIvanInf++;
+			else if (IsHealerInfantryV2(pInf->Type))
+				ownedHealerInf++;
+			else if (IsMindControlOrChaosInfantryV2(pInf->Type))
+				ownedMindControlInf++;
 			else
 			{
 				ownedCombatInf++;
@@ -1401,6 +1452,15 @@ namespace NeuralAIv2
 							continue;
 
 						if (IsSpyInfantryV2(pInf) && ownedSpies >= 2)
+							continue;
+
+						if (IsIvanBombInfantryV2(pInf) && ownedIvanInf >= (ownedCombatInf >= 12 ? 3 : 2))
+							continue;
+
+						if (IsHealerInfantryV2(pInf) && ownedHealerInf >= std::clamp(ownedCombatInf / 6, 1, 3))
+							continue;
+
+						if (IsMindControlOrChaosInfantryV2(pInf) && ownedMindControlInf >= std::max(3, ownedCombatInf / 5))
 							continue;
 
 						if (!enemyAirPresent && IsAAOnlyTechnoTypeV2(pInf) && ownedAAOnlyInf >= 2)
