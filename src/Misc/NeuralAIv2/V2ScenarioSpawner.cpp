@@ -119,6 +119,14 @@ namespace NeuralAIv2
 			int32_t InitialRoleAKeyInfra { 0 };
 			int32_t InitialRoleBKeyInfra { 0 };
 			int32_t InitialRoleANetWorth { 0 };
+			int32_t RoleBDefensesDestroyed { 0 };
+			int32_t RoleBAirDestroyed { 0 };
+			int32_t RoleACoastalInfraDestroyed { 0 };
+			int32_t RoleBCoastalInfraDestroyed { 0 };
+			int32_t RoleAKeyInfraDestroyed { 0 };
+			int32_t RoleBKeyInfraDestroyed { 0 };
+			int32_t PeakBeachheadValA { 0 };
+			int32_t RoleBIslandLostVal { 0 };
 			int32_t HomeGroundZoneA { -1 };
 			int32_t HomeGroundZoneB { -1 };
 			CellStruct HomeCellA { CellStruct::Empty };
@@ -147,6 +155,14 @@ namespace NeuralAIv2
 				this->InitialRoleAKeyInfra = 0;
 				this->InitialRoleBKeyInfra = 0;
 				this->InitialRoleANetWorth = 0;
+				this->RoleBDefensesDestroyed = 0;
+				this->RoleBAirDestroyed = 0;
+				this->RoleACoastalInfraDestroyed = 0;
+				this->RoleBCoastalInfraDestroyed = 0;
+				this->RoleAKeyInfraDestroyed = 0;
+				this->RoleBKeyInfraDestroyed = 0;
+				this->PeakBeachheadValA = 0;
+				this->RoleBIslandLostVal = 0;
 				this->HomeGroundZoneA = -1;
 				this->HomeGroundZoneB = -1;
 				this->HomeCellA = CellStruct::Empty;
@@ -807,20 +823,23 @@ namespace NeuralAIv2
 			return matches[static_cast<size_t>(pickIdx)];
 		}
 
+		bool IsScenarioAirType(AbstractType what, const TechnoTypeClass* pType) noexcept
+		{
+			if (what == AbstractType::Aircraft)
+				return true;
+
+			if (!pType || what == AbstractType::Building)
+				return false;
+
+			return pType->JumpJet || pType->ConsideredAircraft || pType->MovementZone == MovementZone::Fly;
+		}
+
 		bool IsScenarioAirUnit(const TechnoClass* pTechno) noexcept
 		{
 			if (!pTechno || !pTechno->IsAlive || pTechno->InLimbo)
 				return false;
 
-			if (pTechno->WhatAmI() == AbstractType::Aircraft)
-				return true;
-
-			auto const pType = pTechno->GetTechnoType();
-
-			if (!pType || pTechno->WhatAmI() == AbstractType::Building)
-				return false;
-
-			return pType->JumpJet || pType->ConsideredAircraft || pType->MovementZone == MovementZone::Fly;
+			return IsScenarioAirType(pTechno->WhatAmI(), pTechno->GetTechnoType());
 		}
 
 		bool IsMajorCombatSuperweaponIndex(int swIdx) noexcept
@@ -1763,6 +1782,20 @@ namespace NeuralAIv2
 			return count;
 		}
 
+		int32_t GetCoastalInfraWeight(const BuildingClass* pBld) noexcept
+		{
+			if (!pBld || !pBld->Type)
+				return 0;
+
+			const bool isShipyard = pBld->Type->Factory == AbstractType::UnitType && pBld->Type->Naval;
+			const bool isRef = pBld->Type->Refinery || pBld->Type->ResourceDestination;
+
+			if (!isShipyard && !isRef)
+				return 0;
+
+			return isShipyard ? 2000 : 1200;
+		}
+
 		int32_t CountHouseCoastalInfraValue(const HouseClass* pHouse) noexcept
 		{
 			if (!pHouse)
@@ -1775,15 +1808,13 @@ namespace NeuralAIv2
 				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type)
 					continue;
 
-				const bool isShipyard = pBld->Type->Factory == AbstractType::UnitType && pBld->Type->Naval;
-				const bool isRef = pBld->Type->Refinery || pBld->Type->ResourceDestination;
+				const int32_t weight = GetCoastalInfraWeight(pBld);
 
-				if (!isShipyard && !isRef)
+				if (weight <= 0)
 					continue;
 
 				const int maxHp = std::max(1, pBld->Type->Strength);
 				const int hp = std::clamp(pBld->Health, 0, maxHp);
-				const int weight = isShipyard ? 2000 : 1200;
 				val += static_cast<int32_t>((static_cast<int64_t>(weight) * hp) / maxHp);
 			}
 
@@ -1817,6 +1848,28 @@ namespace NeuralAIv2
 				+ std::abs(static_cast<int>(a.Y) - static_cast<int>(b.Y));
 		}
 
+		int32_t GetKeyInfraWeight(const BuildingClass* pBld) noexcept
+		{
+			if (!pBld || !pBld->Type || pBld->Type->Wall)
+				return 0;
+
+			const bool hasMajorSw = BuildingHasMajorSuperweapon(pBld);
+			const bool isKey = pBld->Type->ConstructionYard
+				|| pBld->Type->Refinery
+				|| pBld->Type->ResourceDestination
+				|| pBld->Type->PowerBonus > pBld->Type->PowerDrain
+				|| pBld->Type->Factory != AbstractType::None
+				|| hasMajorSw
+				|| pBld->Type->Radar
+				|| (pBld->Type->TechLevel >= 5 && pBld->Type->Cost >= 1500);
+
+			if (!isKey)
+				return 0;
+
+			return hasMajorSw ? 3500
+				: (pBld->Type->ConstructionYard ? 3000 : std::max(600, pBld->Type->Cost));
+		}
+
 		int32_t CountHouseKeyInfraValue(const HouseClass* pHouse) noexcept
 		{
 			if (!pHouse)
@@ -1829,23 +1882,13 @@ namespace NeuralAIv2
 				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || pBld->Type->Wall)
 					continue;
 
-				const bool hasMajorSw = BuildingHasMajorSuperweapon(pBld);
-				const bool isKey = pBld->Type->ConstructionYard
-					|| pBld->Type->Refinery
-					|| pBld->Type->ResourceDestination
-					|| pBld->Type->PowerBonus > pBld->Type->PowerDrain
-					|| pBld->Type->Factory != AbstractType::None
-					|| hasMajorSw
-					|| pBld->Type->Radar
-					|| (pBld->Type->TechLevel >= 5 && pBld->Type->Cost >= 1500);
+				const int32_t baseW = GetKeyInfraWeight(pBld);
 
-				if (!isKey)
+				if (baseW <= 0)
 					continue;
 
 				const int maxHp = std::max(1, pBld->Type->Strength);
 				const int hp = std::clamp(pBld->Health, 0, maxHp);
-				const int baseW = hasMajorSw ? 3500
-					: (pBld->Type->ConstructionYard ? 3000 : std::max(600, pBld->Type->Cost));
 				val += static_cast<int32_t>((static_cast<int64_t>(baseW) * hp) / maxHp);
 			}
 
@@ -2380,6 +2423,78 @@ namespace NeuralAIv2
 		return true;
 	}
 
+	void NotifyScenarioTechnoDestroyed(TechnoClass* pVictim) noexcept
+	{
+		if (!ScenarioState.Active || !pVictim || !pVictim->Owner)
+			return;
+
+		const int ownerIdx = pVictim->Owner->ArrayIndex;
+
+		if (ownerIdx != ScenarioState.RoleAHouseIdx && ownerIdx != ScenarioState.RoleBHouseIdx)
+			return;
+
+		auto const pType = pVictim->GetTechnoType();
+
+		if (!pType)
+			return;
+
+		const bool isRoleB = (ownerIdx == ScenarioState.RoleBHouseIdx);
+
+		if (pVictim->WhatAmI() == AbstractType::Building)
+		{
+			auto const pBld = static_cast<const BuildingClass*>(pVictim);
+
+			if (isRoleB && pBld->Type && pBld->Type->IsBaseDefense)
+				ScenarioState.RoleBDefensesDestroyed++;
+
+			const int32_t coastalW = GetCoastalInfraWeight(pBld);
+
+			if (coastalW > 0)
+			{
+				if (isRoleB)
+					ScenarioState.RoleBCoastalInfraDestroyed += coastalW;
+				else
+					ScenarioState.RoleACoastalInfraDestroyed += coastalW;
+			}
+
+			const int32_t keyW = GetKeyInfraWeight(pBld);
+
+			if (keyW > 0)
+			{
+				if (isRoleB)
+					ScenarioState.RoleBKeyInfraDestroyed += keyW;
+				else
+					ScenarioState.RoleAKeyInfraDestroyed += keyW;
+			}
+
+			if (ScenarioState.ScenarioId == 5u && isRoleB && pBld->Type
+				&& !pBld->Type->Naval && !pBld->Type->Wall
+				&& ScenarioState.HomeGroundZoneB > 1
+				&& ScenarioState.HomeGroundZoneB != ScenarioState.HomeGroundZoneA)
+			{
+				const int z = MapClass::Instance.GetMovementZoneType(pBld->GetMapCoords(), MovementZone::Normal, false);
+
+				if (z == ScenarioState.HomeGroundZoneB)
+					ScenarioState.RoleBIslandLostVal += std::max(300, pBld->Type->Cost);
+			}
+		}
+		else
+		{
+			if (isRoleB && IsScenarioAirType(pVictim->WhatAmI(), pType))
+				ScenarioState.RoleBAirDestroyed++;
+
+			if (ScenarioState.ScenarioId == 5u && isRoleB && !pType->Naval
+				&& ScenarioState.HomeGroundZoneB > 1
+				&& ScenarioState.HomeGroundZoneB != ScenarioState.HomeGroundZoneA)
+			{
+				const int z = MapClass::Instance.GetMovementZoneType(pVictim->GetMapCoords(), MovementZone::Normal, false);
+
+				if (z == ScenarioState.HomeGroundZoneB)
+					ScenarioState.RoleBIslandLostVal += std::max(100, pType->Cost);
+			}
+		}
+	}
+
 	bool IsScenarioActive() noexcept
 	{
 		return ScenarioState.Active;
@@ -2517,13 +2632,25 @@ namespace NeuralAIv2
 					aliveDef++;
 			}
 
+			const int32_t nwA = ComputeHouseNetWorthInt(pRoleA);
+			const int32_t nwB = ComputeHouseNetWorthInt(pRoleB);
+			const int64_t nwSum = std::max<int64_t>(1LL, static_cast<int64_t>(nwA) + static_cast<int64_t>(nwB));
+			const int32_t nwShareA = std::clamp<int32_t>(
+				static_cast<int32_t>((static_cast<int64_t>(nwA) * 65536LL) / nwSum), 0, 65536);
+
 			const int initDef = std::max(1, ScenarioState.InitialRoleBDefenses);
-			const int destroyedDef = std::max(0, initDef - aliveDef);
-			objA = static_cast<int32_t>((destroyedDef * 65536) / initDef);
+			const int destroyedDef = std::max(ScenarioState.RoleBDefensesDestroyed, std::max(0, initDef - aliveDef));
+			const int32_t defKillQ16 = std::clamp<int32_t>(
+				static_cast<int32_t>((static_cast<int64_t>(destroyedDef) * 65536LL) / initDef), 0, 65536);
+			objA = std::clamp<int32_t>((defKillQ16 * 75 + nwShareA * 25) / 100, 0, 65536);
 			objB = 65536 - objA;
 
 			if (earlyWinAllowed && destroyedDef * 4 >= initDef * 3 && pRoleB->NumWarFactories == 0)
+			{
 				earlyWinnerIdx = idxA;
+				objA = 65536;
+				objB = 0;
+			}
 
 			break;
 		}
@@ -2538,16 +2665,27 @@ namespace NeuralAIv2
 					aliveAir++;
 			}
 
+			const int32_t nwA = ComputeHouseNetWorthInt(pRoleA);
+			const int32_t nwB = ComputeHouseNetWorthInt(pRoleB);
+			const int64_t nwSum = std::max<int64_t>(1LL, static_cast<int64_t>(nwA) + static_cast<int64_t>(nwB));
+			const int32_t nwShareA = std::clamp<int32_t>(
+				static_cast<int32_t>((static_cast<int64_t>(nwA) * 65536LL) / nwSum), 0, 65536);
+
 			const int initAir = std::max(1, ScenarioState.InitialRoleBAir);
-			const int killedAir = std::max(0, initAir - aliveAir);
-			objA = static_cast<int32_t>((killedAir * 65536) / initAir);
+			const int killedAir = std::max(ScenarioState.RoleBAirDestroyed, std::max(0, initAir - aliveAir));
+			const int32_t airKillQ16 = std::clamp<int32_t>(
+				static_cast<int32_t>((static_cast<int64_t>(killedAir) * 65536LL) / initAir), 0, 65536);
+			objA = std::clamp<int32_t>((airKillQ16 * 75 + nwShareA * 25) / 100, 0, 65536);
 			objB = 65536 - objA;
 
 			if (earlyWinAllowed && frame >= 600 && killedAir * 10 >= initAir * 7
 				&& CountHouseRefineries(pRoleA) > 0 && pRoleA->NumWarFactories > 0)
 			{
 				earlyWinnerIdx = idxA;
+				objA = 65536;
+				objB = 0;
 			}
+
 			break;
 		}
 
@@ -2590,9 +2728,13 @@ namespace NeuralAIv2
 				}
 			}
 
-			// Full beachhead progress at >= 6000 credits of forces/structures landed on the enemy island
+			ScenarioState.PeakBeachheadValA = std::max(ScenarioState.PeakBeachheadValA, beachheadValA);
+
+			// Full beachhead progress at >= 6000 credits combining active/peak landed forces and enemy island losses
+			const int64_t effLandingVal = std::max<int64_t>(beachheadValA, static_cast<int64_t>(ScenarioState.PeakBeachheadValA) / 2LL)
+				+ static_cast<int64_t>(ScenarioState.RoleBIslandLostVal);
 			const int32_t beachQ16 = std::clamp<int32_t>(
-				static_cast<int32_t>((static_cast<int64_t>(beachheadValA) * 65536LL) / 6000LL), 0, 65536);
+				static_cast<int32_t>((effLandingVal * 65536LL) / 6000LL), 0, 65536);
 			objA = std::clamp<int32_t>((nwShareA * 45 + beachQ16 * 55) / 100, 0, 65536);
 			objB = 65536 - objA;
 
@@ -2716,12 +2858,16 @@ namespace NeuralAIv2
 
 			const int32_t infraA = CountHouseCoastalInfraValue(pRoleA);
 			const int32_t infraB = CountHouseCoastalInfraValue(pRoleB);
+			const int32_t lostCoastalB = std::max(ScenarioState.RoleBCoastalInfraDestroyed,
+				std::max(0, ScenarioState.InitialRoleBCoastalInfra - infraB));
+			const int32_t lostCoastalA = std::max(ScenarioState.RoleACoastalInfraDestroyed,
+				std::max(0, ScenarioState.InitialRoleACoastalInfra - infraA));
 			const int32_t dmgOnB = std::clamp<int32_t>(
-				static_cast<int32_t>((static_cast<int64_t>(std::max(0, ScenarioState.InitialRoleBCoastalInfra - infraB)) * 65536LL)
+				static_cast<int32_t>((static_cast<int64_t>(lostCoastalB) * 65536LL)
 					/ std::max<int32_t>(1, ScenarioState.InitialRoleBCoastalInfra)),
 				0, 65536);
 			const int32_t dmgOnA = std::clamp<int32_t>(
-				static_cast<int32_t>((static_cast<int64_t>(std::max(0, ScenarioState.InitialRoleACoastalInfra - infraA)) * 65536LL)
+				static_cast<int32_t>((static_cast<int64_t>(lostCoastalA) * 65536LL)
 					/ std::max<int32_t>(1, ScenarioState.InitialRoleACoastalInfra)),
 				0, 65536);
 			const int32_t siegeShareA = std::clamp<int32_t>(32768 + (dmgOnB - dmgOnA) / 2, 0, 65536);
@@ -2938,12 +3084,16 @@ namespace NeuralAIv2
 
 			const int32_t keyA = CountHouseKeyInfraValue(pRoleA);
 			const int32_t keyB = CountHouseKeyInfraValue(pRoleB);
+			const int32_t lostKeyB = std::max(ScenarioState.RoleBKeyInfraDestroyed,
+				std::max(0, ScenarioState.InitialRoleBKeyInfra - keyB));
+			const int32_t lostKeyA = std::max(ScenarioState.RoleAKeyInfraDestroyed,
+				std::max(0, ScenarioState.InitialRoleAKeyInfra - keyA));
 			const int32_t dmgOnB = std::clamp<int32_t>(
-				static_cast<int32_t>((static_cast<int64_t>(std::max(0, ScenarioState.InitialRoleBKeyInfra - keyB)) * 65536LL)
+				static_cast<int32_t>((static_cast<int64_t>(lostKeyB) * 65536LL)
 					/ std::max<int32_t>(1, ScenarioState.InitialRoleBKeyInfra)),
 				0, 65536);
 			const int32_t dmgOnA = std::clamp<int32_t>(
-				static_cast<int32_t>((static_cast<int64_t>(std::max(0, ScenarioState.InitialRoleAKeyInfra - keyA)) * 65536LL)
+				static_cast<int32_t>((static_cast<int64_t>(lostKeyA) * 65536LL)
 					/ std::max<int32_t>(1, ScenarioState.InitialRoleAKeyInfra)),
 				0, 65536);
 			int32_t infraShareA = std::clamp<int32_t>(32768 + (dmgOnB - dmgOnA) / 2, 0, 65536);
