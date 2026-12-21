@@ -1300,18 +1300,24 @@ namespace NeuralAIv2
 					}
 				}
 
-				if (preferKeyBuilding && isBuilding)
+				if (isBuilding)
 				{
 					auto const pBT = static_cast<const BuildingTypeClass*>(pType);
 
-					if (pBT->ConstructionYard)
-						score += 6000;
-					else if (pBT->SuperWeapon != -1)
-						score += 5500;
-					else if (pBT->Factory != AbstractType::None)
-						score += 3500;
-					else if (pBT->PowerBonus > pBT->PowerDrain)
-						score += 2000;
+					if (pBT->ToProtect)
+						score += 8000;
+
+					if (preferKeyBuilding)
+					{
+						if (pBT->ConstructionYard)
+							score += 6000;
+						else if (pBT->SuperWeapon != -1)
+							score += 5500;
+						else if (pBT->Factory != AbstractType::None)
+							score += 3500;
+						else if (pBT->PowerBonus > pBT->PowerDrain)
+							score += 2000;
+					}
 				}
 
 				const int dist = ManhattanDist(cell, anchorCell);
@@ -1392,7 +1398,9 @@ namespace NeuralAIv2
 
 					score = pBld->Type->Cost > 0 ? pBld->Type->Cost : 600;
 
-					if (pBld->Type->SuperWeapon != -1)
+					if (pBld->Type->ToProtect)
+						score += 6000;
+					else if (pBld->Type->SuperWeapon != -1)
 						score += 5000;
 					else if (pBld->Type->ConstructionYard)
 						score += 4500;
@@ -2506,6 +2514,51 @@ namespace NeuralAIv2
 		}
 		case V2PrimitiveId::RetreatAndRegroup:
 		{
+			auto findRepairStation = [&](FootClass* pFoot) -> BuildingClass*
+			{
+				if (!pFoot || !HealthBelowPercent(pFoot, 70))
+					return nullptr;
+
+				const bool isUnit = pFoot->WhatAmI() == AbstractType::Unit;
+				const bool isInf = pFoot->WhatAmI() == AbstractType::Infantry;
+
+				if (!isUnit && !isInf)
+					return nullptr;
+
+				const int footZone = MapClass::Instance.GetMovementZoneType(pFoot->GetMapCoords(), MovementZone::Normal, pFoot->OnBridge);
+				BuildingClass* pBest = nullptr;
+				int bestDist = INT32_MAX;
+
+				for (auto const pBld : pHouse->Buildings)
+				{
+					if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type)
+						continue;
+
+					const bool matches = isUnit
+						? (pBld->Type->UnitRepair && !pBld->Type->Naval && !pBld->HasAnyLink())
+						: pBld->Type->Hospital;
+
+					if (!matches)
+						continue;
+
+					const CellStruct bc = pBld->GetMapCoords();
+					const int bldZone = MapClass::Instance.GetMovementZoneType(bc, MovementZone::Normal, false);
+
+					if (footZone > 1 && bldZone > 1 && footZone != bldZone)
+						continue;
+
+					const int d = ManhattanDist(pFoot->GetMapCoords(), bc);
+
+					if (d < bestDist || (d == bestDist && pBest && pBld->UniqueID < pBest->UniqueID))
+					{
+						bestDist = d;
+						pBest = pBld;
+					}
+				}
+
+				return pBest;
+			};
+
 			for (auto const& r : recruits)
 			{
 				if (auto* const pAir = abstract_cast<AircraftClass*>(r.Foot))
@@ -2518,6 +2571,15 @@ namespace NeuralAIv2
 
 				r.Foot->ClearMegaMissionData();
 				r.Foot->SetTarget(nullptr);
+
+				if (BuildingClass* const pRepairBld = findRepairStation(r.Foot))
+				{
+					V2SyncArchiveTarget(r.Foot, pRepairBld->GetMapCoords());
+
+					if (NeuralAIv1Muscles::OrderFootToEnter(r.Foot, pRepairBld))
+						continue;
+				}
+
 				V2SyncArchiveTarget(r.Foot, anchorCell);
 
 				if (CellClass* const pCell = MapClass::Instance.TryGetCellAt(anchorCell))
