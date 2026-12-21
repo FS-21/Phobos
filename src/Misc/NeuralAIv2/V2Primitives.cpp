@@ -3766,7 +3766,51 @@ namespace NeuralAIv2
 			if (task.State == V2TaskState::Completed || task.State == V2TaskState::Aborted)
 				continue;
 
-			if (task.TargetNodeId < graph.NodeCount)
+			// Never teleport task.AnchorCell when V2SpatialGraph re-indexes dynamic node slots:
+			// keep the task's geographic AnchorCell/TargetGroundZone intact and re-bind TargetNodeId
+			// to whichever current graph node sits nearest to task.AnchorCell.
+			if (task.AnchorCell != CellStruct::Empty && graph.NodeCount > 0u)
+			{
+				const bool curNodeValid = task.TargetNodeId < graph.NodeCount;
+				const CellStruct curNodeCell = curNodeValid ? SafeNodeCell(graph, task.TargetNodeId) : CellStruct::Empty;
+				const int curNodeZone = curNodeValid ? graph.NodeMeta[task.TargetNodeId].GroundZone : -1;
+				const bool curMatchesAnchor = curNodeValid && curNodeCell != CellStruct::Empty
+					&& ManhattanDist(curNodeCell, task.AnchorCell) <= 10
+					&& (task.TargetGroundZone <= 1 || curNodeZone <= 1 || curNodeZone == task.TargetGroundZone);
+
+				if (!curMatchesAnchor)
+				{
+					uint8_t bestNode = task.TargetNodeId;
+					int bestScore = INT32_MAX;
+
+					for (uint8_t ni = 0u; ni < graph.NodeCount; ++ni)
+					{
+						const CellStruct nc = SafeNodeCell(graph, ni);
+
+						if (nc == CellStruct::Empty)
+							continue;
+
+						const int d = ManhattanDist(nc, task.AnchorCell);
+
+						if (d > 20)
+							continue;
+
+						const int nz = graph.NodeMeta[ni].GroundZone;
+						const bool zoneMismatch = task.TargetGroundZone > 1 && nz > 1 && nz != task.TargetGroundZone;
+						const int sc = d + (zoneMismatch ? 40 : 0);
+
+						if (sc < bestScore)
+						{
+							bestScore = sc;
+							bestNode = ni;
+						}
+					}
+
+					if (bestScore < INT32_MAX)
+						task.TargetNodeId = bestNode;
+				}
+			}
+			else if (task.TargetNodeId < graph.NodeCount)
 			{
 				const CellStruct freshAnchor = SafeNodeCell(graph, task.TargetNodeId);
 
