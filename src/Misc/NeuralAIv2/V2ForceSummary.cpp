@@ -164,7 +164,8 @@ namespace NeuralAIv2
 					return V2RoleId::HarvesterMCV;
 				}
 
-				if (pUnit->Passengers >= 3 && !pUnit->OpenTopped)
+				if (pUnit->Passengers >= 3 && !pUnit->OpenTopped
+					&& !NeuralAIv1Muscles::HasNoManualTransportTags(pUnit))
 				{
 					const auto* pW0 = pUnit->GetWeapon(0, false).WeaponType;
 					const auto* pW1 = pUnit->GetWeapon(1, false).WeaponType;
@@ -182,7 +183,7 @@ namespace NeuralAIv2
 				if (pAir->Carryall)
 					return V2RoleId::TransportCarryall;
 
-				if (pAir->Passengers >= 3)
+				if (pAir->Passengers >= 3 && !NeuralAIv1Muscles::HasNoManualTransportTags(pAir))
 				{
 					const auto* pW0 = pAir->GetWeapon(0, false).WeaponType;
 					const auto* pW1 = pAir->GetWeapon(1, false).WeaponType;

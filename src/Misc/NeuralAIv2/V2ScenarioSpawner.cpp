@@ -1,4 +1,5 @@
 #include "V2ScenarioSpawner.h"
+#include "V2Bridge.h"
 
 #include <AircraftClass.h>
 #include <AircraftTypeClass.h>
@@ -275,8 +276,12 @@ namespace NeuralAIv2
 			{
 				auto const pAir = static_cast<const AircraftTypeClass*>(pType);
 
-				if (pAir->Carryall || (pAir->Passengers >= 3 && !pAir->OpenTopped && !HasAnyWeapon(pAir)))
+				if (pAir->Carryall
+					|| (pAir->Passengers >= 3 && !pAir->OpenTopped && !HasAnyWeapon(pAir)
+						&& !NeuralAIv1Muscles::HasNoManualTransportTags(pAir)))
+				{
 					return V2RoleId::TransportCarryall;
+				}
 
 				const bool hasAA = HasWeaponMatching(pAir, true, false, 0);
 				const bool hasAG = HasWeaponMatching(pAir, false, true, 0);
@@ -291,8 +296,11 @@ namespace NeuralAIv2
 			{
 				auto const pUnit = static_cast<const UnitTypeClass*>(pType);
 
-				if (pUnit->Passengers >= 3 && !pUnit->OpenTopped && pUnit->Cost < 1400)
+				if (pUnit->Passengers >= 3 && !pUnit->OpenTopped && pUnit->Cost < 1400
+					&& !NeuralAIv1Muscles::HasNoManualTransportTags(pUnit))
+				{
 					return V2RoleId::TransportCarryall;
+				}
 
 				if (pUnit->JumpJet || pUnit->ConsideredAircraft)
 					return V2RoleId::AirStrike;
@@ -655,6 +663,10 @@ namespace NeuralAIv2
 						{
 							const bool isAirCarryall = pType->WhatAmI() == AbstractType::AircraftType
 								&& static_cast<const AircraftTypeClass*>(pType)->Carryall;
+
+							if (!isAirCarryall && NeuralAIv1Muscles::HasNoManualTransportTags(pType))
+								continue;
+
 							const bool waterCapable = pType->WhatAmI() == AbstractType::AircraftType
 								|| pType->Naval
 								|| pType->SpeedType == SpeedType::Hover

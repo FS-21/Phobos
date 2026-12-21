@@ -245,8 +245,11 @@ namespace NeuralAIv2
 				return false;
 			}
 
-			if (pUnit->Passengers >= 3 && !pUnit->OpenTopped)
+			if (pUnit->Passengers >= 3 && !pUnit->OpenTopped
+				&& !NeuralAIv1Muscles::HasNoManualTransportTags(pUnit))
+			{
 				return true;
+			}
 
 			auto const pExt = TechnoTypeExt::TryFetch(pUnit);
 			return pExt && pExt->Carryall;

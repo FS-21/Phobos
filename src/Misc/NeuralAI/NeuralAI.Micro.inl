@@ -564,7 +564,7 @@ namespace
 
 		auto const& macro = GetMacroState(pHouse);
 		UnitClass* pBestTaxi = nullptr;
-		const double maxAllowedTime = walkDist / infSpeed * (isSpecialist ? 0.85 : 0.72);
+		const double maxAllowedTime = walkDist / infSpeed * (isSpecialist ? 0.95 : 0.78);
 		double bestScore = 1e9;
 
 		for (auto const pU : UnitClass::Array)
@@ -593,7 +593,12 @@ namespace
 				continue;
 
 			const double taxiSpeed = static_cast<double>(pU->Type->Speed);
-			if (taxiSpeed < infSpeed + 3.0)
+			const bool isSubterranean = pU->Type->MovementZone == MovementZone::Subterrannean;
+
+			if (taxiSpeed <= 0.0)
+				continue;
+
+			if (!isSubterranean && taxiSpeed < (isSpecialist ? infSpeed : (infSpeed + 1.0)))
 				continue;
 
 			const CellStruct uc = pU->GetMapCoords();
@@ -609,8 +614,9 @@ namespace
 			// then 1-seat Gunner IFVs (FV) as high-speed fallback when pure transports are lacking.
 			const double rolePenalty = pU->Type->Gunner ? 2.5 : (isArmedTaxi ? 1.5 : 0.0);
 			const double score = rawTime + rolePenalty;
+			const bool timeOk = (isSubterranean && isSpecialist) || (rawTime < maxAllowedTime);
 
-			if (rawTime < maxAllowedTime && score < bestScore)
+			if (timeOk && score < bestScore)
 			{
 				bestScore = score;
 				pBestTaxi = pU;
