@@ -103,6 +103,8 @@ namespace NeuralAIv1Muscles
 		uint16_t taskId, uint8_t targetNode, uint8_t posture, DWORD targetUid) noexcept;
 	CellStruct FindSafeLandingCell(HouseClass* pHouse, CellStruct nearCell, int targetZone, bool airborne) noexcept;
 	bool CanHouseCarryNow(HouseClass* pHouse, const TechnoTypeClass* pType, CellStruct from, CellStruct to) noexcept;
+	bool TryBookCommanderLandTaxi(HouseClass* pHouse, InfantryClass* pInf, CellStruct goalCell, int landZone, bool specialistEnter) noexcept;
+	bool IsFootInLandTaxi(const HouseClass* pHouse, DWORD uid) noexcept;
 
 	// Domain execution and production legality helpers
 	int AirSortieDamageVs(AircraftClass* pAir, TechnoClass* pTarget) noexcept;

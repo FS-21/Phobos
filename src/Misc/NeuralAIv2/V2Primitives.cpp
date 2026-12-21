@@ -21,6 +21,7 @@
 #include <UnitTypeClass.h>
 #include <Unsorted.h>
 #include <Ext/SWType/Body.h>
+#include <Ext/TechnoType/Body.h>
 #include <Ext/Unit/Body.h>
 
 #include <algorithm>
@@ -461,6 +462,187 @@ namespace NeuralAIv2
 			return pUnit->Type && (pUnit->Type->Harvester || pUnit->Type->Weeder || pUnit->Type->ResourceGatherer);
 		}
 
+		inline bool IsClosedAssaultTransportTypeV2(const TechnoTypeClass* pType) noexcept
+		{
+			if (!pType || pType->OpenTopped || pType->Gunner || pType->Passengers <= 0 || pType->Naval)
+				return false;
+
+			if (auto const pTypeExt = TechnoTypeExt::TryFetch(const_cast<TechnoTypeClass*>(pType)))
+			{
+				if (pTypeExt->NoManualUnload.Get(false) || pTypeExt->Carryall.Get())
+					return false;
+			}
+
+			return true;
+		}
+
+		inline bool IsLoadedAssaultTransportV2(const HouseClass* pHouse, const FootClass* pFoot) noexcept
+		{
+			if (!pFoot || !pFoot->IsAlive || pFoot->InLimbo || pFoot->Passengers.NumPassengers <= 0)
+				return false;
+
+			auto const pType = pFoot->GetTechnoType();
+
+			if (!IsClosedAssaultTransportTypeV2(pType))
+				return false;
+
+			if (IsDeployerVehicle(pFoot) || IsHarvesterUnit(pFoot))
+				return false;
+
+			const auto* const pState = GetHouseTaskStateConst(pHouse);
+			int infCount = 0;
+
+			for (FootClass* pPass = pFoot->Passengers.GetFirstPassenger();
+				pPass != nullptr;
+				pPass = abstract_cast<FootClass*>(pPass->NextObject))
+			{
+				if (pPass->WhatAmI() != AbstractType::Infantry)
+					return false;
+
+				if (pState)
+				{
+					if (auto const* pPassLease = FindUnitLeaseConst(*pState, pPass->UniqueID))
+					{
+						if (pPassLease->Mode == V2LeaseMode::TransportOp)
+							return false;
+					}
+				}
+
+				++infCount;
+			}
+
+			return infCount > 0;
+		}
+
+		void InspectLoadedTransportPassengersV2(const FootClass* pFoot,
+			bool& outHasEng, bool& outHasSpy, bool& outHasArmedSpec) noexcept
+		{
+			outHasEng = false;
+			outHasSpy = false;
+			outHasArmedSpec = false;
+
+			if (!pFoot || pFoot->Passengers.NumPassengers <= 0)
+				return;
+
+			for (FootClass* pPass = pFoot->Passengers.GetFirstPassenger();
+				pPass != nullptr;
+				pPass = abstract_cast<FootClass*>(pPass->NextObject))
+			{
+				if (auto const pInf = abstract_cast<const InfantryClass*>(pPass))
+				{
+					if (!pInf->Type)
+						continue;
+
+					if (pInf->Type->Engineer)
+						outHasEng = true;
+					else if (pInf->Type->Infiltrate && pInf->Type->Agent)
+						outHasSpy = true;
+					else if (pInf->Type->C4 || pInf->Type->VehicleThief)
+						outHasArmedSpec = true;
+				}
+			}
+		}
+
+		inline bool IsLoadedTransportReadyToLaunchV2(const HouseClass* pHouse, const FootClass* pFoot) noexcept
+		{
+			if (!IsLoadedAssaultTransportV2(pHouse, pFoot))
+				return false;
+
+			auto const pType = pFoot->GetTechnoType();
+			const int numPass = pFoot->Passengers.NumPassengers;
+			const int maxPass = std::max<int>(1, pType->Passengers);
+
+			if (numPass >= maxPass || numPass >= 3 || maxPass <= 2 || HealthBelowPercent(pFoot, 75))
+				return true;
+
+			bool hasEng = false;
+			bool hasSpy = false;
+			bool hasArmedSpec = false;
+			InspectLoadedTransportPassengersV2(pFoot, hasEng, hasSpy, hasArmedSpec);
+
+			return (hasEng || hasSpy || hasArmedSpec) && numPass >= 1;
+		}
+
+		CellStruct FindAssaultUnloadCellNearV2(const FootClass* pTrans, CellStruct anchor) noexcept
+		{
+			if (!pTrans || anchor == CellStruct::Empty)
+				return anchor;
+
+			auto const pType = pTrans->GetTechnoType();
+
+			if (!pType)
+				return anchor;
+
+			const bool isSub = pType->MovementZone == MovementZone::Subterrannean;
+			const bool isAir = pTrans->WhatAmI() == AbstractType::Aircraft;
+			const int transZone = MapClass::Instance.GetMovementZoneType(pTrans->GetMapCoords(), pType->MovementZone, pTrans->OnBridge);
+			const int anchorNormalZone = MapClass::Instance.GetMovementZoneType(anchor, MovementZone::Normal, false);
+
+			auto tryRingRange = [&](int minR, int maxR) -> CellStruct
+			{
+				for (int r = minR; r <= maxR; ++r)
+				{
+					for (int dy = -r; dy <= r; ++dy)
+					{
+						for (int dx = -r; dx <= r; ++dx)
+						{
+							if (r > 0 && std::abs(dx) != r && std::abs(dy) != r)
+								continue;
+
+							const CellStruct cand {
+								static_cast<short>(anchor.X + dx),
+								static_cast<short>(anchor.Y + dy)
+							};
+
+							if (!MapClass::Instance.IsWithinUsableArea(cand, true))
+								continue;
+
+							auto const pCell = MapClass::Instance.TryGetCellAt(cand);
+
+							if (!pCell || pCell->LandType == LandType::Water || pCell->LandType == LandType::Rock
+								|| pCell->SlopeIndex != 0 || pCell->GetBuilding() || pCell->FirstObject != nullptr)
+							{
+								continue;
+							}
+
+							if (!pCell->IsClearToMove(SpeedType::Track, false, false, -1, MovementZone::Normal, -1, false))
+								continue;
+
+							if (!isAir
+								&& !pCell->IsClearToMove(pType->SpeedType, true, true, -1, pType->MovementZone, -1, false))
+							{
+								continue;
+							}
+
+							if (isSub && transZone > 1)
+							{
+								if (MapClass::Instance.GetMovementZoneType(cand, MovementZone::Subterrannean, false) != transZone)
+									continue;
+							}
+							else if (!isSub && !isAir && anchorNormalZone > 1)
+							{
+								if (MapClass::Instance.GetMovementZoneType(cand, MovementZone::Normal, false) != anchorNormalZone)
+									continue;
+							}
+
+							return cand;
+						}
+					}
+				}
+
+				return CellStruct::Empty;
+			};
+
+			// Prefer ring 2..6 (close to target without trying to surface on top of a building), then fallback 0..10
+			const CellStruct ideal = tryRingRange(2, 6);
+
+			if (ideal != CellStruct::Empty)
+				return ideal;
+
+			const CellStruct fallback = tryRingRange(0, 10);
+			return fallback != CellStruct::Empty ? fallback : anchor;
+		}
+
 		constexpr size_t MaxTrackedSwSlots = 64u;
 		constexpr int32_t SwFailedLaunchBackoffFrames = 450;
 		std::array<std::array<int32_t, MaxTrackedSwSlots>, MAX_HOUSES> g_SwFailCooldownUntil {};
@@ -644,22 +826,22 @@ namespace NeuralAIv2
 				const bool nonUnitDirective = t.MemberUids.empty()
 					&& (t.Primitive == V2PrimitiveId::ExpandOrFortifyZone
 						|| t.Primitive == V2PrimitiveId::SuperweaponStrikeZone);
-				bool hasInFlightFerry = false;
+				bool hasInFlightFerryOrDeploy = false;
 
 				for (const DWORD uid : t.MemberUids)
 				{
 					if (auto const* pLease = FindUnitLeaseConst(state, uid))
 					{
-						if (pLease->Mode == V2LeaseMode::TransportOp)
+						if (pLease->Mode == V2LeaseMode::TransportOp || pLease->Mode == V2LeaseMode::EnterOrDeploy)
 						{
-							hasInFlightFerry = true;
+							hasInFlightFerryOrDeploy = true;
 							break;
 						}
 					}
 				}
 
 				const bool protectedStrategicOp = !t.MemberUids.empty()
-					&& (hasInFlightFerry
+					&& (hasInFlightFerryOrDeploy
 						|| t.Primitive == V2PrimitiveId::SpecOpsZone
 						|| ((t.Primitive == V2PrimitiveId::ExpandOrFortifyZone
 								|| t.Primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone)
@@ -805,7 +987,7 @@ namespace NeuralAIv2
 					continue;
 				}
 
-				if (IsFootLeavingFactory(pFoot))
+				if (IsFootLeavingFactory(pFoot) || NeuralAIv1Muscles::IsFootInLandTaxi(pHouse, pFoot->UniqueID))
 					continue;
 
 				auto const pType = pFoot->GetTechnoType();
@@ -813,12 +995,39 @@ namespace NeuralAIv2
 				if (!pType || pFoot->SlaveOwner != nullptr || pType->Slaved)
 					continue;
 
-				const V2RoleId role = GetCachedRoleId(pType);
+				const V2RoleId baseRole = GetCachedRoleId(pType);
+				auto const* const pPreLease = FindUnitLeaseConst(state, pFoot->UniqueID);
+				const bool loadedAssaultTrans = IsLoadedAssaultTransportV2(pHouse, pFoot)
+					&& (!pPreLease || pPreLease->Mode != V2LeaseMode::TransportOp)
+					&& IsLoadedTransportReadyToLaunchV2(pHouse, pFoot);
 
-				if ((roleMask & RoleBit(role)) == 0u)
+				if (loadedAssaultTrans && primitive == V2PrimitiveId::ScoutZone)
 					continue;
 
-				if (role == V2RoleId::HarvesterMCV && IsHarvesterUnit(pFoot))
+				V2RoleId role = baseRole;
+				uint16_t effectiveRoleMask = RoleBit(baseRole);
+
+				if (loadedAssaultTrans)
+				{
+					bool hasEng = false;
+					bool hasSpy = false;
+					bool hasArmedSpec = false;
+					InspectLoadedTransportPassengersV2(pFoot, hasEng, hasSpy, hasArmedSpec);
+					const bool hasSpec = hasEng || hasSpy || hasArmedSpec;
+					effectiveRoleMask = hasSpec
+						? static_cast<uint16_t>(RoleBit(V2RoleId::SpecOpsEngSpy) | RoleBit(V2RoleId::RaiderFast))
+						: RoleBit(V2RoleId::RaiderFast);
+
+					if (hasSpec && (roleMask & RoleBit(V2RoleId::SpecOpsEngSpy)) != 0u)
+						role = V2RoleId::SpecOpsEngSpy;
+					else
+						role = V2RoleId::RaiderFast;
+				}
+
+				if ((roleMask & effectiveRoleMask) == 0u)
+					continue;
+
+				if (baseRole == V2RoleId::HarvesterMCV && IsHarvesterUnit(pFoot))
 					continue;
 
 				// Guard expansion MCVs: never interrupt an unfolding MCV, never pull an MCV off an
@@ -1267,6 +1476,13 @@ namespace NeuralAIv2
 						return true;
 					}
 
+					if (infZone > 1 && infZone == bldZone
+						&& ManhattanDist(pInf->GetMapCoords(), pSpyBld->GetMapCoords()) >= 16
+						&& NeuralAIv1Muscles::TryBookCommanderLandTaxi(pHouse, pInf, pSpyBld->GetMapCoords(), infZone, true))
+					{
+						return true;
+					}
+
 					NeuralAIv1Muscles::AdvanceSpyInfiltration(pHouse, pInf, pSpyBld);
 					return true;
 				}
@@ -1282,6 +1498,13 @@ namespace NeuralAIv2
 					if (allowCrossWater && infZone > 1 && vehZone > 1 && infZone != vehZone)
 					{
 						IssueMemberGroundOrTransportOrder(pHouse, task, pInf, pStealVeh->GetMapCoords(), true, false);
+						return true;
+					}
+
+					if (infZone > 1 && infZone == vehZone
+						&& ManhattanDist(pInf->GetMapCoords(), pStealVeh->GetMapCoords()) >= 16
+						&& NeuralAIv1Muscles::TryBookCommanderLandTaxi(pHouse, pInf, pStealVeh->GetMapCoords(), infZone, true))
+					{
 						return true;
 					}
 
@@ -1307,6 +1530,13 @@ namespace NeuralAIv2
 						return true;
 					}
 
+					if (infZone > 1 && infZone == bldZone
+						&& ManhattanDist(pInf->GetMapCoords(), pCapBld->GetMapCoords()) >= 16
+						&& NeuralAIv1Muscles::TryBookCommanderLandTaxi(pHouse, pInf, pCapBld->GetMapCoords(), infZone, true))
+					{
+						return true;
+					}
+
 					if (NeuralAIv1Muscles::OrderFootToEnter(pInf, pCapBld))
 						return true;
 				}
@@ -1320,6 +1550,13 @@ namespace NeuralAIv2
 				if (allowCrossWater && infZone > 1 && bldZone > 1 && infZone != bldZone)
 				{
 					IssueMemberGroundOrTransportOrder(pHouse, task, pInf, pDefaultBld->GetMapCoords(), true, false);
+					return true;
+				}
+
+				if (infZone > 1 && infZone == bldZone
+					&& ManhattanDist(pInf->GetMapCoords(), pDefaultBld->GetMapCoords()) >= 16
+					&& NeuralAIv1Muscles::TryBookCommanderLandTaxi(pHouse, pInf, pDefaultBld->GetMapCoords(), infZone, true))
+				{
 					return true;
 				}
 
@@ -1383,6 +1620,45 @@ namespace NeuralAIv2
 				return;
 
 			V2SyncArchiveTarget(pFoot, task.AnchorCell);
+
+			// Loaded subterranean/ground/air assault transports (e.g. TSSAPC with Commando/infantry):
+			// burrow/drive/fly straight to a valid drop cell near goalCell under EnterOrDeploy lease.
+			if (IsLoadedAssaultTransportV2(pHouse, pFoot))
+			{
+				const CellStruct dropCell = FindAssaultUnloadCellNearV2(pFoot, goalCell);
+				const bool isSub = pType->MovementZone == MovementZone::Subterrannean;
+				const bool isAir = pFoot->WhatAmI() == AbstractType::Aircraft;
+				const int subFootZone = isSub
+					? MapClass::Instance.GetMovementZoneType(pFoot->GetMapCoords(), MovementZone::Subterrannean, pFoot->OnBridge)
+					: -1;
+				const int subDropZone = isSub
+					? MapClass::Instance.GetMovementZoneType(dropCell, MovementZone::Subterrannean, false)
+					: -1;
+				const int normFootZone = (!isSub && !isAir)
+					? MapClass::Instance.GetMovementZoneType(pFoot->GetMapCoords(), MovementZone::Normal, pFoot->OnBridge)
+					: -1;
+				const int normDropZone = (!isSub && !isAir)
+					? MapClass::Instance.GetMovementZoneType(dropCell, MovementZone::Normal, false)
+					: -1;
+				const bool sameLandmass = (!isSub && !isAir)
+					&& (normFootZone <= 1 || normDropZone <= 1 || normFootZone == normDropZone);
+				const bool canDirectDeliver = isAir || IsSelfWaterCrosser(pType) || sameLandmass
+					|| (isSub && subFootZone > 1 && subDropZone == subFootZone);
+
+				if (canDirectDeliver)
+				{
+					SetUnitLeaseMode(pHouse, pFoot->UniqueID, V2LeaseMode::EnterOrDeploy, V2TaskPriority::RoutineTask, dropCell);
+
+					if (CellClass* const pDropCell = MapClass::Instance.TryGetCellAt(dropCell))
+						NeuralAIv1Muscles::IssueMoveOrder(pFoot, pDropCell, 2.0);
+
+					return;
+				}
+
+				goalCell = dropCell;
+				useSafeMoveOnly = true;
+			}
+
 			const int footZone = MapClass::Instance.GetMovementZoneType(pFoot->GetMapCoords(), MovementZone::Normal, pFoot->OnBridge);
 			const int goalZone = MapClass::Instance.GetMovementZoneType(goalCell, MovementZone::Normal, false);
 			const bool needsCrossing = !IsSelfWaterCrosser(pType) && footZone > 1 && goalZone > 1 && footZone != goalZone;
@@ -1600,7 +1876,7 @@ namespace NeuralAIv2
 				continue;
 			}
 
-			if (IsFootLeavingFactory(pFoot))
+			if (IsFootLeavingFactory(pFoot) || NeuralAIv1Muscles::IsFootInLandTaxi(pHouse, pFoot->UniqueID))
 				continue;
 
 			auto const pType = pFoot->GetTechnoType();
@@ -1627,15 +1903,31 @@ namespace NeuralAIv2
 			if (role == V2RoleId::HarvesterMCV && IsHarvesterUnit(pFoot))
 				continue;
 
-			const uint16_t roleBit = RoleBit(role);
 			const V2TaskLease* const pLease = pTaskState ? FindUnitLeaseConst(*pTaskState, pFoot->UniqueID) : nullptr;
 			const bool isUnleased = !pLease || pLease->TaskId == V2TaskNone;
+			const bool loadedAssaultTrans = IsLoadedAssaultTransportV2(pHouse, pFoot)
+				&& (!pLease || pLease->Mode != V2LeaseMode::TransportOp)
+				&& IsLoadedTransportReadyToLaunchV2(pHouse, pFoot);
+
+			uint16_t roleBit = RoleBit(role);
+			bool loadedTransEng = false;
+			bool loadedTransSpy = false;
+			bool loadedTransArmedSpec = false;
+
+			if (loadedAssaultTrans)
+			{
+				InspectLoadedTransportPassengersV2(pFoot, loadedTransEng, loadedTransSpy, loadedTransArmedSpec);
+				const bool hasSpec = loadedTransEng || loadedTransSpy || loadedTransArmedSpec;
+				roleBit = hasSpec
+					? static_cast<uint16_t>(RoleBit(V2RoleId::SpecOpsEngSpy) | RoleBit(V2RoleId::RaiderFast))
+					: RoleBit(V2RoleId::RaiderFast);
+			}
 
 			if (isUnleased || IsRoutineDefendOrZoneHoldV2(pLease))
 			{
 				bool airOk = true;
 
-				if (pFoot->WhatAmI() == AbstractType::Aircraft)
+				if (pFoot->WhatAmI() == AbstractType::Aircraft && !loadedAssaultTrans)
 				{
 					auto const pAir = static_cast<const AircraftClass*>(pFoot);
 					airOk = IsAircraftReadyForSortie(pAir);
@@ -1648,7 +1940,18 @@ namespace NeuralAIv2
 					if (isUnleased && IsDeployerVehicle(pFoot))
 						hasEligibleMcv = true;
 
-					if (role == V2RoleId::SpecOpsEngSpy)
+					if (loadedAssaultTrans)
+					{
+						if (loadedTransEng)
+							hasEligibleEngineer = true;
+
+						if (loadedTransSpy)
+							hasEligibleSpy = true;
+
+						if (loadedTransArmedSpec)
+							hasEligibleArmedSpecOps = true;
+					}
+					else if (role == V2RoleId::SpecOpsEngSpy)
 					{
 						if (auto const pInf = abstract_cast<const InfantryClass*>(pFoot))
 						{
@@ -2140,7 +2443,11 @@ namespace NeuralAIv2
 
 			for (auto const& r : recruits)
 			{
-				if (auto* const pAir = abstract_cast<AircraftClass*>(r.Foot))
+				if (IsLoadedAssaultTransportV2(pHouse, r.Foot))
+				{
+					IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot, goal, true, false);
+				}
+				else if (auto* const pAir = abstract_cast<AircraftClass*>(r.Foot))
 				{
 					if (pEco)
 						NeuralAIv1Muscles::OrderAircraftAttack(pAir, pEco);
@@ -2348,6 +2655,13 @@ namespace NeuralAIv2
 
 			for (auto const& r : recruits)
 			{
+				if (IsLoadedAssaultTransportV2(pHouse, r.Foot))
+				{
+					IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot,
+						pSpecTarget ? pSpecTarget->GetMapCoords() : anchorCell, true, false);
+					continue;
+				}
+
 				if (r.RoleId == static_cast<uint8_t>(V2RoleId::SpecOpsEngSpy))
 				{
 					if (auto* const pInf = abstract_cast<InfantryClass*>(r.Foot))
@@ -2528,6 +2842,9 @@ namespace NeuralAIv2
 				return false;
 			});
 
+			std::vector<DWORD> emptyTransportsToDetach;
+			std::vector<CellStruct> unloadedDropSpots;
+
 			for (const DWORD uid : task.MemberUids)
 			{
 				auto const it = liveFoots.find(uid);
@@ -2603,6 +2920,9 @@ namespace NeuralAIv2
 				{
 					if (auto* const pInf = abstract_cast<InfantryClass*>(pFoot))
 					{
+						if (NeuralAIv1Muscles::IsFootInLandTaxi(pHouse, pInf->UniqueID))
+							continue;
+
 						const bool isEnterSpecialist = pInf->Type
 							&& (pInf->Type->Engineer || (pInf->Type->Infiltrate && pInf->Type->Agent) || pInf->Type->VehicleThief);
 						const bool needsSpecDispatch = (pFoot->CurrentMission == Mission::Guard
@@ -2620,6 +2940,80 @@ namespace NeuralAIv2
 								continue;
 						}
 					}
+				}
+
+				// Loaded subterranean/ground/air assault transports (e.g. TSSAPC with Commando/infantry):
+				// guide to the drop cell, unload on arrival (or under heavy fire), and return empty transport home.
+				if (IsLoadedAssaultTransportV2(pHouse, pFoot))
+				{
+					++aliveDeployerCount;
+					const CellStruct here = pFoot->GetMapCoords();
+					const CellStruct dropCell = FindAssaultUnloadCellNearV2(pFoot, task.AnchorCell);
+					const int distToDrop = ManhattanDist(here, dropCell);
+					const bool isAir = pFoot->WhatAmI() == AbstractType::Aircraft;
+					const bool arrivedAtDrop = isAir
+						? (distToDrop <= 2 || HealthBelowPercent(pFoot, 45))
+						: (distToDrop <= 4 || distToAnchor <= 8 || HealthBelowPercent(pFoot, 45));
+					auto const pCurCell = MapClass::Instance.TryGetCellAt(here);
+					const bool onValidLand = pCurCell && pCurCell->LandType != LandType::Water
+						&& pCurCell->LandType != LandType::Rock && pCurCell->SlopeIndex == 0
+						&& !pCurCell->GetBuilding();
+
+					if (arrivedAtDrop && onValidLand && pFoot->GetHeight() >= -16)
+					{
+						if (pFoot->CurrentMission != Mission::Unload)
+						{
+							pFoot->SetDestination(nullptr, true);
+							pFoot->ClearNavigationList();
+							pFoot->SetTarget(nullptr);
+							pFoot->QueueMission(Mission::Unload, true);
+						}
+					}
+					else if (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard)
+					{
+						IssueMemberGroundOrTransportOrder(pHouse, task, pFoot, dropCell, true, false);
+					}
+
+					continue;
+				}
+
+				if (pLease->Mode == V2LeaseMode::EnterOrDeploy
+					&& IsClosedAssaultTransportTypeV2(pFoot->GetTechnoType())
+					&& pFoot->Passengers.NumPassengers == 0
+					&& !IsDeployerVehicle(pFoot)
+					&& !IsHarvesterUnit(pFoot)
+					&& task.Primitive != V2PrimitiveId::RetreatAndRegroup)
+				{
+					unloadedDropSpots.push_back(pFoot->GetMapCoords());
+					auto const pTransType = pFoot->GetTechnoType();
+					const auto* pTW0 = pTransType ? pTransType->GetWeapon(0, false).WeaponType : nullptr;
+					const auto* pTW1 = pTransType ? pTransType->GetWeapon(1, false).WeaponType : nullptr;
+					const bool hasCombatWeapon = (pTW0 && pTW0->Damage > 0) || (pTW1 && pTW1->Damage > 0);
+					const bool escortAfterDrop = hasCombatWeapon
+						&& task.Primitive != V2PrimitiveId::SpecOpsZone
+						&& !HealthBelowPercent(pFoot, 65);
+
+					if (escortAfterDrop)
+					{
+						pLease->Mode = V2LeaseMode::Transit;
+
+						if (CellClass* const pGoalCell = MapClass::Instance.TryGetCellAt(task.AnchorCell))
+							NeuralAIv1Muscles::OrderFootToAttackMove(pFoot, pGoalCell);
+					}
+					else
+					{
+						const CellStruct homeBack = SafeNodeCell(graph, 0u);
+
+						if (homeBack != CellStruct::Empty)
+						{
+							if (CellClass* const pHomeCell = MapClass::Instance.TryGetCellAt(homeBack))
+								NeuralAIv1Muscles::IssueMoveOrder(pFoot, pHomeCell, 3.0);
+						}
+
+						emptyTransportsToDetach.push_back(pFoot->UniqueID);
+					}
+
+					continue;
 				}
 
 				if ((task.Primitive == V2PrimitiveId::ExpandOrFortifyZone
@@ -2693,6 +3087,78 @@ namespace NeuralAIv2
 					{
 						const bool moveOnly = task.Primitive == V2PrimitiveId::RetreatAndRegroup;
 						IssueMemberGroundOrTransportOrder(pHouse, task, pFoot, task.AnchorCell, moveOnly, false);
+					}
+				}
+			}
+
+			for (const DWORD detachUid : emptyTransportsToDetach)
+				DetachUnitFromTask(pHouse, detachUid, task.TaskId);
+
+			// Immediately hand off just-unloaded passengers to the SAME neural task so Commandos,
+			// Engineers, Spies, and assault infantry act on the drop zone with zero idle delay.
+			if (!unloadedDropSpots.empty()
+				&& task.State != V2TaskState::Completed
+				&& task.State != V2TaskState::Aborted)
+			{
+				for (auto const pCandInf : InfantryClass::Array)
+				{
+					if (!pCandInf || pCandInf->Owner != pHouse || pCandInf->InLimbo || !pCandInf->IsAlive || pCandInf->Health <= 0)
+						continue;
+
+					if (!pCandInf->Type || pCandInf->SlaveOwner != nullptr || pCandInf->Type->Slaved)
+						continue;
+
+					if (auto const* pExisting = FindUnitLeaseConst(*pState, pCandInf->UniqueID);
+						pExisting && pExisting->TaskId != V2TaskNone)
+					{
+						continue;
+					}
+
+					const CellStruct infCell = pCandInf->GetMapCoords();
+					bool nearDrop = false;
+
+					for (const CellStruct& spot : unloadedDropSpots)
+					{
+						if (ManhattanDist(infCell, spot) <= 5)
+						{
+							nearDrop = true;
+							break;
+						}
+					}
+
+					if (!nearDrop)
+						continue;
+
+					const V2RoleId infRole = GetCachedRoleId(pCandInf->Type);
+					const bool isSpecInf = pCandInf->Type->Engineer
+						|| (pCandInf->Type->Infiltrate && pCandInf->Type->Agent)
+						|| pCandInf->Type->C4 || pCandInf->Type->VehicleThief;
+
+					if (!AttachUnitToTask(pHouse, task, pCandInf, V2TaskPriority::RoutineTask,
+						isSpecInf ? V2LeaseMode::EnterOrDeploy : V2LeaseMode::Transit,
+						static_cast<uint8_t>(infRole), UnitValueEstimate(pCandInf->Type), 0u))
+					{
+						continue;
+					}
+
+					++aliveCount;
+
+					if (isSpecInf || task.Primitive == V2PrimitiveId::SpecOpsZone)
+					{
+						BuildingClass* pSpecTarget = FindSpecOpsBuildingInNode(pHouse, task.AnchorCell, task.Posture);
+
+						if (!pSpecTarget)
+							pSpecTarget = FindSpecOpsBuildingInNode(pHouse, infCell, static_cast<uint8_t>(V2Posture::Standard));
+
+						if (!DispatchSpecOpsInfantryByCapability(pHouse, task, pCandInf, task.AnchorCell, pSpecTarget, true))
+						{
+							if (CellClass* const pGoal = MapClass::Instance.TryGetCellAt(task.AnchorCell))
+								NeuralAIv1Muscles::OrderFootToAttackMove(pCandInf, pGoal);
+						}
+					}
+					else if (CellClass* const pGoal = MapClass::Instance.TryGetCellAt(task.AnchorCell))
+					{
+						NeuralAIv1Muscles::OrderFootToAttackMove(pCandInf, pGoal);
 					}
 				}
 			}

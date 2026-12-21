@@ -476,6 +476,23 @@ namespace
 				if (pTaxi->Passengers.NumPassengers == 0 || now - job.PhaseFrame > 360)
 				{
 					macro.PassengerFillDone[pTaxi->UniqueID] = now;
+
+					if (pTaxi->Passengers.NumPassengers == 0
+						&& NeuralAIv2::UseV2Commander(pHouse)
+						&& NeuralAIv2::GetUnitTaskId(pHouse, pTaxi->UniqueID) == 0u)
+					{
+						CellStruct returnHome = pHouse->BaseCenter != CellStruct::Empty ? pHouse->BaseCenter : pHouse->BaseSpawnCell;
+
+						if (pHouse->ConYards.Count > 0 && pHouse->ConYards.GetItem(0))
+							returnHome = pHouse->ConYards.GetItem(0)->GetMapCoords();
+
+						if (returnHome != CellStruct::Empty)
+						{
+							if (CellClass* const pHomeCell = MapClass::Instance.TryGetCellAt(returnHome))
+								IssueMoveOrder(pTaxi, pHomeCell, 4.0);
+						}
+					}
+
 					st.Jobs.erase(st.Jobs.begin() + static_cast<std::ptrdiff_t>(i));
 					continue;
 				}
@@ -505,7 +522,11 @@ namespace
 		const CellStruct infCell = pInf->GetMapCoords();
 		const double walkDist = infCell.DistanceFrom(goalCell);
 
-		if (infSpeed <= 0.0 || walkDist < 26.0)
+		const bool isSpy = IsSpyInfantryType(pInf->Type);
+		const bool isSpecialist = specialistEnter || IsCaptureInfantryType(pInf->Type) || isSpy || pInf->Type->C4 || pInf->Type->Ivan;
+		const double minWalkDist = isSpecialist ? 16.0 : 26.0;
+
+		if (infSpeed <= 0.0 || walkDist < minWalkDist)
 			return false;
 
 		auto& st = GetLandTaxiState(pHouse);
@@ -514,8 +535,6 @@ namespace
 			return true;
 
 		const int infSize = std::max(1, static_cast<int>(pInf->Type->TechnoTypeClass::Size));
-		const bool isSpy = IsSpyInfantryType(pInf->Type);
-		const bool isSpecialist = specialistEnter || IsCaptureInfantryType(pInf->Type) || isSpy || pInf->Type->C4 || pInf->Type->Ivan;
 
 		// 1) Share an already-boarding multi-seat taxi (e.g. HTK Flak Track) going to the same area!
 		for (auto& job : st.Jobs)
@@ -545,7 +564,8 @@ namespace
 
 		auto const& macro = GetMacroState(pHouse);
 		UnitClass* pBestTaxi = nullptr;
-		double bestAirOrDriveTime = walkDist / infSpeed * 0.72;
+		const double maxAllowedTime = walkDist / infSpeed * (isSpecialist ? 0.85 : 0.72);
+		double bestScore = 1e9;
 
 		for (auto const pU : UnitClass::Array)
 		{
@@ -557,7 +577,8 @@ namespace
 				|| st.Members.contains(pU->UniqueID) || IsPlanMember(pHouse, pU->UniqueID)
 				|| IsInTransportOp(pHouse, pU->UniqueID) || IsActiveScout(pHouse, pU->UniqueID)
 				|| IsSneakStrikeActive(pHouse, pU->UniqueID) || IsOnRepairTrip(pHouse, pU->UniqueID)
-				|| macro.WaveGoals.contains(pU->UniqueID) || !IsTransportFreeForLandStrike(pHouse, pU))
+				|| macro.WaveGoals.contains(pU->UniqueID) || !IsTransportFreeForLandStrike(pHouse, pU)
+				|| (NeuralAIv2::UseV2Commander(pHouse) && NeuralAIv2::GetUnitTaskId(pHouse, pU->UniqueID) != 0u))
 			{
 				continue;
 			}
@@ -580,10 +601,18 @@ namespace
 			if (pickupDist > 22.0 || ObjectZone(pU, MovementZone::Normal) != landZone)
 				continue;
 
-			const double totalTime = pickupDist / taxiSpeed + 1.5 + uc.DistanceFrom(goalCell) / taxiSpeed;
-			if (totalTime < bestAirOrDriveTime)
+			const double rawTime = pickupDist / taxiSpeed + 1.0 + uc.DistanceFrom(goalCell) / taxiSpeed;
+			const auto* pTaxiW0 = pU->Type->GetWeapon(0, false).WeaponType;
+			const auto* pTaxiW1 = pU->Type->GetWeapon(1, false).WeaponType;
+			const bool isArmedTaxi = (pTaxiW0 && pTaxiW0->Damage > 0) || (pTaxiW1 && pTaxiW1->Damage > 0);
+			// Prefer dedicated unarmed transports first, then armed multi-seat transports (HTK/mod APCs),
+			// then 1-seat Gunner IFVs (FV) as high-speed fallback when pure transports are lacking.
+			const double rolePenalty = pU->Type->Gunner ? 2.5 : (isArmedTaxi ? 1.5 : 0.0);
+			const double score = rawTime + rolePenalty;
+
+			if (rawTime < maxAllowedTime && score < bestScore)
 			{
-				bestAirOrDriveTime = totalTime;
+				bestScore = score;
 				pBestTaxi = pU;
 			}
 		}

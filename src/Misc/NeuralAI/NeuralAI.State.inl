@@ -9,6 +9,7 @@ namespace NeuralAIv2
 	bool MayOrderUnitFromLegacyHelper(const FootClass* pFoot, CellStruct goal, int8_t legacyPriority, bool boarding) noexcept;
 	bool MayApplyLocalCombatReflex(const HouseClass* pHouse, const FootClass* pFoot) noexcept;
 	bool IsTaskActive(const HouseClass* pHouse, uint16_t taskId) noexcept;
+	uint16_t GetUnitTaskId(const HouseClass* pHouse, DWORD uid) noexcept;
 	bool IsTransportReservedByOtherTask(const HouseClass* pHouse, DWORD transportUid, uint16_t askingTaskId) noexcept;
 	void OnTransportMemberDelivered(HouseClass* pHouse, uint16_t taskId, FootClass* pFoot,
 		int landedZone, CellStruct targetCell, uint8_t targetNodeId, uint8_t posture, DWORD targetUid) noexcept;
