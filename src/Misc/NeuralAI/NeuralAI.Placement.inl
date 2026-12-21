@@ -6539,6 +6539,11 @@ namespace NeuralAIv1Muscles
 		return ::IsInLandTaxi(pHouse, uid);
 	}
 
+	bool HasNoManualTransportTags(const TechnoTypeClass* pType) noexcept
+	{
+		return ::HasNoManualUnload(pType) || ::HasNoManualEnter(pType);
+	}
+
 	int AirSortieDamageVs(AircraftClass* pAir, TechnoClass* pTarget) noexcept
 	{
 		return ::AirSortieDamageVs(pAir, pTarget);

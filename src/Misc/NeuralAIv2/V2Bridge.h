@@ -105,6 +105,7 @@ namespace NeuralAIv1Muscles
 	bool CanHouseCarryNow(HouseClass* pHouse, const TechnoTypeClass* pType, CellStruct from, CellStruct to) noexcept;
 	bool TryBookCommanderLandTaxi(HouseClass* pHouse, InfantryClass* pInf, CellStruct goalCell, int landZone, bool specialistEnter) noexcept;
 	bool IsFootInLandTaxi(const HouseClass* pHouse, DWORD uid) noexcept;
+	bool HasNoManualTransportTags(const TechnoTypeClass* pType) noexcept;
 
 	// Domain execution and production legality helpers
 	int AirSortieDamageVs(AircraftClass* pAir, TechnoClass* pTarget) noexcept;

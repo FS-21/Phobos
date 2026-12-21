@@ -467,6 +467,9 @@ namespace NeuralAIv2
 			if (!pType || pType->OpenTopped || pType->Gunner || pType->Passengers <= 0 || pType->Naval)
 				return false;
 
+			if (NeuralAIv1Muscles::HasNoManualTransportTags(pType))
+				return false;
+
 			if (auto const pTypeExt = TechnoTypeExt::TryFetch(const_cast<TechnoTypeClass*>(pType)))
 			{
 				if (pTypeExt->NoManualUnload.Get(false) || pTypeExt->Carryall.Get())
@@ -883,10 +886,15 @@ namespace NeuralAIv2
 			if (pType->WhatAmI() == AbstractType::AircraftType)
 			{
 				auto const pAirType = static_cast<const AircraftTypeClass*>(pType);
-				return pAirType->Carryall || pAirType->Passengers > 0;
+
+				if (pAirType->Carryall)
+					return true;
+
+				return pAirType->Passengers > 0 && !pAirType->OpenTopped
+					&& !NeuralAIv1Muscles::HasNoManualTransportTags(pAirType);
 			}
 
-			if (pType->Passengers <= 0)
+			if (pType->Passengers <= 0 || pType->OpenTopped || NeuralAIv1Muscles::HasNoManualTransportTags(pType))
 				return false;
 
 			return pType->Naval
