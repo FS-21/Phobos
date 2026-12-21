@@ -6445,6 +6445,14 @@ namespace NeuralAIv1Muscles
 		::UpdateSubmarineStealth(pHouse);
 		::UpdateMapObstacles(pHouse);
 		::UpdateStuckUnloads(pHouse);
+
+		if (Unsorted::CurrentFrame > 1800
+			&& (Unsorted::CurrentFrame + pHouse->ArrayIndex * 17) % 150 == 0)
+		{
+			static const std::vector<DWORD> emptyRelaxed {};
+			::RecycleObsoleteRefineries(pHouse, false, emptyRelaxed);
+		}
+
 		::UpdateLastResort(pHouse);
 	}
 

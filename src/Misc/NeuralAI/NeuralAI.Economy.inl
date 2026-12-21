@@ -13,7 +13,8 @@ namespace
 			return false;
 
 		if ((!pBld->Type->Refinery && !pBld->Type->ResourceDestination) || pBld->Type->ResourceGatherer
-			|| pBld->Type->Enslaves != nullptr || pBld->Type->UndeploysInto != nullptr)
+			|| pBld->Type->Enslaves != nullptr || pBld->Type->UndeploysInto != nullptr
+			|| pBld->Type->ToProtect)
 		{
 			return false;
 		}

@@ -33,7 +33,7 @@ namespace NeuralAIv2
 	{
 		int FactoryCapCategoryV2(const BuildingTypeClass* pBld) noexcept
 		{
-			if (!pBld)
+			if (!pBld || pBld->ConstructionYard || pBld->UndeploysInto != nullptr)
 				return -1;
 
 			if (pBld->Factory == AbstractType::InfantryType)
@@ -618,12 +618,22 @@ namespace NeuralAIv2
 			}
 		}
 
+		int idleDockedAircraft = 0;
+
 		for (auto const pOwnAir : AircraftClass::Array)
 		{
 			if (pOwnAir && pOwnAir->Owner == pHouse && pOwnAir->IsAlive && !pOwnAir->InLimbo && pOwnAir->Type
 				&& !pOwnAir->SpawnOwner && (pOwnAir->Type->AirportBound || pOwnAir->Type->Dock.Count > 0))
 			{
 				ownedDockingAircraft++;
+
+				if (!pOwnAir->IsInAir()
+					&& (pOwnAir->CurrentMission == Mission::Guard
+						|| pOwnAir->CurrentMission == Mission::Sleep
+						|| (pOwnAir->CurrentMission == Mission::Area_Guard && !pOwnAir->Target)))
+				{
+					idleDockedAircraft++;
+				}
 			}
 		}
 
@@ -1039,15 +1049,20 @@ namespace NeuralAIv2
 						const int owned = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pBld, pHouse);
 						int effCatCap = facCatCaps[static_cast<size_t>(cat)];
 
+						const int extraOutposts = std::max(0, pHouse->ConYards.Count - 1);
+
 						if (cat == 0)
 						{
-							effCatCap = std::min(effCatCap, 2);
+							// v1-parity Barracks scaling: scales with refineries, outposts, and surplus cash up to difficulty cap (4/10/20)
+							const int bankBarBonus = (money >= 15000 ? 4 : (money >= 6000 ? 2 : (money >= 2500 ? 1 : 0)));
+							const int ecoBarCap = std::max(2, 1 + ownedRefineries / 2 + extraOutposts + bankBarBonus);
+							effCatCap = std::min(effCatCap, ecoBarCap);
 						}
 						else if (cat == 1)
 						{
-							// Anti-bankruptcy War Factory ceiling: scale smoothly with real economy so $4 bases
-							// cannot spam 10+ empty War Factories, while rich booms still scale to 10..20 like v1.
-							const int ecoWfCap = std::max(2, ownedRefineries + (money >= 15000 ? 4 : 0));
+							// v1-parity War Factory scaling: scales early with refineries, outposts, and floating cash up to 4/10/20..26
+							const int bankWfBonus = (money >= 30000 ? 8 : (money >= 15000 ? 5 : (money >= 8000 ? 3 : (money >= 3500 ? 2 : 0))));
+							const int ecoWfCap = std::max(2, ownedRefineries + extraOutposts + bankWfBonus);
 							effCatCap = std::min(effCatCap, ecoWfCap);
 						}
 
@@ -1120,16 +1135,23 @@ namespace NeuralAIv2
 						}
 					}
 
-					// Airpad / Helipad Shield: never spam airpads before first War Factory and cap duplicates at 2
+					// Airpad / Helipad Dock-Demand Rule (v1 parity): never cap 1-dock helipads at 2; follow real
+					// pHouse->AirportDocks vs ownedDockingAircraft so air fleets scale freely while keeping free docks.
 					if (!isInProg && IsAirpadStructV2(pBld))
 					{
 						if (pHouse->NumWarFactories == 0 && hasLegalWarFactory)
 							continue;
 
+						const int diffIdx = static_cast<int>(pHouse->GetAIDifficultyIndex());
+						const int airDocksFloor = diffIdx >= 2 ? 2 : 4;
+						const int wantedFreeDocks = diffIdx >= 2 ? 1 : 2;
+						const int freeAirDocks = pHouse->AirportDocks - ownedDockingAircraft;
+						const bool needsMoreDocks = (pHouse->AirportDocks < airDocksFloor)
+							|| (freeAirDocks < wantedFreeDocks && idleDockedAircraft < 16);
 						const int ownedThisPad = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pBld, pHouse);
-						const bool isNewForeignPad = ownedThisPad == 0 && ownedRefineries >= 2 && ownedAirpads < 4;
+						const bool isNewForeignPad = ownedThisPad == 0 && ownedRefineries >= 2 && ownedAirpads < 6;
 
-						if (!isNewForeignPad && ownedAirpads >= 2)
+						if (!isNewForeignPad && !needsMoreDocks)
 							continue;
 					}
 
@@ -1158,14 +1180,17 @@ namespace NeuralAIv2
 							continue;
 					}
 
-					// Shipyard Duplicate Shield: avoid wasting credits on 2nd Shipyard before strong economy
-					// (still allow unlocking a brand-new captured faction's Shipyard once ownedRefineries >= 2)
+					// Shipyard Scaling (v1 parity): island/water-separated maps scale to full difficulty cap (4/10/20);
+					// secondary water maps scale 1/2/3 by difficulty (plus captured foreign shipyards).
 					if (!isInProg && cat == 2 && facCatCounts[2] >= 1)
 					{
+						const int diffIdx = static_cast<int>(pHouse->GetAIDifficultyIndex());
+						const int maxNonIslandYards = diffIdx >= 2 ? 1 : (diffIdx == 1 ? 2 : 3);
+						const int maxYards = mapNeedsWaterTransport ? facCatCaps[2] : maxNonIslandYards;
 						const int ownedThisYard = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pBld, pHouse);
-						const bool isNewForeignYard = ownedThisYard == 0 && ownedRefineries >= 2 && facCatCounts[2] < 4;
+						const bool isNewForeignYard = ownedThisYard == 0 && ownedRefineries >= 2 && facCatCounts[2] < maxYards;
 
-						if (!isNewForeignYard && (facCatCounts[2] >= 2 || ownedRefineries < 3 || money < 3500))
+						if (!isNewForeignYard && (facCatCounts[2] >= maxYards || (ownedRefineries < 2 && money < 3000)))
 							continue;
 					}
 

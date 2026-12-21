@@ -9015,7 +9015,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 		// Slot 59 (Crate Pickup): Send any idle vehicle (or non-engaged vehicle near a crate)
 		// to collect the nearest visible reachable Crate within 18 cells!
-		if (!useV2 && (isUnitIdle || (!IsFootActivelyAttackingOrMovingToEnemy(pUnit) && (IsAITickWindow(45, 15))))
+		if ((!useV2 || (NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pUnit) && !IsInLandTaxi(pHouse, pUnit->UniqueID)))
+			&& (isUnitIdle || (!IsFootActivelyAttackingOrMovingToEnemy(pUnit) && (IsAITickWindow(45, 15))))
 			&& !pType->Harvester && !pType->ResourceGatherer
 			&& !(pType->DeploysInto && pType->DeploysInto->ConstructionYard))
 		{
@@ -10248,7 +10249,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 		// Slot 59 (Crate Pickup): Send any idle infantry (or non-engaged infantry near a crate)
 		// to pick up the nearest visible reachable Crate within 14 cells!
-		if (!useV2 && (isIdle || (!IsFootActivelyAttackingOrMovingToEnemy(pInf) && (IsAITickWindow(45, 15))))
+		if ((!useV2 || (NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pInf) && !IsInLandTaxi(pHouse, pInf->UniqueID)))
+			&& (isIdle || (!IsFootActivelyAttackingOrMovingToEnemy(pInf) && (IsAITickWindow(45, 15))))
 			&& !pInf->Type->Engineer)
 		{
 			if (CellClass* pNearCrate = findNearestReachableCrateForFoot(pInf, 14))
