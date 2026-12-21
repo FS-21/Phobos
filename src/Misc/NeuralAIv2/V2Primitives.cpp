@@ -846,10 +846,14 @@ namespace NeuralAIv2
 			int32_t oldestFrame = INT32_MAX;
 			int victimTier = 4; // 0 = 0-unit directive/SW, 1 = routine combat, 2 = urgent defend/retreat, 3 = in-flight ferry/MCV/SpecOps
 
+			const int32_t now = Unsorted::CurrentFrame;
+
 			for (size_t i = 0; i < state.ActiveTasks.size(); ++i)
 			{
 				auto const& t = state.ActiveTasks[i];
-				const bool urgent = t.Primitive == V2PrimitiveId::RetreatAndRegroup
+				const bool freshLargeRetreat = t.Primitive == V2PrimitiveId::RetreatAndRegroup
+					&& t.MemberUids.size() >= 4u && now >= t.CreatedFrame && (now - t.CreatedFrame) < 600;
+				const bool urgent = freshLargeRetreat
 					|| (t.Primitive == V2PrimitiveId::DefendOrInterceptZone
 						&& t.Posture == static_cast<uint8_t>(V2Posture::HoldOrSpecial));
 				const bool nonUnitDirective = t.MemberUids.empty()
@@ -2522,10 +2526,12 @@ namespace NeuralAIv2
 		const bool hasSpecOps = (outMasks.RoleHasEligibleUnitMask & RoleBit(V2RoleId::SpecOpsEngSpy)) != 0u;
 
 		uint32_t attackNodes = 0u;
+		uint32_t probeAttackNodes = 0u;
 		uint32_t harassNodes = 0u;
+		uint32_t probeHarassNodes = 0u;
 		uint32_t defendNodes = 0u;
 		uint32_t urgentDefendNodes = 0u;
-		uint32_t retreatNodes = 1u;
+		uint32_t retreatNodes = 0u;
 		uint32_t scoutNodes = 0u;
 		uint32_t assaultNodes = 0u;
 		uint32_t airNodes = 0u;
@@ -2534,6 +2540,22 @@ namespace NeuralAIv2
 		uint32_t expandNodes = 0u;
 		uint32_t swNodes = 0u;
 		bool hasWaterCrossNode = false;
+		int activeRetreatCount = 0;
+		uint32_t activeRetreatNodeMask = 0u;
+
+		if (pTaskState)
+		{
+			for (auto const& t : pTaskState->ActiveTasks)
+			{
+				if (t.Primitive == V2PrimitiveId::RetreatAndRegroup && !t.MemberUids.empty())
+				{
+					++activeRetreatCount;
+
+					if (t.TargetNodeId < MAX_SPATIAL_NODES)
+						activeRetreatNodeMask |= (1u << t.TargetNodeId);
+				}
+			}
+		}
 
 		for (uint8_t n = 0u; n < nCount; ++n)
 		{
@@ -2553,16 +2575,20 @@ namespace NeuralAIv2
 			const bool exploredEmptyOrOwn = !hasEnemy && stats.EnemyEcoVal == 0
 				&& (stats.OwnBuildingCost > 0 || stats.VisionStateQ10 >= 1024);
 
-			if (n > 0u && (hasEnemy
-				|| (!exploredEmptyOrOwn && (meta.AnchorFlags & (AnchorFrontline | AnchorBridge | AnchorOreField)) != 0u)))
+			if (n > 0u)
 			{
-				attackNodes |= bit;
+				if (hasEnemy)
+					attackNodes |= bit;
+				else if (!exploredEmptyOrOwn && (meta.AnchorFlags & (AnchorFrontline | AnchorBridge | AnchorOreField)) != 0u)
+					probeAttackNodes |= bit;
 			}
 
-			if (n > 0u && (stats.EnemyEcoVal > 0
-				|| (!exploredEmptyOrOwn && (meta.AnchorFlags & (AnchorOreField | AnchorEnemyBase | AnchorTechBuilding)) != 0u)))
+			if (n > 0u)
 			{
-				harassNodes |= bit;
+				if (stats.EnemyEcoVal > 0 || stats.EnemyBuildingCost > 0 || (meta.AnchorFlags & AnchorEnemyBase) != 0u)
+					harassNodes |= bit;
+				else if (!exploredEmptyOrOwn && (meta.AnchorFlags & (AnchorOreField | AnchorTechBuilding)) != 0u)
+					probeHarassNodes |= bit;
 			}
 
 			const bool isOwnNode = n == 0u || stats.OwnBuildingCost > 0 || stats.OwnConYardOrMcvCount > 0;
@@ -2578,8 +2604,11 @@ namespace NeuralAIv2
 				defendNodes |= bit;
 			}
 
-			if (stats.OwnBuildingCost > 0 || stats.OwnConYardOrMcvCount > 0 || n == 0u)
+			if (activeRetreatCount < 2 && (activeRetreatNodeMask & bit) == 0u
+				&& (stats.OwnBuildingCost > 0 || stats.OwnConYardOrMcvCount > 0 || n == 0u))
+			{
 				retreatNodes |= bit;
+			}
 
 			if (n > 0u && (stats.IntelStalenessQ10 >= 256 || stats.VisionStateQ10 < 1024
 				|| (meta.AnchorFlags & AnchorUnscoutedSt) != 0u))
@@ -2668,7 +2697,10 @@ namespace NeuralAIv2
 		}
 
 		if (attackNodes == 0u)
-			attackNodes = nonHomeNodesMask;
+			attackNodes = probeAttackNodes != 0u ? probeAttackNodes : nonHomeNodesMask;
+
+		if (harassNodes == 0u)
+			harassNodes = probeHarassNodes;
 
 		if (scoutNodes == 0u)
 			scoutNodes = nonHomeNodesMask;
@@ -3946,7 +3978,8 @@ namespace NeuralAIv2
 				continue;
 			}
 
-			if (task.Primitive == V2PrimitiveId::RetreatAndRegroup && aliveCount > 0 && inZoneCount * 5 >= aliveCount * 4)
+			if (task.Primitive == V2PrimitiveId::RetreatAndRegroup && aliveCount > 0
+				&& (inZoneCount * 5 >= aliveCount * 4 || (elapsed >= 450 && inZoneCount > 0)))
 			{
 				task.OutcomeFlags |= OutcomeSuccess;
 				task.State = V2TaskState::Completed;
