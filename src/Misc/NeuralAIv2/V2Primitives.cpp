@@ -623,6 +623,9 @@ namespace NeuralAIv2
 			ReleaseAllTaskMembers(pHouse, task);
 		}
 
+		BuildingClass* FindSpecOpsBuildingInNode(const HouseClass* pHouse, CellStruct anchorCell,
+			uint8_t posture) noexcept;
+
 		void EnforceActiveTaskCapacity(HouseClass* pHouse, V2HouseRuntimeState& state) noexcept
 		{
 			if (state.ActiveTasks.size() < V2MaxActiveTasks)
@@ -630,7 +633,7 @@ namespace NeuralAIv2
 
 			int victimIdx = -1;
 			int32_t oldestFrame = INT32_MAX;
-			int victimTier = 4; // 0 = 0-unit directive/SW, 1 = routine combat, 2 = urgent defend/retreat, 3 = in-flight MCV/colonization
+			int victimTier = 4; // 0 = 0-unit directive/SW, 1 = routine combat, 2 = urgent defend/retreat, 3 = in-flight ferry/MCV/SpecOps
 
 			for (size_t i = 0; i < state.ActiveTasks.size(); ++i)
 			{
@@ -641,11 +644,27 @@ namespace NeuralAIv2
 				const bool nonUnitDirective = t.MemberUids.empty()
 					&& (t.Primitive == V2PrimitiveId::ExpandOrFortifyZone
 						|| t.Primitive == V2PrimitiveId::SuperweaponStrikeZone);
-				const bool activeMcvColonization = !t.MemberUids.empty()
-					&& (t.Primitive == V2PrimitiveId::ExpandOrFortifyZone
-						|| t.Primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone)
-					&& (t.RoleMask & RoleBit(V2RoleId::HarvesterMCV)) != 0u;
-				const int tier = nonUnitDirective ? 0 : (activeMcvColonization ? 3 : (urgent ? 2 : 1));
+				bool hasInFlightFerry = false;
+
+				for (const DWORD uid : t.MemberUids)
+				{
+					if (auto const* pLease = FindUnitLeaseConst(state, uid))
+					{
+						if (pLease->Mode == V2LeaseMode::TransportOp)
+						{
+							hasInFlightFerry = true;
+							break;
+						}
+					}
+				}
+
+				const bool protectedStrategicOp = !t.MemberUids.empty()
+					&& (hasInFlightFerry
+						|| t.Primitive == V2PrimitiveId::SpecOpsZone
+						|| ((t.Primitive == V2PrimitiveId::ExpandOrFortifyZone
+								|| t.Primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone)
+							&& (t.RoleMask & RoleBit(V2RoleId::HarvesterMCV)) != 0u));
+				const int tier = nonUnitDirective ? 0 : (protectedStrategicOp ? 3 : (urgent ? 2 : 1));
 
 				if (victimIdx < 0 || tier < victimTier
 					|| (tier == victimTier && t.CreatedFrame < oldestFrame))
@@ -875,13 +894,41 @@ namespace NeuralAIv2
 					continue;
 				}
 
-				if ((primitive == V2PrimitiveId::ScoutZone || primitive == V2PrimitiveId::AttackZone)
-					&& pFoot->WhatAmI() == AbstractType::Infantry)
+				if (pFoot->WhatAmI() == AbstractType::Infantry)
 				{
-					auto const pInfType = static_cast<const InfantryClass*>(pFoot)->Type;
+					auto const pInf = static_cast<const InfantryClass*>(pFoot);
+					auto const pInfType = pInf->Type;
 
-					if (pInfType && (pInfType->Engineer || (pInfType->Infiltrate && pInfType->Agent)))
+					if ((primitive == V2PrimitiveId::ScoutZone || primitive == V2PrimitiveId::AttackZone)
+						&& pInfType && (pInfType->Engineer || (pInfType->Infiltrate && pInfType->Agent)))
+					{
 						continue;
+					}
+
+					// Never pull an Engineer away from a capture already in progress or right next to it
+					// on the same ground landmass (prevents re-ferrying landed Engineers off a tech island).
+					if (pInfType && pInfType->Engineer)
+					{
+						if (pInf->CurrentMission == Mission::Enter)
+							continue;
+
+						const CellStruct engCell = pInf->GetMapCoords();
+
+						if (ManhattanDist(engCell, targetCell) > 12)
+						{
+							if (BuildingClass* const pNearCap = FindSpecOpsBuildingInNode(pHouse, engCell, static_cast<uint8_t>(V2Posture::Standard)))
+							{
+								const int engZone = MapClass::Instance.GetMovementZoneType(engCell, MovementZone::Normal, pInf->OnBridge);
+								const int capZone = MapClass::Instance.GetMovementZoneType(pNearCap->GetMapCoords(), MovementZone::Normal, false);
+
+								if (ManhattanDist(engCell, pNearCap->GetMapCoords()) <= 12
+									&& (engZone <= 1 || capZone <= 1 || engZone == capZone))
+								{
+									continue;
+								}
+							}
+						}
+					}
 				}
 
 				if (primitive == V2PrimitiveId::AirStrikeZone)
@@ -2767,6 +2814,37 @@ namespace NeuralAIv2
 				GuideAndDeployMcvOnSameLandmassV2(pHouse, pUnit, here, 0u, 0u);
 			}
 		}
+
+		// Landed-Engineer capture safety sweep: any free Engineer already standing next to an
+		// uncaptured capturable building on the same landmass finishes the capture instead of idling.
+		for (auto const pInf : InfantryClass::Array)
+		{
+			if (!pInf || pInf->Owner != pHouse || !pInf->IsAlive || pInf->InLimbo
+				|| !pInf->Type || !pInf->Type->Engineer || pInf->CurrentMission == Mission::Enter)
+			{
+				continue;
+			}
+
+			if (auto const* pLease = FindUnitLease(*pState, pInf->UniqueID))
+			{
+				if (pLease->Mode == V2LeaseMode::TransportOp)
+					continue;
+			}
+
+			const CellStruct here = pInf->GetMapCoords();
+
+			if (BuildingClass* const pNearCap = FindSpecOpsBuildingInNode(pHouse, here, static_cast<uint8_t>(V2Posture::Standard)))
+			{
+				const int engZone = MapClass::Instance.GetMovementZoneType(here, MovementZone::Normal, pInf->OnBridge);
+				const int capZone = MapClass::Instance.GetMovementZoneType(pNearCap->GetMapCoords(), MovementZone::Normal, false);
+
+				if (ManhattanDist(here, pNearCap->GetMapCoords()) <= 12
+					&& (engZone <= 1 || capZone <= 1 || engZone == capZone))
+				{
+					NeuralAIv1Muscles::OrderFootToEnter(pInf, pNearCap);
+				}
+			}
+		}
 	}
 
 	// V2Bridge.h transport-op callbacks (NeuralOpClient::CommanderTask)
@@ -2790,17 +2868,48 @@ namespace NeuralAIv2
 		if (!pTask)
 		{
 			DetachUnitFromTask(pHouse, pFoot->UniqueID, taskId);
+			const CellStruct fallbackGoal = (targetCell != CellStruct::Empty) ? targetCell : pFoot->GetMapCoords();
+			V2SyncArchiveTarget(pFoot, fallbackGoal);
 
 			if (IsDeployerVehicle(pFoot))
 			{
 				auto const pUnitMcv = static_cast<UnitClass*>(pFoot);
-				const CellStruct fallbackGoal = (targetCell != CellStruct::Empty) ? targetCell : pFoot->GetMapCoords();
-				V2SyncArchiveTarget(pFoot, fallbackGoal);
 				GuideAndDeployMcvOnSameLandmassV2(pHouse, pUnitMcv, fallbackGoal, taskId, targetNodeId);
 				return;
 			}
 
-			V2SyncArchiveTarget(pFoot, pFoot->GetMapCoords());
+			if (auto* const pInf = abstract_cast<InfantryClass*>(pFoot))
+			{
+				if (pInf->Type && (pInf->Type->Engineer || (pInf->Type->Infiltrate && pInf->Type->Agent)))
+				{
+					const uint8_t specPosture = pInf->Type->Engineer
+						? static_cast<uint8_t>(V2Posture::Standard)
+						: static_cast<uint8_t>(V2Posture::Cautious);
+					BuildingClass* pSpecTarget = FindSpecOpsBuildingInNode(pHouse, fallbackGoal, specPosture);
+
+					if (!pSpecTarget)
+						pSpecTarget = FindSpecOpsBuildingInNode(pHouse, pInf->GetMapCoords(), specPosture);
+
+					if (pSpecTarget)
+					{
+						NeuralAIv1Muscles::OrderFootToEnter(pInf, pSpecTarget);
+						return;
+					}
+
+					if (CellClass* const pFallbackCell = MapClass::Instance.TryGetCellAt(fallbackGoal))
+					{
+						NeuralAIv1Muscles::IssueMoveOrder(pInf, pFallbackCell, 2.0);
+						return;
+					}
+				}
+			}
+
+			if (CellClass* const pFallbackCell = MapClass::Instance.TryGetCellAt(fallbackGoal))
+			{
+				NeuralAIv1Muscles::OrderFootToAttackMove(pFoot, pFallbackCell);
+				return;
+			}
+
 			pFoot->QueueMission(Mission::Guard, false);
 			return;
 		}
