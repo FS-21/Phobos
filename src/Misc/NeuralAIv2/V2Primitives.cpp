@@ -959,6 +959,7 @@ namespace NeuralAIv2
 				else if (pLease && pLease->TaskId != V2TaskNone)
 				{
 					if (pLease->Mode == V2LeaseMode::TransportOp
+						|| pLease->Mode == V2LeaseMode::EnterOrDeploy
 						|| (pLease->Flags & V2LeaseFlag_InRepairDetour) != 0u)
 					{
 						continue;
@@ -1784,7 +1785,24 @@ namespace NeuralAIv2
 						&& (hasTechOrBld || stats.EnemyGroundArmyVal > 0));
 
 				if (specMatch)
-					specOpsNodes |= bit;
+				{
+					bool alreadyActiveSpecOps = false;
+
+					if (pTaskState)
+					{
+						for (auto const& t : pTaskState->ActiveTasks)
+						{
+							if (t.Primitive == V2PrimitiveId::SpecOpsZone && t.TargetNodeId == n && !t.MemberUids.empty())
+							{
+								alreadyActiveSpecOps = true;
+								break;
+							}
+						}
+					}
+
+					if (!alreadyActiveSpecOps)
+						specOpsNodes |= bit;
+				}
 			}
 
 			if (stats.OwnBuildingCost > 0 || (meta.AnchorFlags & (AnchorOreField | AnchorNavalOrIsland | AnchorFrontline)) != 0u)
@@ -2734,6 +2752,15 @@ namespace NeuralAIv2
 				continue;
 			}
 
+			if (task.Primitive == V2PrimitiveId::SpecOpsZone && elapsed >= 90 && inTransitCount == 0
+				&& (inZoneCount > 0 || IsCellExploredByV2(pHouse, task.AnchorCell))
+				&& FindSpecOpsBuildingInNode(pHouse, task.AnchorCell, task.Posture) == nullptr)
+			{
+				task.OutcomeFlags |= OutcomeSuccess;
+				task.State = V2TaskState::Completed;
+				continue;
+			}
+
 			if (task.Primitive == V2PrimitiveId::DefendOrInterceptZone && elapsed >= 450
 				&& task.TargetNodeId < graph.NodeCount)
 			{
@@ -2918,7 +2945,10 @@ namespace NeuralAIv2
 		pTask->LastProgressFrame = Unsorted::CurrentFrame;
 		const CellStruct goalCell = targetCell != CellStruct::Empty ? targetCell : pTask->AnchorCell;
 
-		SetUnitLeaseMode(pHouse, pFoot->UniqueID, V2LeaseMode::Transit, V2TaskPriority::RoutineTask, goalCell);
+		const V2LeaseMode postLandMode = (pTask->Primitive == V2PrimitiveId::SpecOpsZone || IsDeployerVehicle(pFoot))
+			? V2LeaseMode::EnterOrDeploy
+			: V2LeaseMode::Transit;
+		SetUnitLeaseMode(pHouse, pFoot->UniqueID, postLandMode, V2TaskPriority::RoutineTask, goalCell);
 		V2SyncArchiveTarget(pFoot, pTask->AnchorCell);
 
 		if (pTask->Primitive == V2PrimitiveId::SpecOpsZone)
