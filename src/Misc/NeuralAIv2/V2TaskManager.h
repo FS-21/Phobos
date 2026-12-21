@@ -25,6 +25,8 @@ namespace NeuralAIv2
 		std::array<ZoneBuildDirective, V2ZoneBuildDirectiveCapacity> BuildDirectives {};
 		uint32_t AuditDivertedUnits { 0u };
 		uint32_t AuditArchiveFixes { 0u };
+		CellStruct IncomingHostileSwCell { CellStruct::Empty };
+		int32_t IncomingHostileSwFrame { -100000 };
 	};
 
 	// Reset and house configuration hooks invoked by lifecycle and commander

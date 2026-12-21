@@ -3409,6 +3409,21 @@ DEFINE_HOOK(0x44A010, BuildingClass_Mission_Selling_SetUnitHealthPercentage, 0xA
 	return SkipGameCode;
 }
 
+// Guard vanilla null dereference when deploying an MCV for a house whose Base.BaseNodes
+// array is empty (e.g. custom AI countries whose BuildWeapons list failed to populate BaseNodes).
+DEFINE_HOOK(0x7398E4, UnitClass_TryToDeploy_BaseNodesNullCheck, 0x9)
+{
+	enum { SkipWrite = 0x7398ED };
+
+	GET(HouseClass* const, pHouse, EAX);
+	GET(const CellStruct, cell, ESI);
+
+	if (pHouse && pHouse->Base.BaseNodes.Count > 0 && pHouse->Base.BaseNodes.Items)
+		pHouse->Base.BaseNodes.Items[0].MapCoords = cell;
+
+	return SkipWrite;
+}
+
 DEFINE_HOOK(0x73992B, UnitClass_TryToDeploy_SetBuildingHealthPercentage, 0x7)
 {
 	enum { SkipGameCode = 0x739956 };

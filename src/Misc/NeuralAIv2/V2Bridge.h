@@ -117,6 +117,9 @@ namespace NeuralAIv1Muscles
 	bool IsOutOfNavalReach(FootClass* pFoot, CellStruct target, int rangeLeptons) noexcept;
 	bool OrderWallBreach(FootClass* pFoot, CellStruct wallCell) noexcept;
 	bool AdvanceSpyInfiltration(HouseClass* pHouse, InfantryClass* pSpy, BuildingClass* pTarget) noexcept;
+	BuildingClass* PickBridgeRepairHut(HouseClass* pHouse, int& outSpan) noexcept;
+	void NoteBridgeRepairWorker(HouseClass* pHouse, int spanIndex, TechnoClass* pWorker, bool dispatched) noexcept;
+	CellStruct PickBridgeDemolitionCell(HouseClass* pHouse, CellStruct nearCell, int maxDistCells) noexcept;
 	CellStruct ScoutStandoffCell(HouseClass* pHouse, CellStruct target, CellStruct home) noexcept;
 	void SendScoutHome(HouseClass* pHouse, FootClass* pFoot) noexcept;
 	bool CanBuildUnderHumanRules(HouseClass* pHouse, TechnoTypeClass* pType) noexcept;

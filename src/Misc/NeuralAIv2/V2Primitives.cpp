@@ -23,6 +23,7 @@
 #include <Unsorted.h>
 #include <WarheadTypeClass.h>
 #include <WeaponTypeClass.h>
+#include <Ext/Rules/Body.h>
 #include <Ext/SWType/Body.h>
 #include <Ext/TechnoType/Body.h>
 #include <Ext/Unit/Body.h>
@@ -1556,6 +1557,25 @@ namespace NeuralAIv2
 				else if (pBld->Type->Refinery || pBld->Type->ResourceDestination)
 					score += 300;
 
+				if (pBld->Occupants.Count > 0)
+				{
+					score += 900;
+
+					for (int slot = 0; slot < 2; ++slot)
+					{
+						auto const pWS = pFoot->GetWeapon(slot);
+						const WeaponTypeClass* const pW = pWS ? pWS->WeaponType : nullptr;
+
+						if (pW && pW->Warhead
+							&& (pW->Warhead->PenetratesBunker || pW->Warhead->Fire
+								|| pW->Warhead->Radiation || pW->Warhead->Poison || pW->Warhead->Culling))
+						{
+							score += 1200;
+							break;
+						}
+					}
+				}
+
 				if (!pBest || score > bestScore || (score == bestScore && pBld->UniqueID < bestUid))
 				{
 					pBest = pBld;
@@ -1854,12 +1874,22 @@ namespace NeuralAIv2
 				}
 			}
 
-			// 3. Engineer: capture neutral or enemy Capturable building
+			// 3. Engineer: capture neutral or enemy Capturable building, or repair a broken bridge hut
 			if (pInfType->Engineer)
 			{
 				BuildingClass* pCapBld = (pDefaultBld && pDefaultBld->Type && pDefaultBld->Type->Capturable)
 					? pDefaultBld
 					: FindSpecOpsBuildingInNode(pHouse, anchorCell, static_cast<uint8_t>(V2Posture::Standard));
+				int bridgeSpan = -1;
+
+				if (!pCapBld)
+				{
+					if (BuildingClass* const pHut = NeuralAIv1Muscles::PickBridgeRepairHut(pHouse, bridgeSpan))
+					{
+						if (ManhattanDist(pHut->GetMapCoords(), anchorCell) <= 24)
+							pCapBld = pHut;
+					}
+				}
 
 				if (pCapBld)
 				{
@@ -1868,6 +1898,10 @@ namespace NeuralAIv2
 					if (allowCrossWater && infZone > 1 && bldZone > 1 && infZone != bldZone)
 					{
 						IssueMemberGroundOrTransportOrder(pHouse, task, pInf, pCapBld->GetMapCoords(), true, false);
+
+						if (bridgeSpan >= 0)
+							NeuralAIv1Muscles::NoteBridgeRepairWorker(pHouse, bridgeSpan, pInf, true);
+
 						return true;
 					}
 
@@ -1875,11 +1909,19 @@ namespace NeuralAIv2
 						&& ManhattanDist(pInf->GetMapCoords(), pCapBld->GetMapCoords()) >= 16
 						&& NeuralAIv1Muscles::TryBookCommanderLandTaxi(pHouse, pInf, pCapBld->GetMapCoords(), infZone, true))
 					{
+						if (bridgeSpan >= 0)
+							NeuralAIv1Muscles::NoteBridgeRepairWorker(pHouse, bridgeSpan, pInf, true);
+
 						return true;
 					}
 
 					if (NeuralAIv1Muscles::OrderFootToEnter(pInf, pCapBld))
+					{
+						if (bridgeSpan >= 0)
+							NeuralAIv1Muscles::NoteBridgeRepairWorker(pHouse, bridgeSpan, pInf, true);
+
 						return true;
+					}
 				}
 			}
 
@@ -2036,6 +2078,94 @@ namespace NeuralAIv2
 			}
 		}
 
+		bool WouldShieldKillFriendlyInfantryV2(const HouseClass* pHouse, CellStruct center, bool isForceShield) noexcept
+		{
+			auto const pRules = RulesExt::Global();
+
+			for (auto const pInf : InfantryClass::Array)
+			{
+				if (!pInf || !pInf->IsAlive || pInf->InLimbo || !pInf->Owner || !pInf->Type)
+					continue;
+
+				if (!pHouse->IsAlliedWith(pInf->Owner) || pInf->Owner->IsNeutral())
+					continue;
+
+				if (ManhattanDist(pInf->GetMapCoords(), center) > 2)
+					continue;
+
+				auto const pTypeExt = TechnoTypeExt::TryFetch(pInf->Type);
+				const IronCurtainEffect eff = isForceShield
+					? (pTypeExt && pTypeExt->ForceShield_Effect.isset()
+						? pTypeExt->ForceShield_Effect.Get()
+						: (pInf->Type->Organic ? pRules->ForceShield_EffectOnOrganics.Get() : IronCurtainEffect::Invulnerable))
+					: (pTypeExt && pTypeExt->IronCurtain_Effect.isset()
+						? pTypeExt->IronCurtain_Effect.Get()
+						: (pInf->Type->Organic ? pRules->IronCurtain_EffectOnOrganics.Get() : IronCurtainEffect::Invulnerable));
+
+				if (eff == IronCurtainEffect::Kill)
+					return true;
+			}
+
+			return false;
+		}
+
+		CellStruct FindBestArmoredClusterCellV2(const HouseClass* pHouse, CellStruct anchor, int maxRadiusCells,
+			bool ownOnly, bool checkShieldSafety) noexcept
+		{
+			CellStruct bestCell = CellStruct::Empty;
+			int bestScore = 0;
+			DWORD bestUid = 0u;
+
+			for (auto const pU : UnitClass::Array)
+			{
+				if (!pU || !pU->IsAlive || pU->InLimbo || !pU->Owner || !pU->Type || pU->IsIronCurtained())
+					continue;
+
+				if (ownOnly ? (pU->Owner != pHouse) : (!pHouse->IsAlliedWith(pU->Owner) || pU->Owner->IsNeutral()))
+					continue;
+
+				if (pU->Type->Organic || pU->Type->Harvester || pU->Type->ResourceGatherer || IsDeployerVehicle(pU))
+					continue;
+
+				const CellStruct uc = pU->GetMapCoords();
+
+				if (maxRadiusCells > 0 && anchor != CellStruct::Empty && ManhattanDist(uc, anchor) > maxRadiusCells)
+					continue;
+
+				if (checkShieldSafety && WouldShieldKillFriendlyInfantryV2(pHouse, uc, false))
+					continue;
+
+				int score = UnitValueEstimate(pU->Type);
+
+				if (pU->Target != nullptr)
+					score += 400;
+
+				for (auto const pOther : UnitClass::Array)
+				{
+					if (!pOther || pOther == pU || !pOther->IsAlive || pOther->InLimbo || !pOther->Owner || !pOther->Type)
+						continue;
+
+					if (ownOnly ? (pOther->Owner != pHouse) : (!pHouse->IsAlliedWith(pOther->Owner) || pOther->Owner->IsNeutral()))
+						continue;
+
+					if (pOther->Type->Organic || pOther->Type->Harvester || pOther->Type->ResourceGatherer || IsDeployerVehicle(pOther))
+						continue;
+
+					if (ManhattanDist(pOther->GetMapCoords(), uc) <= 2)
+						score += UnitValueEstimate(pOther->Type);
+				}
+
+				if (score > bestScore || (score == bestScore && pU->UniqueID < bestUid))
+				{
+					bestScore = score;
+					bestCell = uc;
+					bestUid = pU->UniqueID;
+				}
+			}
+
+			return bestCell;
+		}
+
 		bool DispatchSuperweaponStrike(HouseClass* pHouse, V2TacticalTask& task, const V2SpatialGraph& graph) noexcept
 		{
 			if (!pHouse || task.TargetNodeId >= graph.NodeCount)
@@ -2102,12 +2232,56 @@ namespace NeuralAIv2
 					targetCell = pKeyEnemy->GetMapCoords();
 			}
 
+			if (pChosen->Type->Type == SuperWeaponType::IronCurtain)
+			{
+				CellStruct icCell = FindBestArmoredClusterCellV2(pHouse, task.AnchorCell, 18, false, true);
+
+				if (icCell == CellStruct::Empty)
+					icCell = FindBestArmoredClusterCellV2(pHouse, CellStruct::Empty, 0, false, true);
+
+				if (icCell == CellStruct::Empty)
+				{
+					for (auto const pFriendlyBld : BuildingClass::Array)
+					{
+						if (!pFriendlyBld || pFriendlyBld->InLimbo || !pFriendlyBld->IsAlive || !pFriendlyBld->Owner
+							|| !pFriendlyBld->Type || pFriendlyBld->IsIronCurtained())
+						{
+							continue;
+						}
+
+						if (!pHouse->IsAlliedWith(pFriendlyBld->Owner) || pFriendlyBld->Owner->IsNeutral())
+							continue;
+
+						const bool isCrit = pFriendlyBld->Type->ToProtect
+							|| pFriendlyBld->Type->ConstructionYard
+							|| pFriendlyBld->Type->Factory == AbstractType::UnitType
+							|| pFriendlyBld->Type->SuperWeapon != -1;
+
+						if (isCrit && HealthBelowPercent(pFriendlyBld, 75)
+							&& !WouldShieldKillFriendlyInfantryV2(pHouse, pFriendlyBld->GetMapCoords(), false))
+						{
+							icCell = pFriendlyBld->GetMapCoords();
+							break;
+						}
+					}
+				}
+
+				if (icCell == CellStruct::Empty)
+					return false;
+
+				targetCell = icCell;
+			}
+
 			if (targetCell == CellStruct::Empty || !MapClass::Instance.CoordinatesLegal(targetCell))
 				return false;
 
 			if (pChosen->Type->Type == SuperWeaponType::ChronoSphere && pChronoWarp)
 			{
-				const CellStruct srcCell = SafeNodeCell(graph, 0u);
+				const CellStruct homeAnchor = SafeNodeCell(graph, 0u);
+				CellStruct srcCell = FindBestArmoredClusterCellV2(pHouse, homeAnchor, 28, true, true);
+
+				if (srcCell == CellStruct::Empty)
+					srcCell = FindBestArmoredClusterCellV2(pHouse, CellStruct::Empty, 0, true, true);
 
 				if (srcCell == CellStruct::Empty)
 					return false;
@@ -3590,6 +3764,24 @@ namespace NeuralAIv2
 						NeuralAIv1Muscles::OrderFootAttack(pFoot, pTargetBld);
 						continue;
 					}
+
+					if ((task.Primitive == V2PrimitiveId::AttackZone || task.Primitive == V2PrimitiveId::DefendOrInterceptZone)
+						&& distToAnchor <= 18
+						&& pFoot->WhatAmI() != AbstractType::Aircraft
+						&& !IsDeployerVehicle(pFoot) && !IsHarvesterUnit(pFoot))
+					{
+						const CellStruct bridgeCell = NeuralAIv1Muscles::PickBridgeDemolitionCell(pHouse, task.AnchorCell, 16);
+
+						if (bridgeCell != CellStruct::Empty)
+						{
+							if (CellClass* const pBridgeCell = MapClass::Instance.TryGetCellAt(bridgeCell))
+							{
+								V2SyncArchiveTarget(pFoot, bridgeCell);
+								NeuralAIv1Muscles::OrderFootAttack(pFoot, pBridgeCell);
+								continue;
+							}
+						}
+					}
 				}
 
 				// Transition arrived units into ZoneHold with synced ArchiveTarget (ZERO 3-cell lease expiry!)
@@ -3885,6 +4077,109 @@ namespace NeuralAIv2
 					&& (engZone <= 1 || capZone <= 1 || engZone == capZone))
 				{
 					NeuralAIv1Muscles::OrderFootToEnter(pInf, pNearCap);
+					continue;
+				}
+			}
+
+			int bridgeSpan = -1;
+
+			if (BuildingClass* const pBridgeHut = NeuralAIv1Muscles::PickBridgeRepairHut(pHouse, bridgeSpan))
+			{
+				const CellStruct hutCell = pBridgeHut->GetMapCoords();
+				const int engZone = MapClass::Instance.GetMovementZoneType(here, MovementZone::Normal, pInf->OnBridge);
+				const int hutZone = MapClass::Instance.GetMovementZoneType(hutCell, MovementZone::Normal, false);
+
+				if (engZone <= 1 || hutZone <= 1 || engZone == hutZone)
+				{
+					const bool dispatched = (engZone > 1 && engZone == hutZone && ManhattanDist(here, hutCell) >= 16
+						&& NeuralAIv1Muscles::TryBookCommanderLandTaxi(pHouse, pInf, hutCell, engZone, true))
+						|| NeuralAIv1Muscles::OrderFootToEnter(pInf, pBridgeHut);
+
+					if (dispatched)
+						NeuralAIv1Muscles::NoteBridgeRepairWorker(pHouse, bridgeSpan, pInf, true);
+				}
+			}
+		}
+
+		// Force Shield pure survival reflex: shield critical own/allied buildings against incoming
+		// hostile offensive superweapons or imminent destruction (< 65% HP).
+		if (!NeuralAI::PracticeBlocksSuperWeapons(pHouse))
+		{
+			SuperClass* pForceShield = nullptr;
+
+			for (auto const pSuper : pHouse->Supers)
+			{
+				if (pSuper && pSuper->IsReady && pSuper->Type
+					&& pSuper->Type->Type == SuperWeaponType::ForceShield
+					&& pSuper->CanFire() && !IsSwOnFailedLaunchCooldown(pHouse, pSuper))
+				{
+					pForceShield = pSuper;
+					break;
+				}
+			}
+
+			if (pForceShield)
+			{
+				const bool incomingSw = pState->IncomingHostileSwCell != CellStruct::Empty
+					&& now >= pState->IncomingHostileSwFrame
+					&& (now - pState->IncomingHostileSwFrame) <= 180;
+				CellStruct shieldCell = CellStruct::Empty;
+				int32_t bestShieldScore = -1;
+
+				for (auto const pBld : BuildingClass::Array)
+				{
+					if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Owner || !pBld->Type
+						|| pBld->IsIronCurtained())
+					{
+						continue;
+					}
+
+					if (!pHouse->IsAlliedWith(pBld->Owner) || pBld->Owner->IsNeutral())
+						continue;
+
+					const CellStruct bc = pBld->GetMapCoords();
+					const bool nearIncomingSw = incomingSw && ManhattanDist(bc, pState->IncomingHostileSwCell) <= 8;
+					const bool isCritical = pBld->Type->ToProtect
+						|| pBld->Type->ConstructionYard
+						|| pBld->Type->SuperWeapon != -1
+						|| pBld->Type->Factory == AbstractType::UnitType;
+					const bool lowHpCrit = isCritical && HealthBelowPercent(pBld, 65);
+
+					if (!nearIncomingSw && !lowHpCrit)
+						continue;
+
+					const bool allowInfRisk = nearIncomingSw && (pBld->Type->ToProtect || pBld->Type->ConstructionYard || pBld->Type->SuperWeapon != -1);
+
+					if (!allowInfRisk && WouldShieldKillFriendlyInfantryV2(pHouse, bc, true))
+						continue;
+
+					int32_t score = pBld->Type->Cost > 0 ? pBld->Type->Cost : 500;
+
+					if (pBld->Type->ToProtect)
+						score += 10000;
+					else if (pBld->Type->ConstructionYard)
+						score += 6000;
+					else if (pBld->Type->SuperWeapon != -1)
+						score += 5500;
+
+					if (nearIncomingSw)
+						score += 5000;
+
+					if (score > bestShieldScore)
+					{
+						bestShieldScore = score;
+						shieldCell = bc;
+					}
+				}
+
+				if (shieldCell != CellStruct::Empty && MapClass::Instance.CoordinatesLegal(shieldCell))
+				{
+					pForceShield->Launch(shieldCell, false);
+
+					if (pForceShield->IsReady)
+						MarkSwFailedLaunchCooldown(pHouse, pForceShield);
+					else
+						pState->IncomingHostileSwFrame = -100000;
 				}
 			}
 		}
@@ -4231,8 +4526,55 @@ namespace NeuralAIv2
 
 	void NotifyPrimitivesSuperWeaponLaunched(SuperClass* pSuper, CellStruct cell) noexcept
 	{
-		(void)pSuper;
-		(void)cell;
+		if (!pSuper || !pSuper->Type || !pSuper->Owner || cell == CellStruct::Empty)
+			return;
+
+		const SuperWeaponType swt = pSuper->Type->Type;
+
+		if (swt == SuperWeaponType::SpyPlane || swt == SuperWeaponType::PsychicReveal
+			|| swt == SuperWeaponType::ChronoWarp || swt == SuperWeaponType::ForceShield
+			|| swt == SuperWeaponType::IronCurtain || swt == SuperWeaponType::ParaDrop
+			|| swt == SuperWeaponType::AmerParaDrop)
+		{
+			return;
+		}
+
+		const int32_t now = Unsorted::CurrentFrame;
+
+		for (auto const pHouse : HouseClass::Array)
+		{
+			if (!pHouse || pHouse->Defeated || !UseV2Commander(pHouse)
+				|| !IsHostileHouse(pHouse, pSuper->Owner))
+			{
+				continue;
+			}
+
+			bool threatensOwnOrAlly = false;
+
+			for (auto const pBld : BuildingClass::Array)
+			{
+				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Owner || !pBld->Type)
+					continue;
+
+				if (!pHouse->IsAlliedWith(pBld->Owner) || pBld->Owner->IsNeutral())
+					continue;
+
+				if (ManhattanDist(pBld->GetMapCoords(), cell) <= 10)
+				{
+					threatensOwnOrAlly = true;
+					break;
+				}
+			}
+
+			if (threatensOwnOrAlly)
+			{
+				if (auto* const pState = GetHouseTaskState(pHouse))
+				{
+					pState->IncomingHostileSwCell = cell;
+					pState->IncomingHostileSwFrame = now;
+				}
+			}
+		}
 	}
 
 	void NotifyPrimitivesPathFailure(FootClass* pFoot, CellStruct from, CellStruct to, bool hierarchical) noexcept
