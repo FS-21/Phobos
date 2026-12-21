@@ -130,8 +130,22 @@ namespace NeuralAIv2
 				return false;
 
 			auto const pUnit = static_cast<const UnitClass*>(pFoot);
-			return pUnit->Type && pUnit->Type->DeploysInto != nullptr && !pUnit->Type->Harvester
-				&& !pUnit->Type->ResourceGatherer;
+			auto const pType = pUnit->Type;
+
+			if (!pType || !pType->DeploysInto || pType->Harvester || pType->ResourceGatherer
+				|| pType->Enslaves != nullptr || pType->DeploysInto->Insignificant
+				|| pType->DeploysInto->InvisibleInGame)
+			{
+				return false;
+			}
+
+			if (pType->DeploysInto->ConstructionYard)
+				return true;
+
+			const auto* pW0 = pType->GetWeapon(0, false).WeaponType;
+			const auto* pW1 = pType->GetWeapon(1, false).WeaponType;
+			const bool hasWeapon = (pW0 && pW0->Damage > 0) || (pW1 && pW1->Damage > 0);
+			return !hasWeapon;
 		}
 
 		bool HouseHasConYardInZoneV2(const HouseClass* pHouse, int zone) noexcept
@@ -414,12 +428,15 @@ namespace NeuralAIv2
 			const CellStruct searchAnchor = (mcvZone > 1 && goalZone == mcvZone) ? goal : here;
 
 			// If already close to the target (or standing on a clean foundation on a newly colonized island), try unpacking immediately.
-			const bool onUncolonizedIsland = (mcvZone > 1 && !HouseHasConYardInZoneV2(pHouse, mcvZone));
+			const bool isCyDeployer = pUnit->Type && pUnit->Type->DeploysInto && pUnit->Type->DeploysInto->ConstructionYard;
+			const bool onUncolonizedIsland = (isCyDeployer && mcvZone > 1 && !HouseHasConYardInZoneV2(pHouse, mcvZone));
 
 			if ((ManhattanDist(here, searchAnchor) <= 10 || (onUncolonizedIsland && ManhattanDist(here, searchAnchor) > 28))
 				&& TryUnpackDeployerV2(pHouse, pUnit))
 			{
-				ArmColonyBuildDirectiveV2(pHouse, taskId, targetNodeId, here, mcvZone);
+				if (isCyDeployer)
+					ArmColonyBuildDirectiveV2(pHouse, taskId, targetNodeId, here, mcvZone);
+
 				return;
 			}
 
@@ -429,7 +446,9 @@ namespace NeuralAIv2
 			{
 				if (TryUnpackDeployerV2(pHouse, pUnit))
 				{
-					ArmColonyBuildDirectiveV2(pHouse, taskId, targetNodeId, here, mcvZone);
+					if (isCyDeployer)
+						ArmColonyBuildDirectiveV2(pHouse, taskId, targetNodeId, here, mcvZone);
+
 					return;
 				}
 
@@ -446,7 +465,9 @@ namespace NeuralAIv2
 				{
 					if (CellClass* const pDeployCell = MapClass::Instance.TryGetCellAt(deploySpot))
 					{
-						ArmColonyBuildDirectiveV2(pHouse, taskId, targetNodeId, deploySpot, mcvZone);
+						if (isCyDeployer)
+							ArmColonyBuildDirectiveV2(pHouse, taskId, targetNodeId, deploySpot, mcvZone);
+
 						NeuralAIv1Muscles::IssueMoveOrder(pUnit, pDeployCell, 1.0);
 					}
 				}
@@ -1079,7 +1100,31 @@ namespace NeuralAIv2
 						if (activeEnemyBaseNode)
 							continue;
 
-						if (pHouse->ConYards.Count >= 1)
+						const bool isCyDeployer = pUnitMcv->Type && pUnitMcv->Type->DeploysInto
+							&& pUnitMcv->Type->DeploysInto->ConstructionYard;
+						bool isUnownedForeignCy = false;
+
+						if (isCyDeployer)
+						{
+							bool alreadyOwnsThisCy = false;
+
+							for (auto const pCy : pHouse->ConYards)
+							{
+								if (pCy && pCy->IsAlive && !pCy->InLimbo && pCy->Type == pUnitMcv->Type->DeploysInto)
+								{
+									alreadyOwnsThisCy = true;
+									break;
+								}
+							}
+
+							isUnownedForeignCy = !alreadyOwnsThisCy;
+						}
+
+						// Stolen foreign MCV whose tech tree isn't unlocked yet: never risk ferrying it across water!
+						if (isUnownedForeignCy && mcvZone > 1 && targetZone > 1 && targetZone != mcvZone)
+							continue;
+
+						if (isCyDeployer && !isUnownedForeignCy && pHouse->ConYards.Count >= 1)
 						{
 							bool tooCloseToOwnCy = false;
 
@@ -2640,7 +2685,101 @@ namespace NeuralAIv2
 			const bool alphaSnipe = task.Posture == static_cast<uint8_t>(V2Posture::Aggressive);
 			const bool capPatrol = task.Posture == static_cast<uint8_t>(V2Posture::HoldOrSpecial);
 			const bool aaSafeOnly = task.Posture == static_cast<uint8_t>(V2Posture::Cautious);
-			TechnoClass* const pPrimary = FindBestEnemyInNode(pHouse, anchorCell, 18, false, true, capPatrol);
+
+			auto pickAirStrikeTarget = [&](bool skipSaturated) -> TechnoClass*
+			{
+				TechnoClass* pBest = nullptr;
+				int32_t bestScore = INT32_MIN;
+				DWORD bestUid = 0u;
+
+				for (auto const pTech : TechnoClass::Array)
+				{
+					if (!pTech || !pTech->IsAlive || pTech->InLimbo || !pTech->Owner || !IsHostileHouse(pHouse, pTech->Owner))
+						continue;
+
+					auto const pType = pTech->GetTechnoType();
+
+					if (!pType || pType->Insignificant)
+						continue;
+
+					const bool isBuilding = pTech->WhatAmI() == AbstractType::Building;
+
+					if (isBuilding && static_cast<const BuildingTypeClass*>(pType)->InvisibleInGame)
+						continue;
+
+					if (capPatrol && !pTech->IsInAir())
+						continue;
+
+					if (!capPatrol && pTech->IsInAir())
+						continue;
+
+					const CellStruct tc = pTech->GetMapCoords();
+
+					if (ManhattanDist(tc, anchorCell) > 18)
+						continue;
+
+					if (isBuilding && !IsEnemyBuildingKnownToV2(pHouse, static_cast<const BuildingClass*>(pTech)))
+						continue;
+
+					if (!isBuilding && !IsCellInSightOfV2(pHouse, tc))
+						continue;
+
+					if (skipSaturated)
+					{
+						auto const it = damageAssigned.find(pTech->UniqueID);
+
+						if (it != damageAssigned.end() && it->second >= pTech->Health + pTech->Health / 4)
+							continue;
+					}
+
+					const int aaRisk = NeuralAIv1Muscles::AirStrikeRiskAt(pHouse, tc);
+
+					if (aaSafeOnly && aaRisk > 0)
+						continue;
+
+					int32_t score = UnitValueEstimate(pType);
+
+					if (isBuilding)
+					{
+						auto const pBT = static_cast<const BuildingTypeClass*>(pType);
+
+						if (pBT->ToProtect)
+							score += 8000;
+						else if (pBT->ConstructionYard)
+							score += 6000;
+						else if (pBT->SuperWeapon != -1)
+							score += 5500;
+						else if (pBT->PowerBonus > pBT->PowerDrain)
+							score += 4000;
+						else if (pBT->Factory != AbstractType::None)
+							score += 3500;
+						else if (pBT->Refinery || pBT->ResourceDestination || pBT->ProduceCashAmount > 0)
+							score += 3000;
+					}
+					else if (pTech->WhatAmI() == AbstractType::Unit)
+					{
+						auto const pUT = static_cast<const UnitTypeClass*>(pType);
+
+						if (pUT->Harvester || pUT->ResourceGatherer || pUT->Enslaves != nullptr)
+							score += 2800;
+					}
+
+					// Penalize dense AA coverage so sorties favor exposed high-value targets in the chosen node
+					score -= aaRisk * (alphaSnipe ? 6 : 16);
+					score -= ManhattanDist(tc, anchorCell) * 16;
+
+					if (!pBest || score > bestScore || (score == bestScore && pTech->UniqueID < bestUid))
+					{
+						pBest = pTech;
+						bestScore = score;
+						bestUid = pTech->UniqueID;
+					}
+				}
+
+				return pBest;
+			};
+
+			TechnoClass* const pPrimary = pickAirStrikeTarget(false);
 
 			for (auto const& r : recruits)
 			{
@@ -2655,15 +2794,12 @@ namespace NeuralAIv2
 					continue;
 				}
 
-				TechnoClass* pTarget = pPrimary;
+				TechnoClass* pTarget = alphaSnipe ? pPrimary : pickAirStrikeTarget(true);
 
-				if (!alphaSnipe && pTarget && damageAssigned[pTarget->UniqueID] >= pTarget->Health + pTarget->Health / 4)
-				{
-					if (TechnoClass* const pAlt = FindBestEnemyInNode(pHouse, anchorCell, 18, true, false, false))
-						pTarget = pAlt;
-				}
+				if (!pTarget)
+					pTarget = pPrimary;
 
-				if (pTarget && (!aaSafeOnly || NeuralAIv1Muscles::AirStrikeRiskAt(pHouse, pTarget->GetMapCoords()) == 0))
+				if (pTarget)
 				{
 					NeuralAIv1Muscles::OrderAircraftAttack(pAir, pTarget);
 					damageAssigned[pTarget->UniqueID] += NeuralAIv1Muscles::AirSortieDamageVs(pAir, pTarget);

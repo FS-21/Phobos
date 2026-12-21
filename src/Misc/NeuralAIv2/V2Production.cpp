@@ -255,6 +255,22 @@ namespace NeuralAIv2
 			return pExt && pExt->Carryall;
 		}
 
+		bool IsBaseDeployerUnitV2(const UnitTypeClass* pUnit) noexcept
+		{
+			if (!pUnit || !pUnit->DeploysInto || pUnit->DeploysInto->ConstructionYard
+				|| pUnit->Harvester || pUnit->ResourceGatherer || pUnit->Weeder
+				|| pUnit->Enslaves != nullptr || pUnit->DeploysInto->Insignificant
+				|| pUnit->DeploysInto->InvisibleInGame)
+			{
+				return false;
+			}
+
+			const auto* pW0 = pUnit->GetWeapon(0, false).WeaponType;
+			const auto* pW1 = pUnit->GetWeapon(1, false).WeaponType;
+			const bool hasWeapon = (pW0 && pW0->Damage > 0) || (pW1 && pW1->Damage > 0);
+			return !hasWeapon;
+		}
+
 		bool IsRepairOrUnarmedSupportUnitV2(const UnitTypeClass* pUnit) noexcept
 		{
 			if (!pUnit || pUnit->Harvester || pUnit->ResourceGatherer || pUnit->Weeder
@@ -647,12 +663,19 @@ namespace NeuralAIv2
 		int ownedAirpads = 0;
 		int ownedHarvesters = 0;
 		int ownsUndeployedMcv = 0;
+		bool houseUsesStorage = false;
 		std::array<int, 3> facCatCounts { 0, 0, 0 };
 
 		for (auto const pBld : pHouse->Buildings)
 		{
 			if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type)
 				continue;
+
+			if (auto const pBldExt = BuildingTypeExt::TryFetch(pBld->Type))
+			{
+				if (pBldExt->Refinery_UseStorage)
+					houseUsesStorage = true;
+			}
 
 			if (pBld->Type->Refinery || pBld->Type->ResourceDestination)
 				ownedRefineries++;
@@ -780,7 +803,7 @@ namespace NeuralAIv2
 				ownedParasiteOrSuicideVeh++;
 			else if (IsMindControlUnitV2(pUnit->Type))
 				ownedMindControlVeh++;
-			else if (!isHarv && !isMcv)
+			else if (!isHarv && !isMcv && !IsBaseDeployerUnitV2(pUnit->Type))
 			{
 				ownedCombatVehs++;
 
@@ -1075,6 +1098,20 @@ namespace NeuralAIv2
 					const bool isPurePowerPlant = IsPurePowerPlantV2(pBld);
 					const bool isRefineryBld = IsRefineryOrMinerBldV2(pBld);
 					const bool isCashBld = pBld->ProduceCashAmount > 0;
+					const bool isPureSilo = pBld->Storage > 0 && !isRefineryBld && !isPowerPlant
+						&& !pBld->IsBaseDefense && pBld->Factory == AbstractType::None
+						&& !pBld->HasSuperWeapon() && !pBld->Radar && !pBld->SpySat && !pBld->UnitRepair;
+
+					// Storage Silo Guard (TO-DO #5): allow Silos only on Refinery.UseStorage=yes mods when storage >= 75% full
+					if (!isInProg && isPureSilo)
+					{
+						const bool storageNearlyFull = houseUsesStorage && pHouse->TotalStorage > 0
+							&& static_cast<int64_t>(pHouse->OwnedTiberium.GetTotalAmount()) * 100LL
+								>= static_cast<int64_t>(pHouse->TotalStorage) * 75LL;
+
+						if (!storageNearlyFull)
+							continue;
+					}
 					const bool isIncomeRec = isRefineryBld || isCashBld
 						|| (isPowerPlant && outPool.InBlackout)
 						|| (pBld->Factory == AbstractType::UnitType && !pBld->Naval
@@ -1503,9 +1540,35 @@ namespace NeuralAIv2
 							continue;
 					}
 
-					// v1-Inspired Support/Transport/Specialist Vehicle & Naval Caps: prevent Nighthawk/LCRF/Repair/TerrorDrone/idle-AA spam
+					// v1-Inspired Support/Transport/Specialist Vehicle & Naval Caps: prevent Nighthawk/LCRF/Repair/TerrorDrone/idle-AA/Nanocore spam
 					if (!isInProg && !isHarvUnit && !isMcv)
 					{
+						if (IsBaseDeployerUnitV2(pUnit))
+						{
+							auto const pDepBld = pUnit->DeploysInto;
+							int undeployedSameCore = 0;
+
+							for (auto const pOwnU : UnitClass::Array)
+							{
+								if (pOwnU && pOwnU->Owner == pHouse && pOwnU->IsAlive && !pOwnU->InLimbo
+									&& pOwnU->Type == pUnit)
+								{
+									undeployedSameCore++;
+								}
+							}
+
+							const bool isUniqueCore = IsPassiveTechBuildingV2(pDepBld) || IsUniqueUtilityBuildingV2(pDepBld);
+							const int ownedDeployed = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pDepBld, pHouse);
+
+							if (undeployedSameCore >= 1 || (isUniqueCore && ownedDeployed >= 1))
+								continue;
+
+							const int depCat = FactoryCapCategoryV2(pDepBld);
+
+							if (depCat >= 0 && facCatCounts[static_cast<size_t>(depCat)] >= facCatCaps[static_cast<size_t>(depCat)])
+								continue;
+						}
+
 						if (IsTransportUnitV2(pUnit))
 						{
 							const int maxTransports = mapNeedsWaterTransport ? 3 : 1;

@@ -156,12 +156,19 @@ namespace NeuralAIv2
 			{
 				const auto* pUnit = static_cast<const UnitTypeClass*>(pType);
 
-				if (pUnit->Harvester || pUnit->ResourceGatherer || pUnit->Enslaves != nullptr
-					|| (pUnit->DeploysInto && (pUnit->DeploysInto->ConstructionYard
-						|| pUnit->DeploysInto->Refinery
-						|| pUnit->DeploysInto->Factory != AbstractType::None)))
-				{
+				if (pUnit->Harvester || pUnit->ResourceGatherer || pUnit->Enslaves != nullptr)
 					return V2RoleId::HarvesterMCV;
+
+				// Base deployers: MCVs, CABAL Nanocores (ROBOTEGG_*), and unarmed mobile factories (MOBWARG/MOBWARN/NAFIST).
+				// Armed deployable siege units (Artillery, Tick Tank, Limpet) fall through to combat roles.
+				if (pUnit->DeploysInto && !pUnit->DeploysInto->Insignificant && !pUnit->DeploysInto->InvisibleInGame)
+				{
+					const auto* pDW0 = pUnit->GetWeapon(0, false).WeaponType;
+					const auto* pDW1 = pUnit->GetWeapon(1, false).WeaponType;
+					const bool hasWeapon = (pDW0 && pDW0->Damage > 0) || (pDW1 && pDW1->Damage > 0);
+
+					if (pUnit->DeploysInto->ConstructionYard || !hasWeapon)
+						return V2RoleId::HarvesterMCV;
 				}
 
 				if (pUnit->Passengers >= 3 && !pUnit->OpenTopped
