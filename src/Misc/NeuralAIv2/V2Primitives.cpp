@@ -113,6 +113,18 @@ namespace NeuralAIv2
 			return pHouse && pOther && pOther != pHouse && !pHouse->IsAlliedWith(pOther) && !pOther->IsNeutral();
 		}
 
+		inline bool IsFlyerFootV2(const FootClass* pFoot) noexcept
+		{
+			if (!pFoot)
+				return false;
+
+			if (pFoot->WhatAmI() == AbstractType::Aircraft)
+				return true;
+
+			auto const pType = pFoot->GetTechnoType();
+			return pType && (pType->JumpJet || pType->ConsideredAircraft || pType->MovementZone == MovementZone::Fly);
+		}
+
 		inline bool IsSelfWaterCrosser(const TechnoTypeClass* pType) noexcept
 		{
 			if (!pType)
@@ -1193,7 +1205,8 @@ namespace NeuralAIv2
 					auto const pInf = static_cast<const InfantryClass*>(pFoot);
 					auto const pInfType = pInf->Type;
 
-					if ((primitive == V2PrimitiveId::ScoutZone || primitive == V2PrimitiveId::AttackZone)
+					if ((primitive == V2PrimitiveId::ScoutZone || primitive == V2PrimitiveId::AttackZone
+							|| primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone)
 						&& pInfType && (pInfType->Engineer || (pInfType->Infiltrate && pInfType->Agent)))
 					{
 						continue;
@@ -1227,10 +1240,15 @@ namespace NeuralAIv2
 
 				if (primitive == V2PrimitiveId::AirStrikeZone)
 				{
-					auto const pAir = abstract_cast<AircraftClass*>(pFoot);
-
-					if (!pAir || !IsAircraftReadyForSortie(pAir))
+					if (auto const pAir = abstract_cast<AircraftClass*>(pFoot))
+					{
+						if (!IsAircraftReadyForSortie(pAir))
+							continue;
+					}
+					else if (!IsFlyerFootV2(pFoot))
+					{
 						continue;
+					}
 				}
 
 				if (primitive == V2PrimitiveId::NavalStrikeZone
@@ -1775,7 +1793,9 @@ namespace NeuralAIv2
 				if (hostile && !IsEnemyBuildingKnownToV2(pHouse, pBld))
 					continue;
 
-				if (neutral && !IsCellExploredByV2(pHouse, cell))
+				// Neutral map-placed Capturable tech landmarks (Oil Derricks, Airports, Hospitals) are already exposed
+				// in V2SpatialGraph (AnchorTechBuilding) and must remain targetable for Engineers/Land Taxis.
+				if (neutral && !pBld->Type->Capturable && !IsCellExploredByV2(pHouse, cell))
 					continue;
 
 				int32_t score = -1;
@@ -2768,6 +2788,7 @@ namespace NeuralAIv2
 			}
 
 			if (n > 0u && activeAmphibCount < 2 && (activeAmphibNodeMask & bit) == 0u
+				&& meta.GroundZone > 1 && !exploredEmptyOrOwn
 				&& (waterCross || (hasAmphibOrAirTransport && (hasEnemy || !groundReach))))
 			{
 				assaultNodes |= bit;
@@ -2869,7 +2890,7 @@ namespace NeuralAIv2
 			outMasks.LegalNodeMaskByPrim[static_cast<size_t>(V2PrimitiveId::ScoutZone)] = scoutNodes;
 		}
 
-		if ((outMasks.RoleHasEligibleUnitMask & (AssaultRoles | RoleBit(V2RoleId::HarvesterMCV))) != 0u
+		if ((scoutEligibleRoles & (AssaultRoles | RoleBit(V2RoleId::HarvesterMCV))) != 0u
 			&& (hasAmphibOrAirTransport || (outMasks.HasAnyTransport && hasWaterCrossNode))
 			&& assaultNodes != 0u)
 		{
@@ -2939,7 +2960,7 @@ namespace NeuralAIv2
 		case V2PrimitiveId::ScoutZone:
 			return static_cast<uint16_t>(nonEngSpyIdleRoles & ScoutRoles);
 		case V2PrimitiveId::AmphibiousOrAirborneAssaultZone:
-			return static_cast<uint16_t>(idleRoles & (AssaultRoles | RoleBit(V2RoleId::HarvesterMCV)));
+			return static_cast<uint16_t>(nonEngSpyIdleRoles & (AssaultRoles | RoleBit(V2RoleId::HarvesterMCV)));
 		case V2PrimitiveId::AirStrikeZone:
 			return static_cast<uint16_t>(idleRoles & AirRoles);
 		case V2PrimitiveId::NavalStrikeZone:
@@ -3439,16 +3460,35 @@ namespace NeuralAIv2
 
 			for (auto const& r : recruits)
 			{
-				auto* const pAir = abstract_cast<AircraftClass*>(r.Foot);
-
-				if (!pAir)
-					continue;
-
-				if (capPatrol && !pPrimary)
+				if (auto* const pAir = abstract_cast<AircraftClass*>(r.Foot))
 				{
-					NeuralAIv1Muscles::AssignAirPatrolAround(pHouse, pAir, anchorCell);
+					if (capPatrol && !pPrimary)
+					{
+						NeuralAIv1Muscles::AssignAirPatrolAround(pHouse, pAir, anchorCell);
+						continue;
+					}
+
+					TechnoClass* pTarget = alphaSnipe ? pPrimary : pickAirStrikeTarget(true);
+
+					if (!pTarget)
+						pTarget = pPrimary;
+
+					if (pTarget)
+					{
+						NeuralAIv1Muscles::OrderAircraftAttack(pAir, pTarget);
+						damageAssigned[pTarget->UniqueID] += NeuralAIv1Muscles::AirSortieDamageVs(pAir, pTarget);
+						task.FocusTargetUid = pTarget->UniqueID;
+					}
+					else
+					{
+						NeuralAIv1Muscles::WaitOnAirPad(pHouse, pAir);
+					}
+
 					continue;
 				}
+
+				if (!IsFlyerFootV2(r.Foot))
+					continue;
 
 				TechnoClass* pTarget = alphaSnipe ? pPrimary : pickAirStrikeTarget(true);
 
@@ -3457,13 +3497,15 @@ namespace NeuralAIv2
 
 				if (pTarget)
 				{
-					NeuralAIv1Muscles::OrderAircraftAttack(pAir, pTarget);
-					damageAssigned[pTarget->UniqueID] += NeuralAIv1Muscles::AirSortieDamageVs(pAir, pTarget);
+					V2SyncArchiveTarget(r.Foot, pTarget->GetMapCoords());
+					NeuralAIv1Muscles::OrderFootAttack(r.Foot, pTarget);
+					damageAssigned[pTarget->UniqueID] += 250;
 					task.FocusTargetUid = pTarget->UniqueID;
 				}
-				else
+				else if (CellClass* const pAirGoal = MapClass::Instance.TryGetCellAt(anchorCell))
 				{
-					NeuralAIv1Muscles::WaitOnAirPad(pHouse, pAir);
+					V2SyncArchiveTarget(r.Foot, anchorCell);
+					NeuralAIv1Muscles::OrderFootToAttackMove(r.Foot, pAirGoal);
 				}
 			}
 
@@ -3473,29 +3515,86 @@ namespace NeuralAIv2
 		case V2PrimitiveId::NavalStrikeZone:
 		{
 			const bool isHold = task.Posture == static_cast<uint8_t>(V2Posture::HoldOrSpecial);
-			TechnoClass* const pCoastal = !isHold
-				? FindBestEnemyInNode(pHouse, anchorCell, 18, false, true, false)
-				: nullptr;
-			TechnoClass* const pNavalEnemy = (!isHold && pCoastal && pCoastal->WhatAmI() == AbstractType::Unit
-				&& static_cast<const UnitClass*>(pCoastal)->Type && static_cast<const UnitClass*>(pCoastal)->Type->Naval)
-				? pCoastal
-				: nullptr;
 
-			if (pCoastal)
-				task.FocusTargetUid = pCoastal->UniqueID;
+			TechnoClass* pNavalEnemy = nullptr;
+			int32_t bestNavalScore = INT32_MIN;
+			DWORD bestNavalUid = 0u;
+
+			if (!isHold)
+			{
+				for (auto const pTech : TechnoClass::Array)
+				{
+					if (!pTech || !pTech->IsAlive || pTech->InLimbo || !IsHostileHouse(pHouse, pTech->Owner))
+						continue;
+
+					const CellStruct tc = pTech->GetMapCoords();
+
+					if (ManhattanDist(tc, anchorCell) > 20)
+						continue;
+
+					bool isNavalAsset = false;
+
+					if (pTech->WhatAmI() == AbstractType::Unit)
+					{
+						auto const pU = static_cast<const UnitClass*>(pTech);
+
+						if (pU->Type && pU->Type->Naval && pU->CloakState != CloakState::Cloaked && IsCellKnownToV2(pHouse, tc))
+							isNavalAsset = true;
+					}
+					else if (pTech->WhatAmI() == AbstractType::Building)
+					{
+						auto const pB = static_cast<const BuildingClass*>(pTech);
+
+						if (pB->Type && pB->Type->Naval && IsEnemyBuildingKnownToV2(pHouse, pB))
+							isNavalAsset = true;
+					}
+
+					if (!isNavalAsset)
+						continue;
+
+					int32_t sc = UnitValueEstimate(pTech->GetTechnoType()) - ManhattanDist(tc, anchorCell) * 24;
+
+					if (pTech->WhatAmI() == AbstractType::Building)
+						sc += 1500;
+
+					if (!pNavalEnemy || sc > bestNavalScore || (sc == bestNavalScore && pTech->UniqueID < bestNavalUid))
+					{
+						pNavalEnemy = pTech;
+						bestNavalScore = sc;
+						bestNavalUid = pTech->UniqueID;
+					}
+				}
+			}
+
+			if (pNavalEnemy)
+				task.FocusTargetUid = pNavalEnemy->UniqueID;
 
 			for (auto const& r : recruits)
 			{
-				if (pCoastal && r.RoleId == static_cast<uint8_t>(V2RoleId::NavalSiege))
+				BuildingClass* const pCoastalBld = !isHold
+					? FindNearestDamageableEnemyBuildingV2(pHouse, r.Foot, anchorCell, 18)
+					: nullptr;
+
+				if (pCoastalBld && r.RoleId == static_cast<uint8_t>(V2RoleId::NavalSiege))
 				{
-					NeuralAIv1Muscles::OrderFootAttack(r.Foot, pCoastal);
+					task.FocusTargetUid = pCoastalBld->UniqueID;
+					V2SyncArchiveTarget(r.Foot, pCoastalBld->GetMapCoords());
+					NeuralAIv1Muscles::OrderFootAttack(r.Foot, pCoastalBld);
 					continue;
 				}
 
-				if (pNavalEnemy && (r.RoleId == static_cast<uint8_t>(V2RoleId::NavalSurface)
-					|| r.RoleId == static_cast<uint8_t>(V2RoleId::SubASW)))
+				if (pNavalEnemy)
 				{
+					V2SyncArchiveTarget(r.Foot, pNavalEnemy->GetMapCoords());
 					NeuralAIv1Muscles::OrderFootAttack(r.Foot, pNavalEnemy);
+					continue;
+				}
+
+				if (pCoastalBld)
+				{
+					task.FocusTargetUid = pCoastalBld->UniqueID;
+					V2SyncArchiveTarget(r.Foot, pCoastalBld->GetMapCoords());
+					NeuralAIv1Muscles::OrderFootAttack(r.Foot, pCoastalBld);
 					continue;
 				}
 
@@ -3685,6 +3784,10 @@ namespace NeuralAIv2
 			int32_t airStillFlying = 0;
 			int32_t aliveDeployerCount = 0;
 			int32_t commitPower = 0;
+			bool specHasEngineer = false;
+			bool specHasSpy = false;
+			bool specHasHijacker = false;
+			bool specHasArmedOrC4 = false;
 
 			std::erase_if(task.MemberUids, [&](DWORD uid)
 			{
@@ -3757,6 +3860,26 @@ namespace NeuralAIv2
 								NeuralAIv1Muscles::FlyAircraftHomeSafely(pHouse, pAir);
 						}
 					}
+					else if (IsFlyerFootV2(pFoot))
+					{
+						if (distToAnchor > 10 || pFoot->Target != nullptr)
+							++airStillFlying;
+
+						if (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard)
+						{
+							if (BuildingClass* const pNearBld = FindNearestDamageableEnemyBuildingV2(pHouse, pFoot, task.AnchorCell, 16))
+							{
+								V2SyncArchiveTarget(pFoot, pNearBld->GetMapCoords());
+								NeuralAIv1Muscles::OrderFootAttack(pFoot, pNearBld);
+								++airStillFlying;
+							}
+							else if (distToAnchor > 10)
+							{
+								if (CellClass* const pGoalCell = MapClass::Instance.TryGetCellAt(task.AnchorCell))
+									NeuralAIv1Muscles::OrderFootToAttackMove(pFoot, pGoalCell);
+							}
+						}
+					}
 
 					continue;
 				}
@@ -3780,8 +3903,30 @@ namespace NeuralAIv2
 
 				if (task.Primitive == V2PrimitiveId::SpecOpsZone)
 				{
-					if (auto* const pInf = abstract_cast<InfantryClass*>(pFoot))
+					if (IsLoadedAssaultTransportV2(pHouse, pFoot))
 					{
+						bool transEng = false;
+						bool transSpy = false;
+						bool transArmed = false;
+						InspectLoadedTransportPassengersV2(pFoot, transEng, transSpy, transArmed);
+						specHasEngineer = specHasEngineer || transEng;
+						specHasSpy = specHasSpy || transSpy;
+						specHasArmedOrC4 = specHasArmedOrC4 || transArmed;
+					}
+					else if (auto* const pInf = abstract_cast<InfantryClass*>(pFoot))
+					{
+						if (pInf->Type)
+						{
+							if (pInf->Type->Engineer)
+								specHasEngineer = true;
+							else if (pInf->Type->Infiltrate && pInf->Type->Agent)
+								specHasSpy = true;
+							else if (pInf->Type->VehicleThief)
+								specHasHijacker = true;
+							else
+								specHasArmedOrC4 = true;
+						}
+
 						if (NeuralAIv1Muscles::IsFootInLandTaxi(pHouse, pInf->UniqueID))
 							continue;
 
@@ -3801,6 +3946,10 @@ namespace NeuralAIv2
 							if (DispatchSpecOpsInfantryByCapability(pHouse, task, pInf, task.AnchorCell, pSpecTarget, true))
 								continue;
 						}
+					}
+					else
+					{
+						specHasArmedOrC4 = true;
 					}
 				}
 
@@ -4135,12 +4284,46 @@ namespace NeuralAIv2
 			}
 
 			if (task.Primitive == V2PrimitiveId::SpecOpsZone && elapsed >= 90 && inTransitCount == 0
-				&& (inZoneCount > 0 || IsCellExploredByV2(pHouse, task.AnchorCell))
-				&& FindSpecOpsBuildingInNode(pHouse, task.AnchorCell, task.Posture) == nullptr)
+				&& (inZoneCount > 0 || IsCellExploredByV2(pHouse, task.AnchorCell)))
 			{
-				task.OutcomeFlags |= OutcomeSuccess;
-				task.State = V2TaskState::Completed;
-				continue;
+				bool hasValidSpecTarget = false;
+
+				if (specHasEngineer)
+				{
+					if (FindSpecOpsBuildingInNode(pHouse, task.AnchorCell, static_cast<uint8_t>(V2Posture::Standard)) != nullptr)
+					{
+						hasValidSpecTarget = true;
+					}
+					else
+					{
+						int bridgeSpan = -1;
+
+						if (BuildingClass* const pHut = NeuralAIv1Muscles::PickBridgeRepairHut(pHouse, bridgeSpan))
+						{
+							if (ManhattanDist(pHut->GetMapCoords(), task.AnchorCell) <= 24)
+								hasValidSpecTarget = true;
+						}
+					}
+				}
+
+				if (!hasValidSpecTarget && specHasSpy)
+					hasValidSpecTarget = FindSpecOpsBuildingInNode(pHouse, task.AnchorCell, static_cast<uint8_t>(V2Posture::Cautious)) != nullptr;
+
+				if (!hasValidSpecTarget && specHasHijacker)
+					hasValidSpecTarget = FindStealableEnemyVehicleInNode(pHouse, task.AnchorCell) != nullptr;
+
+				if (!hasValidSpecTarget && specHasArmedOrC4)
+					hasValidSpecTarget = FindSpecOpsBuildingInNode(pHouse, task.AnchorCell, static_cast<uint8_t>(V2Posture::Aggressive)) != nullptr;
+
+				if (!hasValidSpecTarget && !specHasEngineer && !specHasSpy && !specHasHijacker && !specHasArmedOrC4)
+					hasValidSpecTarget = FindSpecOpsBuildingInNode(pHouse, task.AnchorCell, task.Posture) != nullptr;
+
+				if (!hasValidSpecTarget)
+				{
+					task.OutcomeFlags |= OutcomeSuccess;
+					task.State = V2TaskState::Completed;
+					continue;
+				}
 			}
 
 			if (task.Primitive == V2PrimitiveId::DefendOrInterceptZone && elapsed >= 300

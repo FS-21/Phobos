@@ -3321,6 +3321,7 @@ namespace NeuralAIv2
 		OnEventTechnoDestroyed(pVictim, pKiller);
 		OnHumanRecorderTechnoDestroyed(pVictim, pKiller);
 		NotifyPrimitivesTechnoDestroyed(pVictim, pKiller);
+		NotifyScenarioTechnoDestroyed(pVictim);
 
 		auto const pVictimHouse = pVictim->Owner;
 		auto const pVictimType = pVictim->GetTechnoType();
