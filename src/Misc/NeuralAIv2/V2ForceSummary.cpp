@@ -165,15 +165,32 @@ namespace NeuralAIv2
 				}
 
 				if (pUnit->Passengers >= 3 && !pUnit->OpenTopped)
-					return V2RoleId::TransportCarryall;
+				{
+					const auto* pW0 = pUnit->GetWeapon(0, false).WeaponType;
+					const auto* pW1 = pUnit->GetWeapon(1, false).WeaponType;
+					const bool hasCombatWeapon = (pW0 && pW0->Damage > 0) || (pW1 && pW1->Damage > 0);
+
+					if (!hasCombatWeapon)
+						return V2RoleId::TransportCarryall;
+				}
 			}
 
 			if (what == AbstractType::AircraftType)
 			{
 				const auto* pAir = static_cast<const AircraftTypeClass*>(pType);
 
-				if (pAir->Carryall || pAir->Passengers >= 3)
+				if (pAir->Carryall)
 					return V2RoleId::TransportCarryall;
+
+				if (pAir->Passengers >= 3)
+				{
+					const auto* pW0 = pAir->GetWeapon(0, false).WeaponType;
+					const auto* pW1 = pAir->GetWeapon(1, false).WeaponType;
+					const bool hasCombatWeapon = (pW0 && pW0->Damage > 0) || (pW1 && pW1->Damage > 0);
+
+					if (!hasCombatWeapon)
+						return V2RoleId::TransportCarryall;
+				}
 			}
 
 			// Airborne units (aircraft, jumpjet, fly)

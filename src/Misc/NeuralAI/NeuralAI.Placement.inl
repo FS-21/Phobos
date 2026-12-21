@@ -6528,6 +6528,17 @@ namespace NeuralAIv1Muscles
 		return ::CanHouseCarryNow(pHouse, pType, from, to);
 	}
 
+	bool TryBookCommanderLandTaxi(HouseClass* pHouse, InfantryClass* pInf, CellStruct goalCell, int landZone, bool specialistEnter) noexcept
+	{
+		const ::NeuralOrderPriorityScope orderPriority { ::NeuralOrderPriority::Operation };
+		return ::TryBookLandTaxi(pHouse, pInf, goalCell, landZone, specialistEnter);
+	}
+
+	bool IsFootInLandTaxi(const HouseClass* pHouse, DWORD uid) noexcept
+	{
+		return ::IsInLandTaxi(pHouse, uid);
+	}
+
 	int AirSortieDamageVs(AircraftClass* pAir, TechnoClass* pTarget) noexcept
 	{
 		return ::AirSortieDamageVs(pAir, pTarget);
