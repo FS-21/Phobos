@@ -6451,6 +6451,36 @@ namespace NeuralAIv1Muscles
 		{
 			static const std::vector<DWORD> emptyRelaxed {};
 			::RecycleObsoleteRefineries(pHouse, false, emptyRelaxed);
+
+			if (pHouse->ConYards.Count > 0 && pHouse->Available_Money() < 1000)
+			{
+				int ownedRefs = 0;
+				int ownedEcoUnits = 0;
+
+				for (auto const pBld : pHouse->Buildings)
+				{
+					if (pBld && pBld->IsAlive && !pBld->InLimbo && pBld->Type)
+					{
+						if (pBld->Type->Refinery || pBld->Type->ResourceDestination)
+							ownedRefs++;
+
+						if (pBld->Type->ResourceGatherer || pBld->Type->Enslaves != nullptr)
+							ownedEcoUnits++;
+					}
+				}
+
+				for (auto const pUnit : UnitClass::Array)
+				{
+					if (pUnit && pUnit->Owner == pHouse && pUnit->IsAlive && !pUnit->InLimbo && pUnit->Type
+						&& (pUnit->Type->Harvester || pUnit->Type->ResourceGatherer || pUnit->Type->Weeder
+							|| pUnit->Type->Enslaves != nullptr))
+					{
+						ownedEcoUnits++;
+					}
+				}
+
+				::RaiseEmergencyMoneyForRefinery(pHouse, ownedRefs, ownedEcoUnits, pHouse->Available_Money());
+			}
 		}
 
 		::UpdateLastResort(pHouse);

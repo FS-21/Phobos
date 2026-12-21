@@ -7959,10 +7959,12 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		}
 
 		// A base deployer (Nanocore, mobile factory, outpost: NeuralAI.MobileFactory.inl) carries out its
-		// order to deploy at a coordinate (runBaseDeployer).
+		// order to deploy at a coordinate (runBaseDeployer); in v2, yield to active v2 task leases first.
 		if (IsBaseDeployerUnit(pType))
 		{
-			runBaseDeployer(pUnit);
+			if (!useV2 || NeuralAIv2::GetUnitTaskId(pHouse, pUnit->UniqueID) == 0u)
+				runBaseDeployer(pUnit);
+
 			continue;
 		}
 
