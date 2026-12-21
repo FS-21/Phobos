@@ -6409,6 +6409,7 @@ namespace NeuralAIv1Muscles
 		::UpdatePurposefulScouting(pHouse);
 		::UpdateSpecOps(pHouse);
 		::UpdateUrban(pHouse);
+		::UpdateBridgePlanner(pHouse);
 		::UpdateAirWings(pHouse);
 	}
 
@@ -6580,6 +6581,39 @@ namespace NeuralAIv1Muscles
 	bool HasNoManualTransportTags(const TechnoTypeClass* pType) noexcept
 	{
 		return ::HasNoManualUnload(pType) || ::HasNoManualEnter(pType);
+	}
+
+	BuildingClass* PickBridgeRepairHut(HouseClass* pHouse, int& outSpan) noexcept
+	{
+		outSpan = -1;
+
+		if (!pHouse)
+			return nullptr;
+
+		return ::PickBridgeToRepair(pHouse, outSpan);
+	}
+
+	void NoteBridgeRepairWorker(HouseClass* pHouse, int spanIndex, TechnoClass* pWorker, bool dispatched) noexcept
+	{
+		if (!pHouse || spanIndex < 0)
+			return;
+
+		::NoteBridgeWorker(pHouse, spanIndex, pWorker, dispatched);
+	}
+
+	CellStruct PickBridgeDemolitionCell(HouseClass* pHouse, CellStruct nearCell, int maxDistCells) noexcept
+	{
+		if (!pHouse || nearCell == CellStruct::Empty)
+			return CellStruct::Empty;
+
+		const auto demo = ::PickBridgeToDestroy(pHouse);
+
+		if (demo.Span < 0 || demo.Cell == CellStruct::Empty)
+			return CellStruct::Empty;
+
+		const int dist = std::abs(static_cast<int>(demo.Cell.X) - static_cast<int>(nearCell.X))
+			+ std::abs(static_cast<int>(demo.Cell.Y) - static_cast<int>(nearCell.Y));
+		return dist <= maxDistCells ? demo.Cell : CellStruct::Empty;
 	}
 
 	int AirSortieDamageVs(AircraftClass* pAir, TechnoClass* pTarget) noexcept
