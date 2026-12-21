@@ -837,7 +837,20 @@ namespace NeuralAIv2
 		BuildingClass* FindSpecOpsBuildingInNode(const HouseClass* pHouse, CellStruct anchorCell,
 			uint8_t posture) noexcept;
 
-		void EnforceActiveTaskCapacity(HouseClass* pHouse, V2HouseRuntimeState& state) noexcept
+		bool NodeHasActiveThreatV2(const V2SpatialGraph& graph, uint8_t nodeId) noexcept
+		{
+			if (nodeId >= graph.NodeCount || nodeId >= MAX_SPATIAL_NODES)
+				return false;
+
+			auto const& st = graph.NodeStats[nodeId];
+			return st.OwnUnderAttackUrgency > 0
+				|| st.EnemyGroundArmyVal > 0
+				|| st.EnemyAirVal > 0
+				|| st.EnemyNavalVal > 0;
+		}
+
+		void EnforceActiveTaskCapacity(HouseClass* pHouse, V2HouseRuntimeState& state,
+			const V2SpatialGraph& graph) noexcept
 		{
 			if (state.ActiveTasks.size() < V2MaxActiveTasks)
 				return;
@@ -853,9 +866,10 @@ namespace NeuralAIv2
 				auto const& t = state.ActiveTasks[i];
 				const bool freshLargeRetreat = t.Primitive == V2PrimitiveId::RetreatAndRegroup
 					&& t.MemberUids.size() >= 4u && now >= t.CreatedFrame && (now - t.CreatedFrame) < 600;
-				const bool urgent = freshLargeRetreat
-					|| (t.Primitive == V2PrimitiveId::DefendOrInterceptZone
-						&& t.Posture == static_cast<uint8_t>(V2Posture::HoldOrSpecial));
+				const bool urgentThreatDefend = t.Primitive == V2PrimitiveId::DefendOrInterceptZone
+					&& t.Posture == static_cast<uint8_t>(V2Posture::HoldOrSpecial)
+					&& NodeHasActiveThreatV2(graph, t.TargetNodeId);
+				const bool urgent = freshLargeRetreat || urgentThreatDefend;
 				const bool nonUnitDirective = t.MemberUids.empty()
 					&& (t.Primitive == V2PrimitiveId::ExpandOrFortifyZone
 						|| t.Primitive == V2PrimitiveId::SuperweaponStrikeZone);
@@ -1007,7 +1021,7 @@ namespace NeuralAIv2
 		}
 
 		std::vector<RecruitCandidate> RecruitUnitsForTask(HouseClass* pHouse, V2HouseRuntimeState& state,
-			const V2SpatialGraph& graph, V2PrimitiveId primitive, uint16_t roleMask, uint8_t forceFrac,
+			const V2SpatialGraph& graph, V2PrimitiveId primitive, uint8_t targetNodeId, uint16_t roleMask, uint8_t forceFrac,
 			CellStruct targetCell, CellStruct homeCell, bool allowPreemptRoutine)
 		{
 			std::vector<RecruitCandidate> pool;
@@ -1016,6 +1030,8 @@ namespace NeuralAIv2
 				return pool;
 
 			const int32_t now = Unsorted::CurrentFrame;
+			const bool defendHasThreat = primitive == V2PrimitiveId::DefendOrInterceptZone
+				&& NodeHasActiveThreatV2(graph, targetNodeId);
 
 			for (auto const pFoot : FootClass::Array)
 			{
@@ -1221,6 +1237,18 @@ namespace NeuralAIv2
 					continue;
 				}
 
+				if (primitive == V2PrimitiveId::DefendOrInterceptZone)
+				{
+					const int distToDefend = ManhattanDist(pFoot->GetMapCoords(), targetCell);
+
+					// Never drag frontline armies across the map to sit on a quiet zero-enemy node.
+					if (!defendHasThreat && distToDefend > 40)
+						continue;
+
+					if (defendHasThreat && targetNodeId != 0u && !allowPreemptRoutine && distToDefend > 75)
+						continue;
+				}
+
 				int tier = 0;
 				auto const* const pLease = FindUnitLeaseConst(state, pFoot->UniqueID);
 
@@ -1247,6 +1275,7 @@ namespace NeuralAIv2
 						continue;
 
 					if (primitive == V2PrimitiveId::DefendOrInterceptZone
+						&& !allowPreemptRoutine
 						&& ManhattanDist(pFoot->GetMapCoords(), targetCell) > 45)
 					{
 						continue;
@@ -1359,6 +1388,9 @@ namespace NeuralAIv2
 
 				return kept;
 			}
+
+			if (primitive == V2PrimitiveId::DefendOrInterceptZone && !defendHasThreat && keepCount > 10u)
+				keepCount = 10u;
 
 			// Anti-trickle cohesion floor: bring at least 2 units on Assault/NavalStrike when >= 2 eligible units exist
 			if ((primitive == V2PrimitiveId::AttackZone || primitive == V2PrimitiveId::NavalStrikeZone)
@@ -2542,17 +2574,30 @@ namespace NeuralAIv2
 		bool hasWaterCrossNode = false;
 		int activeRetreatCount = 0;
 		uint32_t activeRetreatNodeMask = 0u;
+		int activeQuietDefendCount = 0;
+		uint32_t activeDefendNodeMask = 0u;
 
 		if (pTaskState)
 		{
 			for (auto const& t : pTaskState->ActiveTasks)
 			{
-				if (t.Primitive == V2PrimitiveId::RetreatAndRegroup && !t.MemberUids.empty())
+				if (t.MemberUids.empty())
+					continue;
+
+				if (t.Primitive == V2PrimitiveId::RetreatAndRegroup)
 				{
 					++activeRetreatCount;
 
 					if (t.TargetNodeId < MAX_SPATIAL_NODES)
 						activeRetreatNodeMask |= (1u << t.TargetNodeId);
+				}
+				else if (t.Primitive == V2PrimitiveId::DefendOrInterceptZone)
+				{
+					if (t.TargetNodeId < MAX_SPATIAL_NODES)
+						activeDefendNodeMask |= (1u << t.TargetNodeId);
+
+					if (!NodeHasActiveThreatV2(graph, t.TargetNodeId))
+						++activeQuietDefendCount;
 				}
 			}
 		}
@@ -2593,13 +2638,20 @@ namespace NeuralAIv2
 
 			const bool isOwnNode = n == 0u || stats.OwnBuildingCost > 0 || stats.OwnConYardOrMcvCount > 0;
 			const bool isUrgentThreat = IsUrgentOwnThreatNodeV2(graph, n);
+			const bool nodeHasThreat = isUrgentThreat || NodeHasActiveThreatV2(graph, n);
 
 			if (isUrgentThreat)
 				urgentDefendNodes |= bit;
 
-			if (isOwnNode || isUrgentThreat
-				|| ((meta.AnchorFlags & (AnchorFrontline | AnchorBridge)) != 0u)
-				|| ((stats.EnemyGroundArmyVal > 0 || stats.EnemyAirVal > 0) && (meta.AnchorFlags & AnchorEnemyBase) == 0u))
+			if (nodeHasThreat
+				&& (isOwnNode || isUrgentThreat || (meta.AnchorFlags & AnchorEnemyBase) == 0u))
+			{
+				defendNodes |= bit;
+			}
+			else if (!nodeHasThreat
+				&& activeQuietDefendCount < 2
+				&& (activeDefendNodeMask & bit) == 0u
+				&& (isOwnNode || ((meta.AnchorFlags & (AnchorFrontline | AnchorBridge)) != 0u)))
 			{
 				defendNodes |= bit;
 			}
@@ -2882,7 +2934,7 @@ namespace NeuralAIv2
 
 		if (inOutAction.RoleMask != 0u)
 		{
-			recruits = RecruitUnitsForTask(pHouse, *pState, graph, primitive, inOutAction.RoleMask,
+			recruits = RecruitUnitsForTask(pHouse, *pState, graph, primitive, inOutAction.TargetNodeId, inOutAction.RoleMask,
 				inOutAction.ForceFrac, anchorCell, homeCell, allowPreempt);
 		}
 
@@ -2907,7 +2959,7 @@ namespace NeuralAIv2
 			}
 		}
 
-		EnforceActiveTaskCapacity(pHouse, *pState);
+		EnforceActiveTaskCapacity(pHouse, *pState, graph);
 
 		V2TacticalTask task {};
 		task.TaskId = AllocateTaskId(*pState);
@@ -3995,7 +4047,7 @@ namespace NeuralAIv2
 				continue;
 			}
 
-			if (task.Primitive == V2PrimitiveId::DefendOrInterceptZone && elapsed >= 450
+			if (task.Primitive == V2PrimitiveId::DefendOrInterceptZone && elapsed >= 300
 				&& task.TargetNodeId < graph.NodeCount)
 			{
 				auto const& st = graph.NodeStats[task.TargetNodeId];
