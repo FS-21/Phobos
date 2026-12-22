@@ -657,6 +657,49 @@ namespace NeuralAIv2
 			return true;
 		}
 
+		int ResolveGroundZoneNearV2(CellStruct cell, CellStruct& outGroundCell) noexcept
+		{
+			outGroundCell = cell;
+
+			if (cell == CellStruct::Empty)
+				return -1;
+
+			const int directZone = MapClass::Instance.GetMovementZoneType(cell, MovementZone::Normal, false);
+
+			if (directZone > 1)
+				return directZone;
+
+			for (int r = 1; r <= 4; ++r)
+			{
+				for (int dy = -r; dy <= r; ++dy)
+				{
+					for (int dx = -r; dx <= r; ++dx)
+					{
+						if (std::abs(dx) != r && std::abs(dy) != r)
+							continue;
+
+						const CellStruct cand {
+							static_cast<short>(cell.X + dx),
+							static_cast<short>(cell.Y + dy)
+						};
+
+						if (!MapClass::Instance.IsWithinUsableArea(cand, true))
+							continue;
+
+						const int z = MapClass::Instance.GetMovementZoneType(cand, MovementZone::Normal, false);
+
+						if (z > 1)
+						{
+							outGroundCell = cand;
+							return z;
+						}
+					}
+				}
+			}
+
+			return directZone;
+		}
+
 		CellStruct FindValidMcvDeployCellNearV2(const HouseClass* pHouse, const FootClass* pFoot,
 			CellStruct anchor, CellStruct excludeCell = CellStruct::Empty) noexcept
 		{
@@ -759,11 +802,13 @@ namespace NeuralAIv2
 				return CellStruct::Empty;
 			}
 
-			const int anchorZone = MapClass::Instance.GetMovementZoneType(anchor, MovementZone::Normal, false);
+			CellStruct groundAnchor = anchor;
+			const int anchorZone = ResolveGroundZoneNearV2(anchor, groundAnchor);
 			const int curZone = MapClass::Instance.GetMovementZoneType(cur, MovementZone::Normal, pFoot->OnBridge);
+			const bool crossWaterTarget = anchorZone > 1 && curZone > 1 && anchorZone != curZone;
 
-			if (cur != excludeCell && (anchorZone <= 1 || curZone == anchorZone)
-				&& ManhattanDist(cur, anchor) <= 10
+			if (!crossWaterTarget && cur != excludeCell && (anchorZone <= 1 || curZone == anchorZone)
+				&& ManhattanDist(cur, groundAnchor) <= 10
 				&& CanDeployMcvFootprintAtV2(pHouse, pFoot, pCyType, cur))
 			{
 				return cur;
@@ -803,10 +848,15 @@ namespace NeuralAIv2
 				return CellStruct::Empty;
 			};
 
-			const CellStruct nearAnchor = searchAround(anchor, anchorZone, 14);
+			const CellStruct nearAnchor = searchAround(groundAnchor, anchorZone, crossWaterTarget ? 20 : 14);
 
 			if (nearAnchor != CellStruct::Empty)
 				return nearAnchor;
+
+			// Never fall back to home landmass (curZone) when the target is on another island:
+			// return groundAnchor on the destination island so RequestCommanderTransport still ferries the MCV across!
+			if (crossWaterTarget)
+				return groundAnchor;
 
 			if (curZone > 1)
 			{
@@ -816,7 +866,7 @@ namespace NeuralAIv2
 					return nearCur;
 			}
 
-			return anchor;
+			return groundAnchor;
 		}
 
 		bool TryUnpackDeployerV2(HouseClass* pHouse, UnitClass* pUnit) noexcept
@@ -1880,13 +1930,15 @@ namespace NeuralAIv2
 
 			if (primitive == V2PrimitiveId::ExpandOrFortifyZone)
 			{
-				// Never trap half the army escorting an ore expansion: bring eligible ground deployers,
-				// at most 1 water-building deployer per task (so multiple naval cores disperse to separate
-				// water zones), plus at most 8 combat escort units (reassignable once in ZoneHold).
+				// Never trap half the army escorting an ore expansion or lump 2 MCVs onto 1 island:
+				// bring at most 1 ConYard deployer and at most 1 water-building deployer per task (so
+				// multiple MCVs/naval cores fan out across distinct islands/water zones in parallel),
+				// plus other support deployers and at most 8 combat escort units.
 				std::vector<RecruitCandidate> kept;
 				kept.reserve(std::min<size_t>(pool.size(), 12u));
 				size_t escortCount = 0u;
 				size_t waterBldDeployerCount = 0u;
+				size_t conYardDeployerCount = 0u;
 				const size_t maxEscorts = std::min<size_t>(keepCount, 8u);
 
 				for (auto const& c : pool)
@@ -1901,7 +1953,22 @@ namespace NeuralAIv2
 					}
 					else if (IsDeployerVehicle(c.Foot))
 					{
-						kept.push_back(c);
+						auto const pUnitDep = static_cast<const UnitClass*>(c.Foot);
+						const bool isCyDep = pUnitDep->Type && pUnitDep->Type->DeploysInto
+							&& pUnitDep->Type->DeploysInto->ConstructionYard;
+
+						if (isCyDep)
+						{
+							if (conYardDeployerCount < 1u)
+							{
+								kept.push_back(c);
+								++conYardDeployerCount;
+							}
+						}
+						else
+						{
+							kept.push_back(c);
+						}
 					}
 					else if (escortCount < maxEscorts)
 					{
@@ -3625,7 +3692,7 @@ namespace NeuralAIv2
 			}
 
 			const bool allyBuildOffNode = NodeHasAllyBuildHubV2(pHouse, graph, n);
-			const int maxUnitExpands = hasEligibleWaterBldDeployer ? 3 : 2;
+			const int maxUnitExpands = (hasEligibleWaterBldDeployer || hasEligibleMcv) ? 3 : 2;
 			const bool mcvExpandSlotOpen = (hasEligibleMcv || hasNomadPackableCy) && activeExpandWithUnitsCount < maxUnitExpands;
 			const bool expandSlotOpen = activeExpandCount < maxSimultaneousExpands || mcvExpandSlotOpen;
 			const bool waterDeployNode = hasEligibleWaterBldDeployer && meta.WaterZone > 0
@@ -4569,11 +4636,19 @@ namespace NeuralAIv2
 					else
 					{
 						const int mcvZone = MapClass::Instance.GetMovementZoneType(r.Foot->GetMapCoords(), MovementZone::Normal, r.Foot->OnBridge);
+						CellStruct resolvedTargetCell = anchorCell;
+						const int resolvedTargetZone = (task.TargetGroundZone > 1)
+							? task.TargetGroundZone
+							: ResolveGroundZoneNearV2(anchorCell, resolvedTargetCell);
 
-						if (task.TargetGroundZone > 1 && mcvZone != task.TargetGroundZone)
+						if (resolvedTargetZone > 1 && mcvZone != resolvedTargetZone)
 						{
 							task.MaxDurationFrames = 7200;
-							IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot, deploySpot, true, false);
+							const CellStruct crossGoal = (deploySpot != CellStruct::Empty
+								&& MapClass::Instance.GetMovementZoneType(deploySpot, MovementZone::Normal, false) == resolvedTargetZone)
+								? deploySpot
+								: resolvedTargetCell;
+							IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot, crossGoal, true, false);
 						}
 						else if (deploySpot != CellStruct::Empty)
 						{
@@ -4997,16 +5072,23 @@ namespace NeuralAIv2
 					}
 
 					const int mcvZone = MapClass::Instance.GetMovementZoneType(pFoot->GetMapCoords(), MovementZone::Normal, pFoot->OnBridge);
-					const int targetZone = MapClass::Instance.GetMovementZoneType(task.AnchorCell, MovementZone::Normal, false);
+					CellStruct resolvedTargetCell = task.AnchorCell;
+					const int targetZone = (task.TargetGroundZone > 1)
+						? task.TargetGroundZone
+						: ResolveGroundZoneNearV2(task.AnchorCell, resolvedTargetCell);
 
 					if (targetZone > 1 && mcvZone != targetZone)
 					{
 						if (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard)
 						{
-							const CellStruct deploySpot = FindValidMcvDeployCellNearV2(pHouse, pFoot, task.AnchorCell);
+							const CellStruct deploySpot = FindValidMcvDeployCellNearV2(pHouse, pFoot, resolvedTargetCell);
+							const CellStruct crossGoal = (deploySpot != CellStruct::Empty
+								&& MapClass::Instance.GetMovementZoneType(deploySpot, MovementZone::Normal, false) == targetZone)
+								? deploySpot
+								: resolvedTargetCell;
 
-							if (deploySpot != CellStruct::Empty)
-								IssueMemberGroundOrTransportOrder(pHouse, task, pFoot, deploySpot, true, false);
+							if (crossGoal != CellStruct::Empty)
+								IssueMemberGroundOrTransportOrder(pHouse, task, pFoot, crossGoal, true, false);
 						}
 					}
 					else
