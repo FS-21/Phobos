@@ -27,6 +27,7 @@ namespace NeuralAIv2
 		uint32_t AuditArchiveFixes { 0u };
 		CellStruct IncomingHostileSwCell { CellStruct::Empty };
 		int32_t IncomingHostileSwFrame { -100000 };
+		int32_t LastNomadPackFrame { -100000 };
 	};
 
 	// Reset and house configuration hooks invoked by lifecycle and commander
@@ -53,6 +54,8 @@ namespace NeuralAIv2
 	bool AttachUnitToTask(HouseClass* pHouse, V2TacticalTask& task, FootClass* pFoot,
 		V2TaskPriority priority, V2LeaseMode mode, uint8_t roleId, int32_t commitValue,
 		DWORD targetObjectUid = 0u) noexcept;
+	bool AttachPackingBuildingToTask(HouseClass* pHouse, V2TacticalTask& task, BuildingClass* pBld,
+		V2TaskPriority priority, CellStruct goalCell) noexcept;
 	void DetachUnitFromTask(HouseClass* pHouse, DWORD uid, uint16_t expectedTaskId = V2TaskNone) noexcept;
 	void ReleaseAllTaskMembers(HouseClass* pHouse, V2TacticalTask& task) noexcept;
 	void SetUnitLeaseMode(HouseClass* pHouse, DWORD uid, V2LeaseMode mode, V2TaskPriority priority,

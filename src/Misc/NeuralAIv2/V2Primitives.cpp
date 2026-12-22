@@ -8,6 +8,7 @@
 #include <BuildingTypeClass.h>
 #include <BulletTypeClass.h>
 #include <CellClass.h>
+#include <FactoryClass.h>
 #include <FootClass.h>
 #include <GameModeOptionsClass.h>
 #include <HouseClass.h>
@@ -298,6 +299,235 @@ namespace NeuralAIv2
 			colonyDir.UntilFrame = now + 3600;
 			colonyDir.BuildingsWanted = 3u;
 			SetZoneBuildDirective(pHouse, colonyDir);
+		}
+
+		bool HouseHasUndeployedConYardMcvV2(const HouseClass* pHouse) noexcept
+		{
+			if (!pHouse)
+				return false;
+
+			for (auto const pUnit : UnitClass::Array)
+			{
+				if (pUnit && pUnit->Owner == pHouse && pUnit->IsAlive && !pUnit->InLimbo
+					&& pUnit->Type && pUnit->Type->DeploysInto && pUnit->Type->DeploysInto->ConstructionYard)
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		bool HouseBuildingQueueBusyV2(HouseClass* pHouse) noexcept
+		{
+			if (!pHouse)
+				return false;
+
+			FactoryClass* const pBldFac = pHouse->GetPrimaryFactory(AbstractType::BuildingType, false, BuildCat::DontCare);
+			FactoryClass* const pDefFac = pHouse->GetPrimaryFactory(AbstractType::BuildingType, false, BuildCat::Combat);
+			return (pBldFac && pBldFac->Object != nullptr) || (pDefFac && pDefFac->Object != nullptr);
+		}
+
+		BuildingClass* FindPackableNomadConYardV2(HouseClass* pHouse, const V2HouseRuntimeState* pState,
+			const V2SpatialGraph& graph, CellStruct targetCell, int targetZone, bool checkTargetDistance) noexcept
+		{
+			if (!pHouse || !GameModeOptionsClass::Instance.MCVRedeploy || pHouse->ConYards.Count < 2)
+				return nullptr;
+
+			const int32_t now = Unsorted::CurrentFrame;
+
+			if (pState && now >= pState->LastNomadPackFrame && (now - pState->LastNomadPackFrame) < 1800)
+				return nullptr;
+
+			if (HouseHasUndeployedConYardMcvV2(pHouse) || HouseBuildingQueueBusyV2(pHouse))
+				return nullptr;
+
+			if (checkTargetDistance && targetCell != CellStruct::Empty)
+			{
+				for (auto const pBld : pHouse->Buildings)
+				{
+					if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type)
+						continue;
+
+					const CellStruct bc = pBld->GetMapCoords();
+					const int bz = MapClass::Instance.GetMovementZoneType(bc, MovementZone::Normal, pBld->OnBridge);
+
+					if (targetZone > 1 && bz != targetZone)
+						continue;
+
+					if (pBld->Type->ConstructionYard && ManhattanDist(bc, targetCell) < 22)
+						return nullptr;
+
+					if ((pBld->Type->BaseNormal || BuildingTypeExt::IsAIBaseNormal(pBld->Type))
+						&& ManhattanDist(bc, targetCell) <= 14)
+					{
+						return nullptr;
+					}
+				}
+			}
+
+			const CellStruct homeAnchor = graph.HomeAnchor;
+			BuildingClass* pBest = nullptr;
+			int32_t bestScore = INT32_MIN;
+			DWORD bestUid = 0xFFFFFFFFu;
+
+			for (int yi = 1; yi < pHouse->ConYards.Count; ++yi)
+			{
+				auto const pCy = pHouse->ConYards.GetItem(yi);
+
+				if (!pCy || !pCy->IsAlive || pCy->InLimbo || !pCy->Type || !pCy->Type->ConstructionYard
+					|| !pCy->Type->UndeploysInto || pCy->Type->ResourceGatherer || pCy->Type->Enslaves != nullptr)
+				{
+					continue;
+				}
+
+				if (pCy->CurrentMission == Mission::Construction || pCy->CurrentMission == Mission::Selling
+					|| pCy->QueuedMission == Mission::Construction || pCy->QueuedMission == Mission::Selling)
+				{
+					continue;
+				}
+
+				// Never pack the sole standing ConYard of any owned faction/tech tree.
+				if (pHouse->CountOwnedNow(pCy->Type) < 2)
+					continue;
+
+				if (pCy->HasBeenAttacked || HealthBelowPercent(pCy, 90))
+					continue;
+
+				const CellStruct cyc = pCy->GetMapCoords();
+
+				if (homeAnchor != CellStruct::Empty && ManhattanDist(cyc, homeAnchor) <= 16)
+					continue;
+
+				if (HasHostileThreatNearCellV2(pHouse, cyc, 12))
+					continue;
+
+				const int cyZone = MapClass::Instance.GetMovementZoneType(cyc, MovementZone::Normal, pCy->OnBridge);
+				int localStructs = 0;
+				int localBuildHubs = 0;
+				int localCore = 0;
+
+				for (auto const pNear : pHouse->Buildings)
+				{
+					if (!pNear || pNear == pCy || !pNear->IsAlive || pNear->InLimbo || !pNear->Type
+						|| pNear->Type->Insignificant || pNear->Type->InvisibleInGame)
+					{
+						continue;
+					}
+
+					const CellStruct nc = pNear->GetMapCoords();
+
+					if (ManhattanDist(cyc, nc) > 18)
+						continue;
+
+					if (cyZone > 1 && MapClass::Instance.GetMovementZoneType(nc, MovementZone::Normal, pNear->OnBridge) != cyZone)
+						continue;
+
+					++localStructs;
+
+					if (pNear->Type->BaseNormal || BuildingTypeExt::IsAIBaseNormal(pNear->Type))
+						++localBuildHubs;
+
+					if (pNear->Type->Refinery || pNear->Type->ResourceDestination
+						|| pNear->Type->Factory != AbstractType::None || pNear->Type->IsBaseDefense)
+					{
+						++localCore;
+					}
+				}
+
+				// Keep the ConYard until its outpost stands on its own with surviving build radius.
+				if (localStructs < 4 || localBuildHubs < 1 || localCore < 2)
+					continue;
+
+				if (checkTargetDistance && targetCell != CellStruct::Empty && targetZone > 1 && cyZone > 1 && targetZone != cyZone)
+				{
+					auto const pMcvType = pCy->Type->UndeploysInto;
+
+					if (!IsSelfWaterCrosser(pMcvType)
+						&& !NeuralAIv1Muscles::CanHouseCarryNow(pHouse, pMcvType, cyc, targetCell))
+					{
+						continue;
+					}
+				}
+
+				int32_t score = (homeAnchor != CellStruct::Empty) ? ManhattanDist(cyc, homeAnchor) * 10 : 0;
+
+				if (targetCell != CellStruct::Empty)
+					score -= ManhattanDist(cyc, targetCell) * 4;
+
+				if (!pBest || score > bestScore || (score == bestScore && pCy->UniqueID < bestUid))
+				{
+					pBest = pCy;
+					bestScore = score;
+					bestUid = pCy->UniqueID;
+				}
+			}
+
+			return pBest;
+		}
+
+		bool UndeployConYardToMcvV2(BuildingClass* pBld, CellStruct goalCoords) noexcept
+		{
+			if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Type->UndeploysInto
+				|| pBld->Type->ResourceGatherer || pBld->Type->Enslaves != nullptr)
+			{
+				return false;
+			}
+
+			if (pBld->CurrentMission == Mission::Construction || pBld->CurrentMission == Mission::Selling
+				|| pBld->QueuedMission == Mission::Construction || pBld->QueuedMission == Mission::Selling)
+			{
+				return false;
+			}
+
+			const CellStruct bc = pBld->GetMapCoords();
+			const int bZone = MapClass::Instance.GetMovementZoneType(bc, MovementZone::Normal, pBld->OnBridge);
+			CellClass* pDestCell = nullptr;
+
+			if (goalCoords != CellStruct::Empty && goalCoords != bc)
+			{
+				if (auto const pGC = MapClass::Instance.TryGetCellAt(goalCoords))
+				{
+					if (pGC->LandType != LandType::Water
+						&& (bZone <= 1 || MapClass::Instance.GetMovementZoneType(goalCoords, MovementZone::Normal, false) == bZone))
+					{
+						pDestCell = pGC;
+					}
+				}
+			}
+
+			if (!pDestCell)
+			{
+				for (int dy = -3; dy <= 3 && !pDestCell; ++dy)
+				{
+					for (int dx = -3; dx <= 3 && !pDestCell; ++dx)
+					{
+						if (dx == 0 && dy == 0)
+							continue;
+
+						const CellStruct nc { static_cast<short>(bc.X + dx), static_cast<short>(bc.Y + dy) };
+
+						if (auto const pNC = MapClass::Instance.TryGetCellAt(nc))
+						{
+							if (pNC->LandType != LandType::Water && !pNC->GetBuilding()
+								&& (bZone <= 1 || MapClass::Instance.GetMovementZoneType(nc, MovementZone::Normal, false) == bZone))
+							{
+								pDestCell = pNC;
+							}
+						}
+					}
+				}
+			}
+
+			if (!pDestCell)
+				pDestCell = pBld->GetCell();
+
+			if (!pDestCell)
+				return false;
+
+			pBld->SetArchiveTarget(pDestCell);
+			pBld->Sell(1);
+			return true;
 		}
 
 		bool CanDeployMcvFootprintAtV2(const HouseClass* pHouse, const FootClass* pFoot,
@@ -1290,7 +1520,7 @@ namespace NeuralAIv2
 
 								const CellStruct cyCell = pCy->GetMapCoords();
 								const int cyZone = MapClass::Instance.GetMovementZoneType(cyCell, MovementZone::Normal, false);
-								const int minDist = (cyZone > 1 && targetZone == cyZone && mcvZone == cyZone) ? 24 : 14;
+								const int minDist = (cyZone > 1 && targetZone == cyZone && mcvZone == cyZone) ? 16 : 14;
 
 								if (ManhattanDist(cyCell, targetCell) <= minDist)
 								{
@@ -2877,8 +3107,15 @@ namespace NeuralAIv2
 		}
 
 		const int maxSimultaneousScouts = anyKnownEnemyBuilding ? 2 : 3;
-		const int maxSimultaneousExpands = hasEligibleMcv ? 3 : 2;
-		const bool canDeployerCrossWater = hasEligibleSelfWaterDeployer || (hasEligibleMcv && hasMcvWaterTransport);
+		BuildingClass* const pNomadMaskCy = !hasEligibleMcv
+			? FindPackableNomadConYardV2(const_cast<HouseClass*>(pHouse), pTaskState, graph, CellStruct::Empty, -1, false)
+			: nullptr;
+		const bool hasNomadPackableCy = pNomadMaskCy != nullptr;
+		const bool hasNomadSelfWaterCy = pNomadMaskCy != nullptr
+			&& IsSelfWaterCrosser(pNomadMaskCy->Type->UndeploysInto);
+		const int maxSimultaneousExpands = (hasEligibleMcv || hasNomadPackableCy) ? 3 : 2;
+		const bool canDeployerCrossWater = hasEligibleSelfWaterDeployer || hasNomadSelfWaterCy
+			|| ((hasEligibleMcv || hasNomadPackableCy) && hasMcvWaterTransport);
 
 		for (uint8_t n = 0u; n < nCount; ++n)
 		{
@@ -2957,7 +3194,7 @@ namespace NeuralAIv2
 
 			if (n > 0u && activeAmphibCount < 2 && (activeAmphibNodeMask & bit) == 0u
 				&& meta.GroundZone > 1 && (!exploredEmptyOrOwn || islandColonizeOrTech)
-				&& (waterCross || ((hasAmphibOrAirTransport || hasEligibleSelfWaterDeployer) && (hasEnemy || !groundReach))))
+				&& (waterCross || ((hasAmphibOrAirTransport || hasEligibleSelfWaterDeployer || hasNomadSelfWaterCy) && (hasEnemy || !groundReach))))
 			{
 				assaultNodes |= bit;
 			}
@@ -2992,7 +3229,7 @@ namespace NeuralAIv2
 			}
 
 			const bool allyBuildOffNode = NodeHasAllyBuildHubV2(pHouse, graph, n);
-			const bool mcvExpandSlotOpen = hasEligibleMcv && activeExpandWithUnitsCount < 2;
+			const bool mcvExpandSlotOpen = (hasEligibleMcv || hasNomadPackableCy) && activeExpandWithUnitsCount < 2;
 			const bool expandSlotOpen = activeExpandCount < maxSimultaneousExpands || mcvExpandSlotOpen;
 			const bool validExpandTarget = stats.OwnBuildingCost > 0
 				|| allyBuildOffNode
@@ -3070,7 +3307,7 @@ namespace NeuralAIv2
 		}
 
 		if ((scoutEligibleRoles & (AssaultRoles | RoleBit(V2RoleId::HarvesterMCV))) != 0u
-			&& (hasAmphibOrAirTransport || hasEligibleSelfWaterDeployer || (outMasks.HasAnyTransport && hasWaterCrossNode))
+			&& (hasAmphibOrAirTransport || hasEligibleSelfWaterDeployer || hasNomadSelfWaterCy || (outMasks.HasAnyTransport && hasWaterCrossNode))
 			&& assaultNodes != 0u)
 		{
 			outMasks.LegalPrimitiveMask |= static_cast<uint16_t>(1u << static_cast<uint8_t>(V2PrimitiveId::AmphibiousOrAirborneAssaultZone));
@@ -3096,7 +3333,7 @@ namespace NeuralAIv2
 		}
 
 		if (expandNodes != 0u
-			&& (outMasks.HasOwnMcvOrDeployer
+			&& (outMasks.HasOwnMcvOrDeployer || hasNomadPackableCy
 				|| (pHouse->ConYards.Count > 0 && CountActiveBuildDirectives(pHouse) < 2)))
 		{
 			outMasks.LegalPrimitiveMask |= static_cast<uint16_t>(1u << static_cast<uint8_t>(V2PrimitiveId::ExpandOrFortifyZone));
@@ -3504,17 +3741,39 @@ namespace NeuralAIv2
 		case V2PrimitiveId::AmphibiousOrAirborneAssaultZone:
 		{
 			const bool backdoor = task.Posture == static_cast<uint8_t>(V2Posture::Aggressive);
+			bool hasRecruitedDeployer = false;
 
 			for (auto const& r : recruits)
 			{
 				if (IsDeployerVehicle(r.Foot))
 				{
+					hasRecruitedDeployer = true;
 					const CellStruct deploySpot = FindValidMcvDeployCellNearV2(pHouse, r.Foot, anchorCell);
 					IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot, deploySpot, true, false);
 				}
 				else
 				{
 					IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot, anchorCell, false, backdoor);
+				}
+			}
+
+			const bool isUnownedIslandBeachhead = task.TargetNodeId < graph.NodeCount
+				&& graph.NodeMeta[task.TargetNodeId].GroundZone > 1
+				&& graph.NodeStats[task.TargetNodeId].OwnBuildingCost == 0
+				&& graph.NodeStats[task.TargetNodeId].OwnConYardOrMcvCount == 0
+				&& !((graph.NodeMeta[task.TargetNodeId].AnchorFlags & AnchorEnemyBase) != 0u
+					&& graph.NodeStats[task.TargetNodeId].EnemyBuildingCost > 0);
+
+			if (!hasRecruitedDeployer
+				&& (task.Posture == static_cast<uint8_t>(V2Posture::HoldOrSpecial) || isUnownedIslandBeachhead))
+			{
+				if (BuildingClass* const pNomadCy = FindPackableNomadConYardV2(pHouse, pState, graph, anchorCell, task.TargetGroundZone, true))
+				{
+					if (UndeployConYardToMcvV2(pNomadCy, anchorCell))
+					{
+						pState->LastNomadPackFrame = Unsorted::CurrentFrame;
+						AttachPackingBuildingToTask(pHouse, task, pNomadCy, taskPrio, anchorCell);
+					}
 				}
 			}
 
@@ -3870,10 +4129,13 @@ namespace NeuralAIv2
 
 			SetZoneBuildDirective(pHouse, dir);
 
+			bool hasRecruitedDeployer = false;
+
 			for (auto const& r : recruits)
 			{
 				if (IsDeployerVehicle(r.Foot))
 				{
+					hasRecruitedDeployer = true;
 					auto const pUnitMcv = static_cast<UnitClass*>(r.Foot);
 					const CellStruct deploySpot = FindValidMcvDeployCellNearV2(pHouse, r.Foot, anchorCell);
 					const int mcvZone = MapClass::Instance.GetMovementZoneType(r.Foot->GetMapCoords(), MovementZone::Normal, r.Foot->OnBridge);
@@ -3895,7 +4157,27 @@ namespace NeuralAIv2
 				}
 			}
 
-			task.State = recruits.empty() ? V2TaskState::Executing : V2TaskState::Moving;
+			// Neural-demand nomadic ConYard hop (MCVRedeploy=yes): when the neural policy orders ExpandOrFortifyZone
+			// on a remote unbuilt node (distant ore, unowned island, or forward siege site) and no packed MCV exists,
+			// fold a spare established duplicate ConYard and attach it so ReconcileDeploySuccessors routes its MCV here.
+			const bool activeEnemyCore = task.TargetNodeId < graph.NodeCount
+				&& (graph.NodeMeta[task.TargetNodeId].AnchorFlags & AnchorEnemyBase) != 0u
+				&& graph.NodeStats[task.TargetNodeId].EnemyBuildingCost > 0;
+
+			if (!hasRecruitedDeployer && !activeEnemyCore)
+			{
+				if (BuildingClass* const pNomadCy = FindPackableNomadConYardV2(pHouse, pState, graph, anchorCell, task.TargetGroundZone, true))
+				{
+					if (UndeployConYardToMcvV2(pNomadCy, anchorCell))
+					{
+						pState->LastNomadPackFrame = Unsorted::CurrentFrame;
+						task.MaxDurationFrames = 7200;
+						AttachPackingBuildingToTask(pHouse, task, pNomadCy, taskPrio, anchorCell);
+					}
+				}
+			}
+
+			task.State = task.MemberUids.empty() ? V2TaskState::Executing : V2TaskState::Moving;
 			break;
 		}
 		case V2PrimitiveId::SuperweaponStrikeZone:
@@ -4012,6 +4294,16 @@ namespace NeuralAIv2
 			bool specHasHijacker = false;
 			bool specHasArmedOrC4 = false;
 
+			auto isPackingBuildingMember = [&](DWORD uid) -> bool
+			{
+				auto const itTrace = pState->Leases.DeployTraces.find(uid);
+				return itTrace != pState->Leases.DeployTraces.end()
+					&& itTrace->second.PrevType != nullptr
+					&& itTrace->second.PrevType->WhatAmI() == AbstractType::BuildingType
+					&& now >= itTrace->second.LastFrame
+					&& (now - itTrace->second.LastFrame) <= 300;
+			};
+
 			std::erase_if(task.MemberUids, [&](DWORD uid)
 			{
 				auto const it = liveFoots.find(uid);
@@ -4020,7 +4312,7 @@ namespace NeuralAIv2
 				{
 					auto const* const pLease = FindUnitLeaseConst(*pState, uid);
 
-					if (pLease && pLease->Mode == V2LeaseMode::TransportOp)
+					if ((pLease && pLease->Mode == V2LeaseMode::TransportOp) || isPackingBuildingMember(uid))
 						return false;
 
 					pState->Leases.UnitLeases.erase(uid);
@@ -4040,6 +4332,10 @@ namespace NeuralAIv2
 				if (it == liveFoots.end())
 				{
 					++inTransitCount;
+
+					if (isPackingBuildingMember(uid))
+						++aliveDeployerCount;
+
 					continue;
 				}
 

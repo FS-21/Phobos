@@ -21378,7 +21378,7 @@ v2AfterWavesAndTransports:
 			const bool conYardUnderRecentAttack = pOwnBld->HasBeenAttacked || hpPct < 0.90
 				|| (pHouse->LATime > 0 && (Unsorted::CurrentFrame - pHouse->LATime) < 1200);
 
-			if (!handledConYardAction && !conYardUnderRecentAttack && GameModeOptionsClass::Instance.MCVRedeploy
+			if (!useV2 && !handledConYardAction && !conYardUnderRecentAttack && GameModeOptionsClass::Instance.MCVRedeploy
 				&& pOwnBld->Type->ConstructionYard && pOwnBld->Type->UndeploysInto != nullptr
 				&& (IsAITickWindow(240, 20)))
 			{

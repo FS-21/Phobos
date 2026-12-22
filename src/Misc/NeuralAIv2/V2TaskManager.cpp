@@ -160,6 +160,9 @@ namespace NeuralAIv2
 			st.BuildDirectives.fill(ZoneBuildDirective {});
 			st.AuditDivertedUnits = 0u;
 			st.AuditArchiveFixes = 0u;
+			st.IncomingHostileSwCell = CellStruct::Empty;
+			st.IncomingHostileSwFrame = -100000;
+			st.LastNomadPackFrame = -100000;
 		}
 	}
 
@@ -452,6 +455,40 @@ namespace NeuralAIv2
 
 		V2SyncArchiveTarget(pFoot, task.AnchorCell);
 		RecordDeployTrace(*pState, uid, pFoot, lease);
+		return true;
+	}
+
+	bool AttachPackingBuildingToTask(HouseClass* pHouse, V2TacticalTask& task, BuildingClass* pBld,
+		V2TaskPriority priority, CellStruct goalCell) noexcept
+	{
+		if (!pHouse || !pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Type->UndeploysInto)
+			return false;
+
+		auto* const pState = GetHouseTaskState(pHouse);
+
+		if (!pState)
+			return false;
+
+		const DWORD uid = pBld->UniqueID;
+		V2TaskLease lease {};
+		lease.TaskId = task.TaskId;
+		lease.PrimitiveId = static_cast<uint8_t>(task.Primitive);
+		lease.TargetNodeId = task.TargetNodeId;
+		lease.Priority = priority;
+		lease.Mode = V2LeaseMode::EnterOrDeploy;
+		lease.RoleId = static_cast<uint8_t>(V2RoleId::HarvesterMCV);
+		lease.Flags = 0u;
+		lease.AnchorCell = task.AnchorCell;
+		lease.GoalCell = (goalCell != CellStruct::Empty) ? goalCell : task.AnchorCell;
+		lease.AssignedFrame = Unsorted::CurrentFrame;
+		lease.LastOrderFrame = Unsorted::CurrentFrame;
+		lease.CommitValue = std::max(0, pBld->Type->UndeploysInto->Cost);
+		lease.TargetObjectId = 0u;
+
+		pState->Leases.UnitLeases[uid] = lease;
+		task.MemberUids.push_back(uid);
+		SortUniqueMembers(task.MemberUids);
+		RecordDeployTrace(*pState, uid, pBld, lease);
 		return true;
 	}
 
