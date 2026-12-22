@@ -6822,6 +6822,42 @@ namespace NeuralAIv1Muscles
 		return ::IsOutOfNavalReach(pFoot, target, rangeLeptons);
 	}
 
+	bool IsBuildingInWaterForV2(const BuildingClass* pBld) noexcept
+	{
+		return ::IsBuildingInWater(pBld);
+	}
+
+	bool HasShoreFiringCellForV2(FootClass* pFoot, BuildingClass* pBld) noexcept
+	{
+		return ::ShoreFiringCell(pFoot, pBld) != nullptr;
+	}
+
+	bool OrderShoreFireForV2(FootClass* pFoot, BuildingClass* pBld) noexcept
+	{
+		const ::NeuralOrderPriorityScope orderPriority { ::NeuralOrderPriority::Operation };
+		return ::OrderShoreFire(pFoot, pBld);
+	}
+
+	void NoteRemnantLeadsForV2(HouseClass* pHouse) noexcept
+	{
+		if (pHouse)
+			::NoteRemnantLeads(pHouse);
+	}
+
+	std::vector<CellStruct> FindRemnantSearchCellsForV2(HouseClass* pHouse, size_t maxCells) noexcept
+	{
+		if (!pHouse || maxCells == 0u)
+			return {};
+
+		return ::FindRemnantSearchCells(pHouse, maxCells);
+	}
+
+	void NoteRemnantSearcherForV2(HouseClass* pHouse, const FootClass* pFoot, CellStruct place) noexcept
+	{
+		if (pHouse && pFoot && place != CellStruct::Empty)
+			::NoteRemnantSearcher(pHouse, pFoot, place);
+	}
+
 	bool OrderWallBreach(FootClass* pFoot, CellStruct wallCell) noexcept
 	{
 		const ::NeuralOrderPriorityScope orderPriority { ::NeuralOrderPriority::Operation };

@@ -1608,13 +1608,145 @@ namespace NeuralAIv2
 				raw.push_back({ centroid, AnchorEnemyBase, 2u, sc, static_cast<int8_t>(oi), -1, -1 });
 			}
 
+			const bool exposeAllKnownEnemyBlds = knownEnemyBlds.size() <= 4u;
+
 			for (const auto* pBld : knownEnemyBlds)
 			{
-				if (pBld->Type->ConstructionYard || pBld->Type->Refinery || pBld->Type->Factory != AbstractType::None)
+				const CellStruct bc = pBld->GetMapCoords();
+				auto const pBldCell = MapClass::Instance.TryGetCellAt(bc);
+				const bool inWater = pBld->Type->Naval || (pBldCell && pBldCell->LandType == LandType::Water);
+
+				if (exposeAllKnownEnemyBlds || inWater
+					|| pBld->Type->ConstructionYard || pBld->Type->Refinery || pBld->Type->Factory != AbstractType::None)
 				{
 					const int32_t oi = ClampHouseIdx(pBld->Owner);
-					const int32_t sc = 3800 + (pBld->Type->ConstructionYard ? 600 : 200);
-					raw.push_back({ pBld->GetMapCoords(), AnchorEnemyBase, 2u, sc, static_cast<int8_t>(oi), -1, -1 });
+					const int32_t sc = (exposeAllKnownEnemyBlds ? 4200 : 3800)
+						+ (pBld->Type->ConstructionYard ? 600 : (inWater ? 400 : 200));
+					const uint16_t flags = inWater
+						? static_cast<uint16_t>(AnchorEnemyBase | AnchorNavalOrIsland)
+						: AnchorEnemyBase;
+					raw.push_back({ bc, flags, 2u, sc, static_cast<int8_t>(oi), -1, -1 });
+				}
+			}
+
+			// Endgame remnant search (100% fog-fair): when ZERO enemy buildings are currently known
+			// while at least one hostile house remains undefeated, inject up to 4 well-separated
+			// shrouded hotspots (including shrouded water shorelines/lakes) as Tier-2 unscouted nodes
+			// so the neural policy can sweep the remaining map instead of stalling on empty bases.
+			if (knownEnemyBlds.empty())
+			{
+				bool hasUndefeatedHostile = false;
+
+				for (const auto* pOther : HouseClass::Array)
+				{
+					if (!pOther || pOther == pHouse || pOther->Defeated || pOther->IsNeutral()
+						|| pHouse->IsAlliedWith(pOther) || NeuralAI::IsSpectatorHouse(pOther)
+						|| pOther->IsObserver() || pOther->IsInitiallyObserver())
+					{
+						continue;
+					}
+
+					hasUndefeatedHostile = true;
+					break;
+				}
+
+				if (hasUndefeatedHostile)
+				{
+					struct ShroudSpot
+					{
+						CellStruct Cell;
+						int32_t Score;
+						bool NearWater;
+					};
+
+					std::vector<ShroudSpot> spots;
+					const LTRBStruct bounds = SafeMapBounds();
+
+					for (int32_t y = bounds.Top + 8; y <= bounds.Bottom - 8; y += 16)
+					{
+						for (int32_t x = bounds.Left + 8; x <= bounds.Right - 8; x += 16)
+						{
+							const CellStruct center { static_cast<short>(x), static_cast<short>(y) };
+
+							if (!MapClass::Instance.IsWithinUsableArea(center, true))
+								continue;
+
+							int32_t shroudedSamples = 0;
+							bool nearWater = false;
+							CellStruct landRep = CellStruct::Empty;
+
+							for (int32_t dy = -8; dy <= 8; dy += 8)
+							{
+								for (int32_t dx = -8; dx <= 8; dx += 8)
+								{
+									const CellStruct scCell { static_cast<short>(x + dx), static_cast<short>(y + dy) };
+
+									if (!MapClass::Instance.IsWithinUsableArea(scCell, true))
+										continue;
+
+									auto const pC = MapClass::Instance.TryGetCellAt(scCell);
+
+									if (!pC)
+										continue;
+
+									if (pC->LandType == LandType::Water)
+										nearWater = true;
+									else if (landRep == CellStruct::Empty && pC->LandType != LandType::Rock)
+										landRep = scCell;
+
+									if (!IsCellExploredByV2(pHouse, scCell))
+										++shroudedSamples;
+								}
+							}
+
+							if (shroudedSamples <= 0)
+								continue;
+
+							const CellStruct rep = (landRep != CellStruct::Empty) ? landRep : center;
+							const int32_t score = shroudedSamples * 300 + (nearWater ? 450 : 0)
+								+ ChebDistCells(rep, graph.HomeAnchor) * 2;
+							spots.push_back({ rep, score, nearWater });
+						}
+					}
+
+					std::sort(spots.begin(), spots.end(), [](const ShroudSpot& a, const ShroudSpot& b)
+					{
+						if (a.Score != b.Score)
+							return a.Score > b.Score;
+
+						if (a.Cell.Y != b.Cell.Y)
+							return a.Cell.Y < b.Cell.Y;
+
+						return a.Cell.X < b.Cell.X;
+					});
+
+					std::vector<CellStruct> chosenShroud;
+
+					for (const auto& sp : spots)
+					{
+						if (chosenShroud.size() >= 4u)
+							break;
+
+						bool tooClose = false;
+
+						for (const auto& prev : chosenShroud)
+						{
+							if (DistSqCells(sp.Cell, prev) < 400)
+							{
+								tooClose = true;
+								break;
+							}
+						}
+
+						if (tooClose)
+							continue;
+
+						chosenShroud.push_back(sp.Cell);
+						const uint16_t flags = sp.NearWater
+							? static_cast<uint16_t>(AnchorUnscoutedSt | AnchorNavalOrIsland)
+							: AnchorUnscoutedSt;
+						raw.push_back({ sp.Cell, flags, 2u, 3700 + sp.Score / 10, -1, -1, -1 });
+					}
 				}
 			}
 

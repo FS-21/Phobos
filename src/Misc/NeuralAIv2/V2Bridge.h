@@ -118,6 +118,9 @@ namespace NeuralAIv1Muscles
 	bool AssignAirPatrolAround(HouseClass* pHouse, AircraftClass* pAir, CellStruct center) noexcept;
 	CellClass* NearestReachableNavalCell(FootClass* pFoot, CellStruct target) noexcept;
 	bool IsOutOfNavalReach(FootClass* pFoot, CellStruct target, int rangeLeptons) noexcept;
+	bool IsBuildingInWaterForV2(const BuildingClass* pBld) noexcept;
+	bool HasShoreFiringCellForV2(FootClass* pFoot, BuildingClass* pBld) noexcept;
+	bool OrderShoreFireForV2(FootClass* pFoot, BuildingClass* pBld) noexcept;
 	bool OrderWallBreach(FootClass* pFoot, CellStruct wallCell) noexcept;
 	bool AdvanceSpyInfiltration(HouseClass* pHouse, InfantryClass* pSpy, BuildingClass* pTarget) noexcept;
 	BuildingClass* PickBridgeRepairHut(HouseClass* pHouse, int& outSpan) noexcept;
@@ -125,6 +128,9 @@ namespace NeuralAIv1Muscles
 	CellStruct PickBridgeDemolitionCell(HouseClass* pHouse, CellStruct nearCell, int maxDistCells) noexcept;
 	CellStruct ScoutStandoffCell(HouseClass* pHouse, CellStruct target, CellStruct home) noexcept;
 	void SendScoutHome(HouseClass* pHouse, FootClass* pFoot) noexcept;
+	void NoteRemnantLeadsForV2(HouseClass* pHouse) noexcept;
+	std::vector<CellStruct> FindRemnantSearchCellsForV2(HouseClass* pHouse, size_t maxCells) noexcept;
+	void NoteRemnantSearcherForV2(HouseClass* pHouse, const FootClass* pFoot, CellStruct place) noexcept;
 	bool CanBuildUnderHumanRules(HouseClass* pHouse, TechnoTypeClass* pType) noexcept;
 	bool HasBuildableWaterNearBase(HouseClass* pHouse) noexcept;
 	bool IsUsefulWaterCellForV2(CellStruct cell) noexcept;
