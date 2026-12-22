@@ -297,6 +297,27 @@ namespace NeuralAIv2
 			return pExt && pExt->Carryall;
 		}
 
+		bool IsCarryallAircraftV2(const AircraftTypeClass* pAir) noexcept
+		{
+			if (!pAir)
+				return false;
+
+			if (pAir->Carryall)
+				return true;
+
+			auto const pExt = TechnoTypeExt::TryFetch(pAir);
+			return pExt && pExt->Carryall;
+		}
+
+		bool IsAirTransportV2(const AircraftTypeClass* pAir) noexcept
+		{
+			if (!pAir || IsCarryallAircraftV2(pAir))
+				return false;
+
+			return pAir->Passengers >= 3 && !pAir->OpenTopped
+				&& !NeuralAIv1Muscles::HasNoManualTransportTags(pAir);
+		}
+
 		bool IsBaseDeployerUnitV2(const UnitTypeClass* pUnit) noexcept
 		{
 			if (!pUnit || !pUnit->DeploysInto || pUnit->DeploysInto->ConstructionYard
@@ -677,11 +698,18 @@ namespace NeuralAIv2
 		}
 
 		int idleDockedAircraft = 0;
+		int ownedCarryalls = 0;
+		int ownedAirTransports = 0;
 
 		for (auto const pOwnAir : AircraftClass::Array)
 		{
-			if (pOwnAir && pOwnAir->Owner == pHouse && pOwnAir->IsAlive && !pOwnAir->InLimbo && pOwnAir->Type
-				&& !pOwnAir->SpawnOwner && (pOwnAir->Type->AirportBound || pOwnAir->Type->Dock.Count > 0))
+			if (!pOwnAir || pOwnAir->Owner != pHouse || !pOwnAir->IsAlive || pOwnAir->InLimbo
+				|| !pOwnAir->Type || pOwnAir->SpawnOwner)
+			{
+				continue;
+			}
+
+			if (pOwnAir->Type->AirportBound || pOwnAir->Type->Dock.Count > 0)
 			{
 				ownedDockingAircraft++;
 
@@ -693,6 +721,11 @@ namespace NeuralAIv2
 					idleDockedAircraft++;
 				}
 			}
+
+			if (IsCarryallAircraftV2(pOwnAir->Type))
+				ownedCarryalls++;
+			else if (IsAirTransportV2(pOwnAir->Type))
+				ownedAirTransports++;
 		}
 
 		// Economy, power, defense, MCV, and factory category counts for Layer A safety shields
@@ -1152,9 +1185,14 @@ namespace NeuralAIv2
 
 						if (cat == 0)
 						{
-							// v1-parity Barracks scaling: scales with refineries, outposts, and surplus cash up to difficulty cap (4/10/20)
+							// v1-parity Barracks scaling: scales with refineries, outposts, and surplus cash,
+							// while staying proportional to War Factories so opening bank builds tank mass instead of 5 Barracks / 1 WF.
 							const int bankBarBonus = (money >= 15000 ? 4 : (money >= 6000 ? 2 : (money >= 2500 ? 1 : 0)));
-							const int ecoBarCap = std::max(2, 1 + ownedRefineries / 2 + extraOutposts + bankBarBonus);
+							int ecoBarCap = std::max(2, 1 + ownedRefineries / 2 + extraOutposts + bankBarBonus);
+
+							if (pHouse->NumWarFactories > 0)
+								ecoBarCap = std::min(ecoBarCap, std::max(2, pHouse->NumWarFactories + 1));
+
 							effCatCap = std::min(effCatCap, ecoBarCap);
 						}
 						else if (cat == 1)
@@ -1204,6 +1242,7 @@ namespace NeuralAIv2
 
 						if ((ownedRefineries == 0 && hasLegalRefinery && ownedPowerPlants >= 1 && netPower >= 50)
 							|| (pHouse->NumBarracks == 0 && pHouse->NumWarFactories == 0 && ownedPowerPlants >= 2 && netPower >= 100)
+							|| (pHouse->NumWarFactories == 0 && hasLegalWarFactory && ownedPowerPlants >= 1 && netPower >= 100)
 							|| powerOverflow)
 						{
 							continue;
@@ -1283,10 +1322,14 @@ namespace NeuralAIv2
 							continue;
 					}
 
-					// Pre-WarFactory guard: cap Barracks at 1 and Base Defenses at 2 while first War Factory is legal but unbuilt
+					// Pre-WarFactory guard: cap Barracks at 1, Base Defenses at 2, and defer non-island Shipyards
+					// while first War Factory is legal but unbuilt.
 					if (!isInProg && pHouse->NumWarFactories == 0 && hasLegalWarFactory)
 					{
 						if (cat == 0 && facCatCounts[0] >= 1)
+							continue;
+
+						if (cat == 2 && !mapNeedsWaterTransport)
 							continue;
 
 						if (IsBaseDefenseStructV2(pBld) && ownedBaseDefenses >= 2)
@@ -1883,6 +1926,26 @@ namespace NeuralAIv2
 						&& ownedDockingAircraft >= pHouse->AirportDocks)
 					{
 						continue;
+					}
+
+					// Carryall & Air-Transport Spam Shield: prevent non-docked transports (e.g. TSCARRYALL, SHAD)
+					// from being force-queued infinitely once combat airpad docks fill up.
+					if (!isInProg)
+					{
+						if (IsCarryallAircraftV2(pAir))
+						{
+							const int maxCarryalls = mapNeedsWaterTransport ? 3 : 2;
+
+							if (ownedCarryalls >= maxCarryalls)
+								continue;
+						}
+						else if (IsAirTransportV2(pAir))
+						{
+							const int maxAirTransports = mapNeedsWaterTransport ? 3 : 1;
+
+							if (ownedAirTransports >= maxAirTransports)
+								continue;
+						}
 					}
 
 					const int cost = std::max(0, pAir->GetActualCost(pHouse));
