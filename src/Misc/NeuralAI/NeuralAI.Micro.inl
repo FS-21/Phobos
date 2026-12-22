@@ -393,8 +393,12 @@ namespace
 						}
 					}
 
-					// Drive the fast taxi right next to the slow soldier, then stop so YR accepts Enter!
-					if (nearestDist > 2.6 && pTaxi->Passengers.NumPassengers == 0)
+					// Drive the fast taxi right next to the slow soldier (and onto land if parked on water),
+					// then stop so YR accepts Enter!
+					auto const pTaxiCell = pTaxi->GetCell();
+					const bool taxiOnWater = pTaxiCell && pTaxiCell->LandType == LandType::Water;
+
+					if ((nearestDist > 2.6 || taxiOnWater) && pTaxi->Passengers.NumPassengers == 0)
 					{
 						if (auto const pMeet = pNearest->GetCell())
 							IssueMoveOrder(pTaxi, pMeet, 1.5);
@@ -522,9 +526,10 @@ namespace
 		const CellStruct infCell = pInf->GetMapCoords();
 		const double walkDist = infCell.DistanceFrom(goalCell);
 
+		const bool isV2 = NeuralAIv2::UseV2Commander(pHouse);
 		const bool isSpy = IsSpyInfantryType(pInf->Type);
 		const bool isSpecialist = specialistEnter || IsCaptureInfantryType(pInf->Type) || isSpy || pInf->Type->C4 || pInf->Type->Ivan;
-		const double minWalkDist = isSpecialist ? 16.0 : 26.0;
+		const double minWalkDist = isSpecialist ? (isV2 ? 12.0 : 16.0) : 26.0;
 
 		if (infSpeed <= 0.0 || walkDist < minWalkDist)
 			return false;
@@ -569,7 +574,16 @@ namespace
 
 		for (auto const pU : UnitClass::Array)
 		{
-			if (!pU || pU->Owner != pHouse || pU->InLimbo || !pU->IsAlive || !pU->Type || pU->Type->Naval
+			if (!pU || pU->Owner != pHouse || pU->InLimbo || !pU->IsAlive || !pU->Type)
+				continue;
+
+			const bool isV2HoverLandTaxi = isV2 && pU->Type->Naval
+				&& (pU->Type->SpeedType == SpeedType::Hover || pU->Type->SpeedType == SpeedType::Amphibious
+					|| pU->Type->MovementZone == MovementZone::Amphibious
+					|| pU->Type->MovementZone == MovementZone::AmphibiousDestroyer
+					|| pU->Type->MovementZone == MovementZone::AmphibiousCrusher);
+
+			if ((pU->Type->Naval && !isV2HoverLandTaxi)
 				|| pU->Type->OpenTopped || pU->Type->Passengers < 1 || pU->Passengers.NumPassengers > 0
 				|| pU->Type->Harvester || pU->Type->ResourceGatherer || pU->Type->DeploysInto != nullptr
 				|| IsRepairerUnitType(pU->Type) || HasNoManualEnter(pU->Type) || HasNoManualUnload(pU->Type)
@@ -577,8 +591,9 @@ namespace
 				|| st.Members.contains(pU->UniqueID) || IsPlanMember(pHouse, pU->UniqueID)
 				|| IsInTransportOp(pHouse, pU->UniqueID) || IsActiveScout(pHouse, pU->UniqueID)
 				|| IsSneakStrikeActive(pHouse, pU->UniqueID) || IsOnRepairTrip(pHouse, pU->UniqueID)
-				|| macro.WaveGoals.contains(pU->UniqueID) || !IsTransportFreeForLandStrike(pHouse, pU)
-				|| (NeuralAIv2::UseV2Commander(pHouse) && NeuralAIv2::GetUnitTaskId(pHouse, pU->UniqueID) != 0u))
+				|| macro.WaveGoals.contains(pU->UniqueID)
+				|| (isV2HoverLandTaxi ? (FindFerryTrip(pU->UniqueID) != nullptr) : !IsTransportFreeForLandStrike(pHouse, pU))
+				|| (isV2 && NeuralAIv2::GetUnitTaskId(pHouse, pU->UniqueID) != 0u))
 			{
 				continue;
 			}
@@ -603,7 +618,11 @@ namespace
 
 			const CellStruct uc = pU->GetMapCoords();
 			const double pickupDist = uc.DistanceFrom(infCell);
-			if (pickupDist > 22.0 || ObjectZone(pU, MovementZone::Normal) != landZone)
+			const double maxPickupDist = isV2HoverLandTaxi ? 26.0 : 22.0;
+			const bool zoneOk = ObjectZone(pU, MovementZone::Normal) == landZone
+				|| (isV2 && CrossesWaterAlone(pU->Type));
+
+			if (pickupDist > maxPickupDist || !zoneOk)
 				continue;
 
 			const double rawTime = pickupDist / taxiSpeed + 1.0 + uc.DistanceFrom(goalCell) / taxiSpeed;
@@ -11533,7 +11552,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				const bool isOpenToppedFortress = (isUsefulOpenToppedGunner && pCombVeh->Type->OpenTopped
 					&& (pCombVeh->Passengers.NumPassengers + pendingBoardersCount) < pCombVeh->Type->Passengers);
 				const bool isSubterraneanOrGroundAPC
-					= (!pCombVeh->Type->Naval && !pCombVeh->Type->Gunner && !pCombVeh->Type->OpenTopped
+					= (!(useV2 && pInf->Type->Engineer)
+						&& !pCombVeh->Type->Naval && !pCombVeh->Type->Gunner && !pCombVeh->Type->OpenTopped
 						&& pCombVeh->Type->Passengers >= 3 && IsTransportFreeForLandStrike(pHouse, pCombVeh)
 						&& (pCombVeh->Passengers.NumPassengers + pendingBoardersCount) < pCombVeh->Type->Passengers
 						&& (pCombVeh->Type->MovementZone == MovementZone::Subterrannean || pInf->Type->Engineer
