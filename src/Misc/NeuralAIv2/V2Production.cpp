@@ -831,12 +831,20 @@ namespace NeuralAIv2
 		// Fog-fair enemy air presence and water-crossing topology checks
 		bool enemyAirPresent = graph.Intel.EnemyAirThreatVal > 0 || graph.Intel.AirCombatActive != 0u;
 		bool mapNeedsWaterTransport = pHouse->NumShipyards > 0;
+		bool mapHasUsefulWater = pHouse->NumShipyards > 0;
 		const uint8_t graphNodes = std::min<uint8_t>(graph.NodeCount, MAX_SPATIAL_NODES);
+		const bool homeUnderThreat = graphNodes > 0u
+			&& (graph.NodeStats[0].OwnUnderAttackUrgency > 0
+				|| graph.NodeStats[0].EnemyGroundArmyVal > 0
+				|| graph.NodeStats[0].EnemyNavalVal > 0);
 
 		for (uint8_t ni = 0u; ni < graphNodes; ++ni)
 		{
 			if (graph.NodeStats[ni].EnemyAirVal > 0)
 				enemyAirPresent = true;
+
+			if (graph.NodeMeta[ni].WaterZone > 0)
+				mapHasUsefulWater = true;
 
 			if (ni > 0u && (graph.EdgeMatrix[0][ni] & (EdgeBit::UsefulWaterCrossing | EdgeBit::BrokenBridge)) != 0u)
 				mapNeedsWaterTransport = true;
@@ -1743,6 +1751,13 @@ namespace NeuralAIv2
 						if (IsBaseDeployerUnitV2(pUnit))
 						{
 							auto const pDepBld = pUnit->DeploysInto;
+							const bool deploysWaterBld = pDepBld
+								&& (pDepBld->Naval || pDepBld->SpeedType == SpeedType::Float
+									|| pDepBld->MovementZone == MovementZone::Water);
+
+							if (deploysWaterBld && !mapHasUsefulWater && !mapNeedsWaterTransport)
+								continue;
+
 							int undeployedSameCore = 0;
 
 							for (auto const pOwnU : UnitClass::Array)
@@ -1756,14 +1771,29 @@ namespace NeuralAIv2
 
 							const bool isUniqueCore = IsPassiveTechBuildingV2(pDepBld) || IsUniqueUtilityBuildingV2(pDepBld);
 							const int ownedDeployed = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pDepBld, pHouse);
-
-							if (undeployedSameCore >= 1 || (isUniqueCore && ownedDeployed >= 1))
-								continue;
-
 							const int depCat = FactoryCapCategoryV2(pDepBld);
 
-							if (depCat >= 0 && facCatCounts[static_cast<size_t>(depCat)] >= facCatCaps[static_cast<size_t>(depCat)])
-								continue;
+							if (deploysWaterBld && depCat == 2)
+							{
+								const int extraOutposts = std::max(0, pHouse->ConYards.Count - 1);
+								const int effShipyardCap = std::min(facCatCaps[2],
+									std::clamp(2 + ownedRefineries / 2 + extraOutposts, 2, 6));
+								const int maxUndeployed = (facCatCounts[2] == 0 || (homeUnderThreat && mapNeedsWaterTransport)) ? 3 : 2;
+
+								if (undeployedSameCore >= maxUndeployed
+									|| (facCatCounts[2] + undeployedSameCore) >= effShipyardCap)
+								{
+									continue;
+								}
+							}
+							else
+							{
+								if (undeployedSameCore >= 1 || (isUniqueCore && ownedDeployed >= 1))
+									continue;
+
+								if (depCat >= 0 && facCatCounts[static_cast<size_t>(depCat)] >= facCatCaps[static_cast<size_t>(depCat)])
+									continue;
+							}
 						}
 
 						if (IsUnitCarryallV2(pUnit))

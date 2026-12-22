@@ -167,6 +167,61 @@ namespace NeuralAIv2
 			return !hasWeapon;
 		}
 
+		inline bool IsWaterBuildingTypeV2(const BuildingTypeClass* pBldType) noexcept
+		{
+			return pBldType != nullptr
+				&& (pBldType->Naval || pBldType->SpeedType == SpeedType::Float
+					|| pBldType->MovementZone == MovementZone::Water);
+		}
+
+		inline bool IsWaterBuildingDeployerV2(const FootClass* pFoot) noexcept
+		{
+			if (!IsDeployerVehicle(pFoot))
+				return false;
+
+			auto const pUnit = static_cast<const UnitClass*>(pFoot);
+			return pUnit->Type && IsWaterBuildingTypeV2(pUnit->Type->DeploysInto);
+		}
+
+		int BuildingGroundZoneV2(const BuildingClass* pBld) noexcept
+		{
+			if (!pBld || !pBld->Type)
+				return -1;
+
+			const CellStruct cell = pBld->GetMapCoords();
+			const int ownZone = MapClass::Instance.GetMovementZoneType(cell, MovementZone::Normal, pBld->OnBridge);
+
+			if (ownZone > 1)
+				return ownZone;
+
+			const int width = std::max<int>(1, pBld->Type->GetFoundationWidth());
+			const int height = std::max<int>(1, pBld->Type->GetFoundationHeight(false));
+
+			for (int dy = -1; dy <= height; ++dy)
+			{
+				for (int dx = -1; dx <= width; ++dx)
+				{
+					if (dx >= 0 && dx < width && dy >= 0 && dy < height)
+						continue;
+
+					const CellStruct around {
+						static_cast<short>(cell.X + dx),
+						static_cast<short>(cell.Y + dy)
+					};
+
+					if (!MapClass::Instance.CoordinatesLegal(around))
+						continue;
+
+					const int zone = MapClass::Instance.GetMovementZoneType(around, MovementZone::Normal, false);
+
+					if (zone > 1)
+						return zone;
+				}
+			}
+
+			return -1;
+		}
+
 		inline bool DeployerProvidesBuildRadiusV2(const UnitClass* pUnit) noexcept
 		{
 			if (!pUnit || !pUnit->Type || !pUnit->Type->DeploysInto)
@@ -536,6 +591,8 @@ namespace NeuralAIv2
 			if (!pHouse || !pFoot || !pBldType)
 				return false;
 
+			const bool waterBld = IsWaterBuildingTypeV2(pBldType);
+
 			// Exact YR UnitClass::TryToDeploy foundation offset (matches FindDeployFoundationNear).
 			const int w = std::max<int>(1, pBldType->GetFoundationWidth());
 			const int h = std::max<int>(1, pBldType->GetFoundationHeight(false));
@@ -561,7 +618,12 @@ namespace NeuralAIv2
 					return false;
 				}
 
-				if (pCell->LandType != LandType::Clear && pCell->LandType != LandType::Road
+				if (waterBld)
+				{
+					if (pCell->LandType != LandType::Water || !NeuralAIv1Muscles::IsUsefulWaterCellForV2(c))
+						return false;
+				}
+				else if (pCell->LandType != LandType::Clear && pCell->LandType != LandType::Road
 					&& pCell->LandType != LandType::Rough)
 				{
 					return false;
@@ -608,6 +670,95 @@ namespace NeuralAIv2
 				return anchor;
 
 			const CellStruct cur = pFoot->GetMapCoords();
+			const bool waterBld = IsWaterBuildingTypeV2(pCyType);
+
+			if (waterBld)
+			{
+				const MovementZone mz = pUnit->Type->MovementZone;
+				const int curZone = MapClass::Instance.GetMovementZoneType(cur, mz, pFoot->OnBridge);
+
+				auto tooCloseToSameWaterBld = [&](CellStruct cand) -> bool
+				{
+					for (auto const pOwnB : pHouse->Buildings)
+					{
+						if (pOwnB && pOwnB->IsAlive && !pOwnB->InLimbo && pOwnB->Type == pCyType
+							&& ManhattanDist(pOwnB->GetMapCoords(), cand) < 6)
+						{
+							return true;
+						}
+					}
+
+					return false;
+				};
+
+				if (cur != excludeCell && ManhattanDist(cur, anchor) <= 12
+					&& !HasHostileThreatNearCellV2(pHouse, cur, 10)
+					&& !tooCloseToSameWaterBld(cur)
+					&& CanDeployMcvFootprintAtV2(pHouse, pFoot, pCyType, cur))
+				{
+					return cur;
+				}
+
+				auto searchWaterAround = [&](CellStruct origin, int maxRing, bool preferSafeSpread) -> CellStruct
+				{
+					for (int r = 0; r <= maxRing; ++r)
+					{
+						for (int dy = -r; dy <= r; ++dy)
+						{
+							for (int dx = -r; dx <= r; ++dx)
+							{
+								if (r > 0 && std::abs(dx) != r && std::abs(dy) != r)
+									continue;
+
+								const CellStruct cand {
+									static_cast<short>(origin.X + dx),
+									static_cast<short>(origin.Y + dy)
+								};
+
+								if (cand == excludeCell || !MapClass::Instance.IsWithinUsableArea(cand, true))
+									continue;
+
+								if (curZone > 1
+									&& MapClass::Instance.GetMovementZoneType(cand, mz, false) != curZone)
+								{
+									continue;
+								}
+
+								if (!CanDeployMcvFootprintAtV2(pHouse, pFoot, pCyType, cand))
+									continue;
+
+								if (preferSafeSpread
+									&& (HasHostileThreatNearCellV2(pHouse, cand, 10) || tooCloseToSameWaterBld(cand)))
+								{
+									continue;
+								}
+
+								return cand;
+							}
+						}
+					}
+
+					return CellStruct::Empty;
+				};
+
+				const CellStruct safeAnchor = searchWaterAround(anchor, 18, true);
+
+				if (safeAnchor != CellStruct::Empty)
+					return safeAnchor;
+
+				const CellStruct anyAnchor = searchWaterAround(anchor, 18, false);
+
+				if (anyAnchor != CellStruct::Empty)
+					return anyAnchor;
+
+				const CellStruct nearCur = searchWaterAround(cur, 18, false);
+
+				if (nearCur != CellStruct::Empty)
+					return nearCur;
+
+				return CellStruct::Empty;
+			}
+
 			const int anchorZone = MapClass::Instance.GetMovementZoneType(anchor, MovementZone::Normal, false);
 			const int curZone = MapClass::Instance.GetMovementZoneType(cur, MovementZone::Normal, pFoot->OnBridge);
 
@@ -751,12 +902,15 @@ namespace NeuralAIv2
 				return;
 
 			const CellStruct here = pUnit->GetMapCoords();
-			const int mcvZone = MapClass::Instance.GetMovementZoneType(here, MovementZone::Normal, pUnit->OnBridge);
+			const bool waterBld = IsWaterBuildingDeployerV2(pUnit);
+			const int mcvZone = waterBld
+				? -1
+				: MapClass::Instance.GetMovementZoneType(here, MovementZone::Normal, pUnit->OnBridge);
 			const bool providesBuildRadius = DeployerProvidesBuildRadiusV2(pUnit);
 
 			if (pUnit->IsDeploying)
 			{
-				if (providesBuildRadius)
+				if (providesBuildRadius && !waterBld)
 					ArmColonyBuildDirectiveV2(pHouse, taskId, targetNodeId, here, mcvZone);
 
 				return;
@@ -764,13 +918,51 @@ namespace NeuralAIv2
 
 			if (pUnit->CurrentMission == Mission::Unload && pUnit->Destination == nullptr)
 			{
-				if (providesBuildRadius)
+				if (providesBuildRadius && !waterBld)
 					ArmColonyBuildDirectiveV2(pHouse, taskId, targetNodeId, here, mcvZone);
 
 				return;
 			}
 
 			const CellStruct goal = (anchorCell != CellStruct::Empty) ? anchorCell : here;
+
+			if (waterBld)
+			{
+				if (ManhattanDist(here, goal) <= 14
+					&& CanDeployMcvFootprintAtV2(pHouse, pUnit, pUnit->Type->DeploysInto, here)
+					&& TryUnpackDeployerV2(pHouse, pUnit))
+				{
+					return;
+				}
+
+				CellStruct deploySpot = FindValidMcvDeployCellNearV2(pHouse, pUnit, goal);
+
+				if (deploySpot == CellStruct::Empty)
+					return;
+
+				if (here == deploySpot || (ManhattanDist(here, deploySpot) <= 1 && pUnit->CurrentMission != Mission::Move))
+				{
+					if (TryUnpackDeployerV2(pHouse, pUnit))
+						return;
+
+					const CellStruct altSpot = FindValidMcvDeployCellNearV2(pHouse, pUnit, goal, here);
+
+					if (altSpot != CellStruct::Empty && altSpot != here)
+						deploySpot = altSpot;
+				}
+
+				if (deploySpot != CellStruct::Empty && deploySpot != here)
+				{
+					if (pUnit->CurrentMission != Mission::Move && pUnit->QueuedMission != Mission::Move)
+					{
+						if (CellClass* const pDeployCell = MapClass::Instance.TryGetCellAt(deploySpot))
+							NeuralAIv1Muscles::IssueMoveOrder(pUnit, pDeployCell, 1.0);
+					}
+				}
+
+				return;
+			}
+
 			const int goalZone = MapClass::Instance.GetMovementZoneType(goal, MovementZone::Normal, false);
 			const CellStruct searchAnchor = (mcvZone > 1 && goalZone == mcvZone) ? goal : here;
 
@@ -1176,7 +1368,7 @@ namespace NeuralAIv2
 		}
 
 		BuildingClass* FindSpecOpsBuildingInNode(const HouseClass* pHouse, CellStruct anchorCell,
-			uint8_t posture) noexcept;
+			uint8_t posture, const std::vector<DWORD>* pExcludeUids = nullptr) noexcept;
 
 		bool NodeHasActiveThreatV2(const V2SpatialGraph& graph, uint8_t nodeId) noexcept
 		{
@@ -1465,6 +1657,15 @@ namespace NeuralAIv2
 					if (primitive == V2PrimitiveId::ExpandOrFortifyZone
 						|| primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone)
 					{
+						if (IsWaterBuildingDeployerV2(pFoot))
+						{
+							const bool targetHasWater = targetNodeId < graph.NodeCount
+								&& graph.NodeMeta[targetNodeId].WaterZone > 0;
+
+							if (!targetHasWater)
+								continue;
+						}
+
 						const int targetZone = MapClass::Instance.GetMovementZoneType(targetCell, MovementZone::Normal, false);
 						bool activeEnemyBaseNode = false;
 
@@ -1567,7 +1768,7 @@ namespace NeuralAIv2
 							if (BuildingClass* const pNearCap = FindSpecOpsBuildingInNode(pHouse, engCell, static_cast<uint8_t>(V2Posture::Standard)))
 							{
 								const int engZone = MapClass::Instance.GetMovementZoneType(engCell, MovementZone::Normal, pInf->OnBridge);
-								const int capZone = MapClass::Instance.GetMovementZoneType(pNearCap->GetMapCoords(), MovementZone::Normal, false);
+								const int capZone = BuildingGroundZoneV2(pNearCap);
 
 								if (ManhattanDist(engCell, pNearCap->GetMapCoords()) <= 12
 									&& (engZone <= 1 || capZone <= 1 || engZone == capZone))
@@ -1679,16 +1880,26 @@ namespace NeuralAIv2
 
 			if (primitive == V2PrimitiveId::ExpandOrFortifyZone)
 			{
-				// Never trap half the army escorting an ore expansion: bring all eligible deployers
-				// plus at most 8 combat escort units (which transition into reassignable ZoneHold).
+				// Never trap half the army escorting an ore expansion: bring eligible ground deployers,
+				// at most 1 water-building deployer per task (so multiple naval cores disperse to separate
+				// water zones), plus at most 8 combat escort units (reassignable once in ZoneHold).
 				std::vector<RecruitCandidate> kept;
 				kept.reserve(std::min<size_t>(pool.size(), 12u));
 				size_t escortCount = 0u;
+				size_t waterBldDeployerCount = 0u;
 				const size_t maxEscorts = std::min<size_t>(keepCount, 8u);
 
 				for (auto const& c : pool)
 				{
-					if (IsDeployerVehicle(c.Foot))
+					if (IsWaterBuildingDeployerV2(c.Foot))
+					{
+						if (waterBldDeployerCount < 1u)
+						{
+							kept.push_back(c);
+							++waterBldDeployerCount;
+						}
+					}
+					else if (IsDeployerVehicle(c.Foot))
 					{
 						kept.push_back(c);
 					}
@@ -1711,22 +1922,76 @@ namespace NeuralAIv2
 					keepCount = maxScouts;
 			}
 
-			if (primitive == V2PrimitiveId::SpecOpsZone && keepCount > 6u)
+			if (primitive == V2PrimitiveId::SpecOpsZone)
 			{
-				// Keep loaded assault transports and Engineers/Spies/Hijackers first; cap clone/commando blobs at 6.
+				// Never vacuum all Engineers into a 1-derrick SpecOps task: cap unmounted Engineers at the
+				// number of distinct capturable buildings/bridge-huts in this node so spare Engineers remain
+				// free for parallel captures at other nodes! Also cap SpecOps squads at 6 units total.
+				int distinctCapturable = 0;
+
+				for (auto const pBld : BuildingClass::Array)
+				{
+					if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || pBld->Type->Insignificant
+						|| !pBld->Type->Capturable)
+					{
+						continue;
+					}
+
+					const bool neutral = !pBld->Owner || pBld->Owner->IsNeutral();
+					const bool hostile = IsHostileHouse(pHouse, pBld->Owner);
+
+					if (!neutral && !hostile)
+						continue;
+
+					if (hostile && !IsEnemyBuildingKnownToV2(pHouse, pBld))
+						continue;
+
+					if (ManhattanDist(pBld->GetMapCoords(), targetCell) <= 18)
+						++distinctCapturable;
+				}
+
+				if (distinctCapturable == 0)
+				{
+					int bridgeSpan = -1;
+
+					if (BuildingClass* const pHut = NeuralAIv1Muscles::PickBridgeRepairHut(pHouse, bridgeSpan))
+					{
+						if (ManhattanDist(pHut->GetMapCoords(), targetCell) <= 24)
+							++distinctCapturable;
+					}
+				}
+
+				const size_t maxEngineers = static_cast<size_t>(std::max(1, distinctCapturable));
+				const size_t maxSpecTotal = std::min<size_t>(keepCount, 6u);
 				std::vector<RecruitCandidate> kept;
-				kept.reserve(6u);
+				kept.reserve(maxSpecTotal);
+				size_t keptEngineers = 0u;
 
 				for (auto const& c : pool)
 				{
-					if (kept.size() >= 6u)
+					if (kept.size() >= maxSpecTotal)
 						break;
+
+					const bool isRawEng = !IsLoadedAssaultTransportV2(pHouse, c.Foot)
+						&& c.Foot->WhatAmI() == AbstractType::Infantry
+						&& static_cast<const InfantryClass*>(c.Foot)->Type
+						&& static_cast<const InfantryClass*>(c.Foot)->Type->Engineer;
+
+					if (isRawEng)
+					{
+						if (keptEngineers < maxEngineers)
+						{
+							kept.push_back(c);
+							++keptEngineers;
+						}
+
+						continue;
+					}
 
 					const bool isPrimarySpec = IsLoadedAssaultTransportV2(pHouse, c.Foot)
 						|| (c.Foot->WhatAmI() == AbstractType::Infantry
 							&& static_cast<const InfantryClass*>(c.Foot)->Type
-							&& (static_cast<const InfantryClass*>(c.Foot)->Type->Engineer
-								|| static_cast<const InfantryClass*>(c.Foot)->Type->Infiltrate
+							&& (static_cast<const InfantryClass*>(c.Foot)->Type->Infiltrate
 								|| static_cast<const InfantryClass*>(c.Foot)->Type->VehicleThief));
 
 					if (isPrimarySpec)
@@ -1735,8 +2000,16 @@ namespace NeuralAIv2
 
 				for (auto const& c : pool)
 				{
-					if (kept.size() >= 6u)
+					if (kept.size() >= maxSpecTotal)
 						break;
+
+					const bool isRawEng = !IsLoadedAssaultTransportV2(pHouse, c.Foot)
+						&& c.Foot->WhatAmI() == AbstractType::Infantry
+						&& static_cast<const InfantryClass*>(c.Foot)->Type
+						&& static_cast<const InfantryClass*>(c.Foot)->Type->Engineer;
+
+					if (isRawEng)
+						continue;
 
 					const bool already = std::any_of(kept.begin(), kept.end(), [&](const RecruitCandidate& k)
 					{
@@ -2109,7 +2382,7 @@ namespace NeuralAIv2
 		}
 
 		BuildingClass* FindSpecOpsBuildingInNode(const HouseClass* pHouse, CellStruct anchorCell,
-			uint8_t posture) noexcept
+			uint8_t posture, const std::vector<DWORD>* pExcludeUids) noexcept
 		{
 			BuildingClass* pBest = nullptr;
 			int32_t bestScore = -1;
@@ -2119,6 +2392,12 @@ namespace NeuralAIv2
 			{
 				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || pBld->Type->Insignificant)
 					continue;
+
+				if (pExcludeUids
+					&& std::find(pExcludeUids->begin(), pExcludeUids->end(), pBld->UniqueID) != pExcludeUids->end())
+				{
+					continue;
+				}
 
 				const CellStruct cell = pBld->GetMapCoords();
 
@@ -2239,11 +2518,69 @@ namespace NeuralAIv2
 			return pBest;
 		}
 
+		std::vector<DWORD> CollectClaimedCapturableUidsV2(const HouseClass* pHouse,
+			const V2HouseRuntimeState* pState, DWORD ignoreFootUid) noexcept
+		{
+			std::vector<DWORD> claimed;
+
+			if (!pHouse)
+				return claimed;
+
+			for (auto const pOther : InfantryClass::Array)
+			{
+				if (!pOther || pOther->Owner != pHouse || !pOther->IsAlive || pOther->InLimbo
+					|| !pOther->Type || !pOther->Type->Engineer || pOther->UniqueID == ignoreFootUid)
+				{
+					continue;
+				}
+
+				if (pOther->CurrentMission == Mission::Enter)
+				{
+					if (auto const pTargetBld = abstract_cast<BuildingClass*>(pOther->Target))
+					{
+						if (std::find(claimed.begin(), claimed.end(), pTargetBld->UniqueID) == claimed.end())
+							claimed.push_back(pTargetBld->UniqueID);
+					}
+
+					continue;
+				}
+
+				const bool inRide = NeuralAIv1Muscles::IsFootInLandTaxi(pHouse, pOther->UniqueID)
+					|| (pState && [&]() -> bool
+					{
+						auto const* pL = FindUnitLeaseConst(*pState, pOther->UniqueID);
+						return pL && pL->Mode == V2LeaseMode::TransportOp;
+					}());
+
+				if (inRide && pOther->ArchiveTarget)
+				{
+					const CellStruct archCell = CellClass::Coord2Cell(pOther->ArchiveTarget->GetCoords());
+
+					for (auto const pBld : BuildingClass::Array)
+					{
+						if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Type->Capturable)
+							continue;
+
+						if (ManhattanDist(pBld->GetMapCoords(), archCell) <= 2)
+						{
+							if (std::find(claimed.begin(), claimed.end(), pBld->UniqueID) == claimed.end())
+								claimed.push_back(pBld->UniqueID);
+
+							break;
+						}
+					}
+				}
+			}
+
+			return claimed;
+		}
+
 		void IssueMemberGroundOrTransportOrder(HouseClass* pHouse, V2TacticalTask& task, FootClass* pFoot,
 			CellStruct goalCell, bool useSafeMoveOnly, bool requestBackdoorStrike) noexcept;
 
 		bool DispatchSpecOpsInfantryByCapability(HouseClass* pHouse, V2TacticalTask& task, InfantryClass* pInf,
-			CellStruct anchorCell, BuildingClass* pDefaultBld, bool allowCrossWater) noexcept
+			CellStruct anchorCell, BuildingClass* pDefaultBld, bool allowCrossWater,
+			std::vector<DWORD>* pAssignedCapUids = nullptr) noexcept
 		{
 			if (!pHouse || !pInf || !pInf->Type)
 				return false;
@@ -2260,7 +2597,7 @@ namespace NeuralAIv2
 
 				if (pSpyBld)
 				{
-					const int bldZone = MapClass::Instance.GetMovementZoneType(pSpyBld->GetMapCoords(), MovementZone::Normal, false);
+					const int bldZone = BuildingGroundZoneV2(pSpyBld);
 
 					if (allowCrossWater && infZone > 1 && bldZone > 1 && infZone != bldZone)
 					{
@@ -2308,9 +2645,15 @@ namespace NeuralAIv2
 			// 3. Engineer: capture neutral or enemy Capturable building, or repair a broken bridge hut
 			if (pInfType->Engineer)
 			{
-				BuildingClass* pCapBld = (pDefaultBld && pDefaultBld->Type && pDefaultBld->Type->Capturable)
+				const bool defaultAlreadyClaimed = pDefaultBld && pAssignedCapUids
+					&& std::find(pAssignedCapUids->begin(), pAssignedCapUids->end(), pDefaultBld->UniqueID) != pAssignedCapUids->end();
+				BuildingClass* pCapBld = (!defaultAlreadyClaimed && pDefaultBld && pDefaultBld->Type && pDefaultBld->Type->Capturable)
 					? pDefaultBld
-					: FindSpecOpsBuildingInNode(pHouse, anchorCell, static_cast<uint8_t>(V2Posture::Standard));
+					: FindSpecOpsBuildingInNode(pHouse, anchorCell, static_cast<uint8_t>(V2Posture::Standard), pAssignedCapUids);
+
+				if (!pCapBld && pDefaultBld && pDefaultBld->Type && pDefaultBld->Type->Capturable)
+					pCapBld = pDefaultBld;
+
 				int bridgeSpan = -1;
 
 				if (!pCapBld)
@@ -2324,15 +2667,26 @@ namespace NeuralAIv2
 
 				if (pCapBld)
 				{
-					const int bldZone = MapClass::Instance.GetMovementZoneType(pCapBld->GetMapCoords(), MovementZone::Normal, false);
+					auto noteEngClaim = [&]()
+					{
+						V2SyncArchiveTarget(pInf, pCapBld->GetMapCoords());
+
+						if (pAssignedCapUids
+							&& std::find(pAssignedCapUids->begin(), pAssignedCapUids->end(), pCapBld->UniqueID) == pAssignedCapUids->end())
+						{
+							pAssignedCapUids->push_back(pCapBld->UniqueID);
+						}
+
+						if (bridgeSpan >= 0)
+							NeuralAIv1Muscles::NoteBridgeRepairWorker(pHouse, bridgeSpan, pInf, true);
+					};
+
+					const int bldZone = BuildingGroundZoneV2(pCapBld);
 
 					if (allowCrossWater && infZone > 1 && bldZone > 1 && infZone != bldZone)
 					{
 						IssueMemberGroundOrTransportOrder(pHouse, task, pInf, pCapBld->GetMapCoords(), true, false);
-
-						if (bridgeSpan >= 0)
-							NeuralAIv1Muscles::NoteBridgeRepairWorker(pHouse, bridgeSpan, pInf, true);
-
+						noteEngClaim();
 						return true;
 					}
 
@@ -2341,9 +2695,7 @@ namespace NeuralAIv2
 					{
 						if (NeuralAIv1Muscles::TryBookCommanderLandTaxi(pHouse, pInf, pCapBld->GetMapCoords(), infZone, true))
 						{
-							if (bridgeSpan >= 0)
-								NeuralAIv1Muscles::NoteBridgeRepairWorker(pHouse, bridgeSpan, pInf, true);
-
+							noteEngClaim();
 							return true;
 						}
 
@@ -2357,19 +2709,14 @@ namespace NeuralAIv2
 						{
 							SetUnitLeaseMode(pHouse, pInf->UniqueID, V2LeaseMode::TransportOp,
 								V2TaskPriority::TransportOp, landing);
-
-							if (bridgeSpan >= 0)
-								NeuralAIv1Muscles::NoteBridgeRepairWorker(pHouse, bridgeSpan, pInf, true);
-
+							noteEngClaim();
 							return true;
 						}
 					}
 
 					if (NeuralAIv1Muscles::OrderFootToEnter(pInf, pCapBld))
 					{
-						if (bridgeSpan >= 0)
-							NeuralAIv1Muscles::NoteBridgeRepairWorker(pHouse, bridgeSpan, pInf, true);
-
+						noteEngClaim();
 						return true;
 					}
 				}
@@ -2378,7 +2725,7 @@ namespace NeuralAIv2
 			// 4. C4 / Commando / Other SpecOps infantry: enter/demolish key enemy building
 			if (pDefaultBld)
 			{
-				const int bldZone = MapClass::Instance.GetMovementZoneType(pDefaultBld->GetMapCoords(), MovementZone::Normal, false);
+				const int bldZone = BuildingGroundZoneV2(pDefaultBld);
 
 				if (allowCrossWater && infZone > 1 && bldZone > 1 && infZone != bldZone)
 				{
@@ -2843,6 +3190,7 @@ namespace NeuralAIv2
 		bool hasEligibleArmedSpecOps = false;
 		bool hasEligibleMcv = false;
 		bool hasEligibleSelfWaterDeployer = false;
+		bool hasEligibleWaterBldDeployer = false;
 		const CellStruct homeCell = SafeNodeCell(graph, 0u);
 		const int32_t now = Unsorted::CurrentFrame;
 		auto const* const pTaskState = GetHouseTaskStateConst(pHouse);
@@ -2927,6 +3275,9 @@ namespace NeuralAIv2
 
 						if (IsSelfWaterCrosser(pType))
 							hasEligibleSelfWaterDeployer = true;
+
+						if (IsWaterBuildingDeployerV2(pFoot))
+							hasEligibleWaterBldDeployer = true;
 					}
 
 					if (loadedAssaultTrans)
@@ -3229,10 +3580,14 @@ namespace NeuralAIv2
 			}
 
 			const bool allyBuildOffNode = NodeHasAllyBuildHubV2(pHouse, graph, n);
-			const bool mcvExpandSlotOpen = (hasEligibleMcv || hasNomadPackableCy) && activeExpandWithUnitsCount < 2;
+			const int maxUnitExpands = hasEligibleWaterBldDeployer ? 3 : 2;
+			const bool mcvExpandSlotOpen = (hasEligibleMcv || hasNomadPackableCy) && activeExpandWithUnitsCount < maxUnitExpands;
 			const bool expandSlotOpen = activeExpandCount < maxSimultaneousExpands || mcvExpandSlotOpen;
+			const bool waterDeployNode = hasEligibleWaterBldDeployer && meta.WaterZone > 0
+				&& !((meta.AnchorFlags & AnchorEnemyBase) != 0u && stats.EnemyBuildingCost > 0);
 			const bool validExpandTarget = stats.OwnBuildingCost > 0
 				|| allyBuildOffNode
+				|| waterDeployNode
 				|| (meta.AnchorFlags & (AnchorOreField | AnchorNavalOrIsland | AnchorFrontline | AnchorTechBuilding)) != 0u
 				|| (isUnownedIslandLand && canDeployerCrossWater);
 
@@ -3240,6 +3595,7 @@ namespace NeuralAIv2
 			{
 				const bool canReachExpand = groundReach || stats.OwnBuildingCost > 0
 					|| allyBuildOffNode
+					|| waterDeployNode
 					|| (canDeployerCrossWater
 						&& !((meta.AnchorFlags & AnchorEnemyBase) != 0u && stats.EnemyBuildingCost > 0));
 
@@ -3748,8 +4104,21 @@ namespace NeuralAIv2
 				if (IsDeployerVehicle(r.Foot))
 				{
 					hasRecruitedDeployer = true;
+					auto const pUnitMcv = static_cast<UnitClass*>(r.Foot);
 					const CellStruct deploySpot = FindValidMcvDeployCellNearV2(pHouse, r.Foot, anchorCell);
-					IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot, deploySpot, true, false);
+
+					if (IsWaterBuildingDeployerV2(r.Foot) && IsSelfWaterCrosser(pUnitMcv->Type))
+					{
+						if (deploySpot != CellStruct::Empty)
+						{
+							SetUnitLeaseMode(pHouse, r.Foot->UniqueID, V2LeaseMode::EnterOrDeploy, taskPrio, deploySpot);
+							GuideAndDeployMcvOnSameLandmassV2(pHouse, pUnitMcv, anchorCell, task.TaskId, task.TargetNodeId);
+						}
+					}
+					else if (deploySpot != CellStruct::Empty)
+					{
+						IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot, deploySpot, true, false);
+					}
 				}
 				else
 				{
@@ -4047,17 +4416,21 @@ namespace NeuralAIv2
 		}
 		case V2PrimitiveId::SpecOpsZone:
 		{
-			BuildingClass* const pSpecTarget = FindSpecOpsBuildingInNode(pHouse, anchorCell, task.Posture);
+			std::vector<DWORD> assignedCapUids = CollectClaimedCapturableUidsV2(pHouse, pState, 0u);
+			BuildingClass* const pSpecTarget = FindSpecOpsBuildingInNode(pHouse, anchorCell, task.Posture, &assignedCapUids);
+			BuildingClass* const pFallbackTarget = pSpecTarget
+				? pSpecTarget
+				: FindSpecOpsBuildingInNode(pHouse, anchorCell, task.Posture);
 
-			if (pSpecTarget)
-				task.FocusTargetUid = pSpecTarget->UniqueID;
+			if (pFallbackTarget)
+				task.FocusTargetUid = pFallbackTarget->UniqueID;
 
 			for (auto const& r : recruits)
 			{
 				if (IsLoadedAssaultTransportV2(pHouse, r.Foot))
 				{
 					IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot,
-						pSpecTarget ? pSpecTarget->GetMapCoords() : anchorCell, true, false);
+						pFallbackTarget ? pFallbackTarget->GetMapCoords() : anchorCell, true, false);
 					continue;
 				}
 
@@ -4065,27 +4438,27 @@ namespace NeuralAIv2
 				{
 					if (auto* const pInf = abstract_cast<InfantryClass*>(r.Foot))
 					{
-						if (DispatchSpecOpsInfantryByCapability(pHouse, task, pInf, anchorCell, pSpecTarget, true))
+						if (DispatchSpecOpsInfantryByCapability(pHouse, task, pInf, anchorCell, pFallbackTarget, true, &assignedCapUids))
 							continue;
 
 						// Unarmed Engineers/Spies heading to a still-shrouded neutral tech landmark must move safely (not AttackMove)
 						if (pInf->Type && (pInf->Type->Engineer || (pInf->Type->Infiltrate && pInf->Type->Agent)))
 						{
 							IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot,
-								pSpecTarget ? pSpecTarget->GetMapCoords() : anchorCell, true, false);
+								pFallbackTarget ? pFallbackTarget->GetMapCoords() : anchorCell, true, false);
 							continue;
 						}
 					}
 
-					if (pSpecTarget)
+					if (pFallbackTarget)
 					{
-						NeuralAIv1Muscles::OrderFootAttack(r.Foot, pSpecTarget);
+						NeuralAIv1Muscles::OrderFootAttack(r.Foot, pFallbackTarget);
 						continue;
 					}
 				}
 
 				IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot,
-					pSpecTarget ? pSpecTarget->GetMapCoords() : anchorCell, false, false);
+					pFallbackTarget ? pFallbackTarget->GetMapCoords() : anchorCell, false, false);
 			}
 
 			break;
@@ -4138,17 +4511,30 @@ namespace NeuralAIv2
 					hasRecruitedDeployer = true;
 					auto const pUnitMcv = static_cast<UnitClass*>(r.Foot);
 					const CellStruct deploySpot = FindValidMcvDeployCellNearV2(pHouse, r.Foot, anchorCell);
-					const int mcvZone = MapClass::Instance.GetMovementZoneType(r.Foot->GetMapCoords(), MovementZone::Normal, r.Foot->OnBridge);
 
-					if (task.TargetGroundZone > 1 && mcvZone != task.TargetGroundZone)
+					if (IsWaterBuildingDeployerV2(r.Foot) && IsSelfWaterCrosser(pUnitMcv->Type))
 					{
-						task.MaxDurationFrames = 7200;
-						IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot, deploySpot, true, false);
+						if (deploySpot != CellStruct::Empty)
+						{
+							task.MaxDurationFrames = 7200;
+							SetUnitLeaseMode(pHouse, r.Foot->UniqueID, V2LeaseMode::EnterOrDeploy, taskPrio, deploySpot);
+							GuideAndDeployMcvOnSameLandmassV2(pHouse, pUnitMcv, anchorCell, task.TaskId, task.TargetNodeId);
+						}
 					}
 					else
 					{
-						SetUnitLeaseMode(pHouse, r.Foot->UniqueID, V2LeaseMode::EnterOrDeploy, taskPrio, deploySpot);
-						GuideAndDeployMcvOnSameLandmassV2(pHouse, pUnitMcv, anchorCell, task.TaskId, task.TargetNodeId);
+						const int mcvZone = MapClass::Instance.GetMovementZoneType(r.Foot->GetMapCoords(), MovementZone::Normal, r.Foot->OnBridge);
+
+						if (task.TargetGroundZone > 1 && mcvZone != task.TargetGroundZone)
+						{
+							task.MaxDurationFrames = 7200;
+							IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot, deploySpot, true, false);
+						}
+						else if (deploySpot != CellStruct::Empty)
+						{
+							SetUnitLeaseMode(pHouse, r.Foot->UniqueID, V2LeaseMode::EnterOrDeploy, taskPrio, deploySpot);
+							GuideAndDeployMcvOnSameLandmassV2(pHouse, pUnitMcv, anchorCell, task.TaskId, task.TargetNodeId);
+						}
 					}
 				}
 				else
@@ -4324,6 +4710,9 @@ namespace NeuralAIv2
 
 			std::vector<DWORD> emptyTransportsToDetach;
 			std::vector<CellStruct> unloadedDropSpots;
+			std::vector<DWORD> tickAssignedCapUids = (task.Primitive == V2PrimitiveId::SpecOpsZone)
+				? CollectClaimedCapturableUidsV2(pHouse, pState, 0u)
+				: std::vector<DWORD> {};
 
 			for (const DWORD uid : task.MemberUids)
 			{
@@ -4457,12 +4846,15 @@ namespace NeuralAIv2
 
 						if (needsSpecDispatch)
 						{
-							BuildingClass* pSpecTarget = FindSpecOpsBuildingInNode(pHouse, task.AnchorCell, task.Posture);
+							BuildingClass* pSpecTarget = FindSpecOpsBuildingInNode(pHouse, task.AnchorCell, task.Posture, &tickAssignedCapUids);
 
 							if (!pSpecTarget && pInf->Type && pInf->Type->Engineer)
-								pSpecTarget = FindSpecOpsBuildingInNode(pHouse, pInf->GetMapCoords(), static_cast<uint8_t>(V2Posture::Standard));
+								pSpecTarget = FindSpecOpsBuildingInNode(pHouse, pInf->GetMapCoords(), static_cast<uint8_t>(V2Posture::Standard), &tickAssignedCapUids);
 
-							if (DispatchSpecOpsInfantryByCapability(pHouse, task, pInf, task.AnchorCell, pSpecTarget, true))
+							if (!pSpecTarget)
+								pSpecTarget = FindSpecOpsBuildingInNode(pHouse, task.AnchorCell, task.Posture);
+
+							if (DispatchSpecOpsInfantryByCapability(pHouse, task, pInf, task.AnchorCell, pSpecTarget, true, &tickAssignedCapUids))
 								continue;
 						}
 					}
@@ -4552,6 +4944,13 @@ namespace NeuralAIv2
 				{
 					++aliveDeployerCount;
 					auto const pUnitMcv = static_cast<UnitClass*>(pFoot);
+
+					if (IsWaterBuildingDeployerV2(pFoot) && IsSelfWaterCrosser(pUnitMcv->Type))
+					{
+						GuideAndDeployMcvOnSameLandmassV2(pHouse, pUnitMcv, task.AnchorCell, task.TaskId, task.TargetNodeId);
+						continue;
+					}
+
 					const int mcvZone = MapClass::Instance.GetMovementZoneType(pFoot->GetMapCoords(), MovementZone::Normal, pFoot->OnBridge);
 					const int targetZone = MapClass::Instance.GetMovementZoneType(task.AnchorCell, MovementZone::Normal, false);
 
@@ -4560,7 +4959,9 @@ namespace NeuralAIv2
 						if (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard)
 						{
 							const CellStruct deploySpot = FindValidMcvDeployCellNearV2(pHouse, pFoot, task.AnchorCell);
-							IssueMemberGroundOrTransportOrder(pHouse, task, pFoot, deploySpot, true, false);
+
+							if (deploySpot != CellStruct::Empty)
+								IssueMemberGroundOrTransportOrder(pHouse, task, pFoot, deploySpot, true, false);
 						}
 					}
 					else
@@ -4723,12 +5124,15 @@ namespace NeuralAIv2
 
 					if (isSpecInf || task.Primitive == V2PrimitiveId::SpecOpsZone)
 					{
-						BuildingClass* pSpecTarget = FindSpecOpsBuildingInNode(pHouse, task.AnchorCell, task.Posture);
+						BuildingClass* pSpecTarget = FindSpecOpsBuildingInNode(pHouse, task.AnchorCell, task.Posture, &tickAssignedCapUids);
 
 						if (!pSpecTarget)
-							pSpecTarget = FindSpecOpsBuildingInNode(pHouse, infCell, static_cast<uint8_t>(V2Posture::Standard));
+							pSpecTarget = FindSpecOpsBuildingInNode(pHouse, infCell, static_cast<uint8_t>(V2Posture::Standard), &tickAssignedCapUids);
 
-						if (!DispatchSpecOpsInfantryByCapability(pHouse, task, pCandInf, task.AnchorCell, pSpecTarget, true))
+						if (!pSpecTarget)
+							pSpecTarget = FindSpecOpsBuildingInNode(pHouse, task.AnchorCell, task.Posture);
+
+						if (!DispatchSpecOpsInfantryByCapability(pHouse, task, pCandInf, task.AnchorCell, pSpecTarget, true, &tickAssignedCapUids))
 						{
 							if (CellClass* const pGoal = MapClass::Instance.TryGetCellAt(task.AnchorCell))
 								NeuralAIv1Muscles::OrderFootToAttackMove(pCandInf, pGoal);
@@ -4979,8 +5383,83 @@ namespace NeuralAIv2
 				GuideAndDeployMcvOnSameLandmassV2(pHouse, pUnit, here, 0u, 0u);
 		}
 
+		// Water-building deployer safety sweep: unpack any free unleased water-building deployer
+		// already floating on safe open water, or rescue an idle deployer when 0 buildings of that
+		// type exist (routing away from a besieged home island toward a safe distant water zone).
+		for (auto const pUnit : UnitClass::Array)
+		{
+			if (!pUnit || pUnit->Owner != pHouse || !pUnit->IsAlive || pUnit->InLimbo
+				|| !IsWaterBuildingDeployerV2(pUnit) || pUnit->IsDeploying
+				|| pUnit->CurrentMission == Mission::Move || pUnit->QueuedMission == Mission::Move
+				|| pUnit->CurrentMission == Mission::Unload)
+			{
+				continue;
+			}
+
+			if (auto const* pLease = FindUnitLease(*pState, pUnit->UniqueID);
+				pLease && pLease->TaskId != V2TaskNone)
+			{
+				continue;
+			}
+
+			auto const pDep = pUnit->Type ? pUnit->Type->DeploysInto : nullptr;
+
+			if (!pDep)
+				continue;
+
+			const CellStruct here = pUnit->GetMapCoords();
+			auto const pHereCell = MapClass::Instance.TryGetCellAt(here);
+			const bool onWaterNow = pHereCell && pHereCell->LandType == LandType::Water;
+
+			if (onWaterNow && !HasHostileThreatNearCellV2(pHouse, here, 10)
+				&& CanDeployMcvFootprintAtV2(pHouse, pUnit, pDep, here))
+			{
+				TryUnpackDeployerV2(pHouse, pUnit);
+				continue;
+			}
+
+			const int ownedSameWaterBld = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pDep, pHouse);
+
+			if (!onWaterNow && ownedSameWaterBld > 0)
+				continue;
+
+			const bool homeSieged = (graph.NodeCount > 0u && graph.NodeStats[0].OwnUnderAttackUrgency > 0)
+				|| HasHostileThreatNearCellV2(pHouse, here, 16);
+			CellStruct chosenAnchor = here;
+			int bestNodeDist = homeSieged ? -1 : INT32_MAX;
+
+			for (uint8_t ni = 0u; ni < graph.NodeCount && ni < MAX_SPATIAL_NODES; ++ni)
+			{
+				if (graph.NodeMeta[ni].WaterZone <= 0)
+					continue;
+
+				if ((graph.NodeMeta[ni].AnchorFlags & AnchorEnemyBase) != 0u
+					&& graph.NodeStats[ni].EnemyBuildingCost > 0)
+				{
+					continue;
+				}
+
+				const CellStruct nc = SafeNodeCell(graph, ni);
+
+				if (nc == CellStruct::Empty || HasHostileThreatNearCellV2(pHouse, nc, 12))
+					continue;
+
+				const int dist = ManhattanDist(here, nc);
+
+				if (homeSieged ? (dist > bestNodeDist) : (dist < bestNodeDist))
+				{
+					bestNodeDist = dist;
+					chosenAnchor = nc;
+				}
+			}
+
+			GuideAndDeployMcvOnSameLandmassV2(pHouse, pUnit, chosenAnchor, 0u, 0u);
+		}
+
 		// Landed-Engineer capture safety sweep: any free Engineer already standing next to an
 		// uncaptured capturable building on the same landmass finishes the capture instead of idling.
+		std::vector<DWORD> sweepClaimedCapUids = CollectClaimedCapturableUidsV2(pHouse, pState, 0u);
+
 		for (auto const pInf : InfantryClass::Array)
 		{
 			if (!pInf || pInf->Owner != pHouse || !pInf->IsAlive || pInf->InLimbo
@@ -4996,16 +5475,27 @@ namespace NeuralAIv2
 			}
 
 			const CellStruct here = pInf->GetMapCoords();
+			BuildingClass* pNearCap = FindSpecOpsBuildingInNode(pHouse, here, static_cast<uint8_t>(V2Posture::Standard), &sweepClaimedCapUids);
 
-			if (BuildingClass* const pNearCap = FindSpecOpsBuildingInNode(pHouse, here, static_cast<uint8_t>(V2Posture::Standard)))
+			if (!pNearCap)
+				pNearCap = FindSpecOpsBuildingInNode(pHouse, here, static_cast<uint8_t>(V2Posture::Standard));
+
+			if (pNearCap)
 			{
 				const int engZone = MapClass::Instance.GetMovementZoneType(here, MovementZone::Normal, pInf->OnBridge);
-				const int capZone = MapClass::Instance.GetMovementZoneType(pNearCap->GetMapCoords(), MovementZone::Normal, false);
+				const int capZone = BuildingGroundZoneV2(pNearCap);
 
 				if (ManhattanDist(here, pNearCap->GetMapCoords()) <= 12
 					&& (engZone <= 1 || capZone <= 1 || engZone == capZone))
 				{
-					NeuralAIv1Muscles::OrderFootToEnter(pInf, pNearCap);
+					if (NeuralAIv1Muscles::OrderFootToEnter(pInf, pNearCap))
+					{
+						V2SyncArchiveTarget(pInf, pNearCap->GetMapCoords());
+
+						if (std::find(sweepClaimedCapUids.begin(), sweepClaimedCapUids.end(), pNearCap->UniqueID) == sweepClaimedCapUids.end())
+							sweepClaimedCapUids.push_back(pNearCap->UniqueID);
+					}
+
 					continue;
 				}
 			}
@@ -5258,7 +5748,8 @@ namespace NeuralAIv2
 			{
 				for (auto const pBld : BuildingClass::Array)
 				{
-					if (pBld && pBld->UniqueID == targetUid && pBld->IsAlive && !pBld->InLimbo)
+					if (pBld && pBld->UniqueID == targetUid && pBld->IsAlive && !pBld->InLimbo
+						&& (!pBld->Owner || pBld->Owner->IsNeutral() || IsHostileHouse(pHouse, pBld->Owner)))
 					{
 						pTargetBld = pBld;
 						break;
@@ -5268,7 +5759,9 @@ namespace NeuralAIv2
 
 			if (auto* const pInf = abstract_cast<InfantryClass*>(pFoot))
 			{
-				if (DispatchSpecOpsInfantryByCapability(pHouse, *pTask, pInf, goalCell, pTargetBld, false))
+				std::vector<DWORD> deliveredClaimed = CollectClaimedCapturableUidsV2(pHouse, pState, pInf->UniqueID);
+
+				if (DispatchSpecOpsInfantryByCapability(pHouse, *pTask, pInf, goalCell, pTargetBld, false, &deliveredClaimed))
 					return;
 			}
 			else if (pTargetBld)
