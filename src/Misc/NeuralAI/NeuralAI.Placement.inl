@@ -6596,10 +6596,51 @@ namespace NeuralAIv1Muscles
 
 		if (airborne)
 		{
-			if (CellClass* const pDirect = MapClass::Instance.TryGetCellAt(nearCell))
+			auto isValidAirDropCell = [&](CellStruct cand) -> bool
 			{
-				if (pDirect->LandType != LandType::Water && pDirect->LandType != LandType::Rock)
-					return pDirect->MapCoords;
+				if (!MapClass::Instance.IsWithinUsableArea(cand, true))
+					return false;
+
+				auto const pCand = MapClass::Instance.TryGetCellAt(cand);
+
+				if (!pCand || pCand->LandType == LandType::Water || pCand->LandType == LandType::Rock
+					|| pCand->SlopeIndex != 0 || pCand->GetBuilding() != nullptr)
+				{
+					return false;
+				}
+
+				for (auto pObj = pCand->FirstObject; pObj; pObj = pObj->NextObject)
+				{
+					if (pObj->WhatAmI() == AbstractType::Building || pObj->WhatAmI() == AbstractType::Terrain)
+						return false;
+				}
+
+				const int candZone = MapClass::Instance.GetMovementZoneType(cand, MovementZone::Normal, false);
+
+				if (!::IsGroundZone(candZone))
+					return false;
+
+				return targetZone <= 1 || candZone == targetZone;
+			};
+
+			for (int r = 0; r <= 5; ++r)
+			{
+				for (int dy = -r; dy <= r; ++dy)
+				{
+					for (int dx = -r; dx <= r; ++dx)
+					{
+						if (r > 0 && std::abs(dx) != r && std::abs(dy) != r)
+							continue;
+
+						const CellStruct cand {
+							static_cast<short>(nearCell.X + dx),
+							static_cast<short>(nearCell.Y + dy)
+						};
+
+						if (isValidAirDropCell(cand))
+							return cand;
+					}
+				}
 			}
 		}
 
@@ -6852,6 +6893,11 @@ namespace NeuralAIv1Muscles
 		}
 
 		return false;
+	}
+
+	bool IsUsefulWaterCellForV2(CellStruct cell) noexcept
+	{
+		return ::IsUsefulWaterCell(cell);
 	}
 
 	bool CanPlaceNavalBuildingNow(HouseClass* pHouse, BuildingTypeClass* pBld) noexcept

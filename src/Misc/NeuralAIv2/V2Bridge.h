@@ -127,6 +127,7 @@ namespace NeuralAIv1Muscles
 	void SendScoutHome(HouseClass* pHouse, FootClass* pFoot) noexcept;
 	bool CanBuildUnderHumanRules(HouseClass* pHouse, TechnoTypeClass* pType) noexcept;
 	bool HasBuildableWaterNearBase(HouseClass* pHouse) noexcept;
+	bool IsUsefulWaterCellForV2(CellStruct cell) noexcept;
 	bool CanPlaceNavalBuildingNow(HouseClass* pHouse, BuildingTypeClass* pBld) noexcept;
 	bool IsProductionBanned(HouseClass* pHouse, int banQueue, int typeIdx) noexcept;
 	void BanProductionType(HouseClass* pHouse, int banQueue, TechnoTypeClass* pType, int banFrames, const char* reason) noexcept;
