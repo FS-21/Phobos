@@ -705,6 +705,7 @@ namespace NeuralAIv2
 		int ownedAirpads = 0;
 		int ownedHarvesters = 0;
 		int ownsUndeployedMcv = 0;
+		int nominalPowerOutput = 0;
 		bool houseUsesStorage = false;
 		std::array<int, 3> facCatCounts { 0, 0, 0 };
 
@@ -712,6 +713,24 @@ namespace NeuralAIv2
 		{
 			if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type)
 				continue;
+
+			if (!pBld->IsUnderEMP() && pBld->StuffEnabled)
+			{
+				const int rawOut = std::max(0, pBld->GetPowerOutput());
+				int fallbackOut = 0;
+
+				if (pBld->Type->PowerBonus > 0)
+				{
+					const int maxHp = std::max(1, pBld->Type->Strength);
+					const int hp = std::clamp(pBld->Health, 0, maxHp);
+					fallbackOut = (pBld->Type->PowerBonus * hp) / maxHp;
+
+					if (pBld->Type->InfantryAbsorb && pBld->Occupants.Count > 0)
+						fallbackOut += pBld->Occupants.Count * 100;
+				}
+
+				nominalPowerOutput += std::max(rawOut, fallbackOut);
+			}
 
 			if (auto const pBldExt = BuildingTypeExt::TryFetch(pBld->Type))
 			{
@@ -866,8 +885,14 @@ namespace NeuralAIv2
 		const int ownedRealCombatUnits = ownedCombatVehs + ownedCombatInf / 2;
 
 		const bool hasActiveIncome = (ownedHarvesters > 0 && ownedRefineries > 0) || ownedCashProduces > 0;
-		const int netPower = pHouse->PowerOutput - pHouse->PowerDrain;
-		outPool.InBlackout = pHouse->HasLowPower();
+		// Distinguish genuine power deficit from temporary Spy/EMP PowerBlackoutTimer (where engine forces PowerOutput=0
+		// even when ample power plants already exist, so building more plants cannot end the timer).
+		const bool isTimedPowerBlackout = pHouse->PowerBlackoutTimer.GetTimeLeft() > 0;
+		const int effPowerOutput = isTimedPowerBlackout
+			? std::max(pHouse->PowerOutput, nominalPowerOutput)
+			: pHouse->PowerOutput;
+		const int netPower = effPowerOutput - pHouse->PowerDrain;
+		outPool.InBlackout = pHouse->PowerDrain > 0 && effPowerOutput < pHouse->PowerDrain;
 		outPool.ZeroIncome = !hasActiveIncome;
 
 		// Pre-pass: compute minimum legal income-recovery cost when economy has no active income
@@ -1378,8 +1403,9 @@ namespace NeuralAIv2
 						&& ((hasLegalRefinery && money >= minRefCost)
 							|| (!hasLegalRefinery && !powerLegal.empty() && money >= minPowerCost));
 					const bool floatingCashNoWait = hasActiveIncome && !outPool.InBlackout
-						&& (pHouse->NumBarracks == 0 || pHouse->NumWarFactories == 0)
-						&& money >= 2500 && minAllCost <= money;
+						&& minAllCost <= money
+						&& (((pHouse->NumBarracks == 0 || pHouse->NumWarFactories == 0) && money >= 2500)
+							|| money >= 5000);
 					const bool noWait = zeroIncNoWait || floatingCashNoWait;
 
 					if (noWait)
