@@ -948,9 +948,19 @@ namespace NeuralAIv2
 				if (pAirType->Carryall)
 					return true;
 
+				auto const pAirExt = TechnoTypeExt::TryFetch(pAirType);
+
+				if (pAirExt && pAirExt->Carryall)
+					return true;
+
 				return pAirType->Passengers > 0 && !pAirType->OpenTopped
 					&& !NeuralAIv1Muscles::HasNoManualTransportTags(pAirType);
 			}
+
+			auto const pTypeExt = TechnoTypeExt::TryFetch(pType);
+
+			if (pTypeExt && pTypeExt->Carryall)
+				return true;
 
 			if (pType->Passengers <= 0 || pType->OpenTopped || NeuralAIv1Muscles::HasNoManualTransportTags(pType))
 				return false;
@@ -1996,13 +2006,32 @@ namespace NeuralAIv2
 					}
 
 					if (infZone > 1 && infZone == bldZone
-						&& ManhattanDist(pInf->GetMapCoords(), pCapBld->GetMapCoords()) >= 16
-						&& NeuralAIv1Muscles::TryBookCommanderLandTaxi(pHouse, pInf, pCapBld->GetMapCoords(), infZone, true))
+						&& ManhattanDist(pInf->GetMapCoords(), pCapBld->GetMapCoords()) >= 12)
 					{
-						if (bridgeSpan >= 0)
-							NeuralAIv1Muscles::NoteBridgeRepairWorker(pHouse, bridgeSpan, pInf, true);
+						if (NeuralAIv1Muscles::TryBookCommanderLandTaxi(pHouse, pInf, pCapBld->GetMapCoords(), infZone, true))
+						{
+							if (bridgeSpan >= 0)
+								NeuralAIv1Muscles::NoteBridgeRepairWorker(pHouse, bridgeSpan, pInf, true);
 
-						return true;
+							return true;
+						}
+
+						const CellStruct landing = NeuralAIv1Muscles::FindSafeLandingCell(
+							pHouse, pCapBld->GetMapCoords(), bldZone, true);
+
+						if (landing != CellStruct::Empty
+							&& NeuralAIv1Muscles::CanHouseCarryNow(pHouse, pInfType, pInf->GetMapCoords(), landing)
+							&& NeuralAIv1Muscles::RequestCommanderStrikeTransport(pHouse, pInf, landing,
+								pCapBld->GetMapCoords(), task.TaskId, task.TargetNodeId, task.Posture, pCapBld->UniqueID))
+						{
+							SetUnitLeaseMode(pHouse, pInf->UniqueID, V2LeaseMode::TransportOp,
+								V2TaskPriority::TransportOp, landing);
+
+							if (bridgeSpan >= 0)
+								NeuralAIv1Muscles::NoteBridgeRepairWorker(pHouse, bridgeSpan, pInf, true);
+
+							return true;
+						}
 					}
 
 					if (NeuralAIv1Muscles::OrderFootToEnter(pInf, pCapBld))
@@ -2027,10 +2056,23 @@ namespace NeuralAIv2
 				}
 
 				if (infZone > 1 && infZone == bldZone
-					&& ManhattanDist(pInf->GetMapCoords(), pDefaultBld->GetMapCoords()) >= 16
-					&& NeuralAIv1Muscles::TryBookCommanderLandTaxi(pHouse, pInf, pDefaultBld->GetMapCoords(), infZone, true))
+					&& ManhattanDist(pInf->GetMapCoords(), pDefaultBld->GetMapCoords()) >= 12)
 				{
-					return true;
+					if (NeuralAIv1Muscles::TryBookCommanderLandTaxi(pHouse, pInf, pDefaultBld->GetMapCoords(), infZone, true))
+						return true;
+
+					const CellStruct landing = NeuralAIv1Muscles::FindSafeLandingCell(
+						pHouse, pDefaultBld->GetMapCoords(), bldZone, true);
+
+					if (landing != CellStruct::Empty
+						&& NeuralAIv1Muscles::CanHouseCarryNow(pHouse, pInfType, pInf->GetMapCoords(), landing)
+						&& NeuralAIv1Muscles::RequestCommanderStrikeTransport(pHouse, pInf, landing,
+							pDefaultBld->GetMapCoords(), task.TaskId, task.TargetNodeId, task.Posture, pDefaultBld->UniqueID))
+					{
+						SetUnitLeaseMode(pHouse, pInf->UniqueID, V2LeaseMode::TransportOp,
+							V2TaskPriority::TransportOp, landing);
+						return true;
+					}
 				}
 
 				if (NeuralAIv1Muscles::OrderFootToEnter(pInf, pDefaultBld))
@@ -2498,9 +2540,14 @@ namespace NeuralAIv2
 
 				const bool isAirCarryall = pType->WhatAmI() == AbstractType::AircraftType
 					&& static_cast<const AircraftTypeClass*>(pType)->Carryall;
+				auto const pTransExt = TechnoTypeExt::TryFetch(pType);
+				const bool isExtCarryall = pTransExt && pTransExt->Carryall;
 
-				if (isAirCarryall || (!pType->OpenTopped && pType->Passengers >= 6))
+				if (isAirCarryall || isExtCarryall
+					|| (!pType->OpenTopped && pType->Passengers >= 6 && static_cast<int>(pType->SizeLimit) >= 6))
+				{
 					hasMcvWaterTransport = true;
+				}
 			}
 
 			const V2RoleId role = GetCachedRoleId(pType);
@@ -2642,6 +2689,7 @@ namespace NeuralAIv2
 		int activeSpecOpsCount = 0;
 		uint32_t activeSpecOpsNodeMask = 0u;
 		int activeExpandCount = 0;
+		int activeExpandWithUnitsCount = 0;
 		uint32_t activeExpandUnitsNodeMask = 0u;
 
 		if (pTaskState)
@@ -2652,8 +2700,13 @@ namespace NeuralAIv2
 				{
 					++activeExpandCount;
 
-					if (!t.MemberUids.empty() && t.TargetNodeId < MAX_SPATIAL_NODES)
-						activeExpandUnitsNodeMask |= (1u << t.TargetNodeId);
+					if (!t.MemberUids.empty())
+					{
+						++activeExpandWithUnitsCount;
+
+						if (t.TargetNodeId < MAX_SPATIAL_NODES)
+							activeExpandUnitsNodeMask |= (1u << t.TargetNodeId);
+					}
 
 					continue;
 				}
@@ -2787,8 +2840,15 @@ namespace NeuralAIv2
 				scoutNodes |= bit;
 			}
 
+			const bool isUnownedIslandLand = (n > 0u && meta.GroundZone > 1 && !groundReach
+				&& stats.OwnBuildingCost == 0 && stats.OwnConYardOrMcvCount == 0);
+			const bool hasNeutralTech = stats.NeutralTechScore > 0 || (meta.AnchorFlags & AnchorTechBuilding) != 0u;
+			const bool islandColonizeOrTech = isUnownedIslandLand
+				&& ((hasEligibleMcv && hasMcvWaterTransport)
+					|| (hasNeutralTech && hasAmphibOrAirTransport));
+
 			if (n > 0u && activeAmphibCount < 2 && (activeAmphibNodeMask & bit) == 0u
-				&& meta.GroundZone > 1 && !exploredEmptyOrOwn
+				&& meta.GroundZone > 1 && (!exploredEmptyOrOwn || islandColonizeOrTech)
 				&& (waterCross || (hasAmphibOrAirTransport && (hasEnemy || !groundReach))))
 			{
 				assaultNodes |= bit;
@@ -2823,8 +2883,13 @@ namespace NeuralAIv2
 					specOpsNodes |= bit;
 			}
 
-			if (activeExpandCount < maxSimultaneousExpands
-				&& (stats.OwnBuildingCost > 0 || (meta.AnchorFlags & (AnchorOreField | AnchorNavalOrIsland | AnchorFrontline)) != 0u))
+			const bool mcvExpandSlotOpen = hasEligibleMcv && activeExpandWithUnitsCount < 2;
+			const bool expandSlotOpen = activeExpandCount < maxSimultaneousExpands || mcvExpandSlotOpen;
+			const bool validExpandTarget = stats.OwnBuildingCost > 0
+				|| (meta.AnchorFlags & (AnchorOreField | AnchorNavalOrIsland | AnchorFrontline | AnchorTechBuilding)) != 0u
+				|| (isUnownedIslandLand && hasEligibleMcv && hasMcvWaterTransport);
+
+			if (expandSlotOpen && validExpandTarget)
 			{
 				const bool canReachExpand = groundReach || stats.OwnBuildingCost > 0
 					|| (hasEligibleMcv && hasMcvWaterTransport
@@ -2836,8 +2901,11 @@ namespace NeuralAIv2
 					const bool alreadyHasDir = HasActiveBuildDirectiveForNode(pHouse, n, existingDirKind);
 					const bool alreadyExpandingWithUnits = (activeExpandUnitsNodeMask & bit) != 0u;
 
-					if ((!alreadyHasDir && !alreadyExpandingWithUnits) || (hasEligibleMcv && !alreadyExpandingWithUnits))
+					if (((activeExpandCount < maxSimultaneousExpands) && !alreadyHasDir && !alreadyExpandingWithUnits)
+						|| (mcvExpandSlotOpen && !alreadyExpandingWithUnits))
+					{
 						expandNodes |= bit;
+					}
 				}
 			}
 
