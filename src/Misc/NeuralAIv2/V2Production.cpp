@@ -1293,13 +1293,18 @@ namespace NeuralAIv2
 							continue;
 					}
 
-					// Shipyard Scaling (v1 parity): island/water-separated maps scale to full difficulty cap (4/10/20);
-					// secondary water maps scale 1/2/3 by difficulty (plus captured foreign shipyards).
+					// Shipyard Scaling (v1 parity + eco guard): never spam 12 shipyards on 3 refineries;
+					// island/water-separated maps scale cleanly 2..6 with refineries/outposts/bank.
 					if (!isInProg && cat == 2 && facCatCounts[2] >= 1)
 					{
 						const int diffIdx = static_cast<int>(pHouse->GetAIDifficultyIndex());
 						const int maxNonIslandYards = diffIdx >= 2 ? 1 : (diffIdx == 1 ? 2 : 3);
-						const int maxYards = mapNeedsWaterTransport ? facCatCaps[2] : maxNonIslandYards;
+						const int extraOutposts = std::max(0, pHouse->ConYards.Count - 1);
+						const int ecoIslandYards = std::clamp(
+							1 + ownedRefineries / 2 + extraOutposts + (money >= 15000 ? 2 : 0), 2, 6);
+						const int maxYards = mapNeedsWaterTransport
+							? std::min(facCatCaps[2], ecoIslandYards)
+							: maxNonIslandYards;
 						const int ownedThisYard = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pBld, pHouse);
 						const bool isNewForeignYard = ownedThisYard == 0 && ownedRefineries >= 2 && facCatCounts[2] < maxYards;
 
@@ -1307,7 +1312,8 @@ namespace NeuralAIv2
 							continue;
 					}
 
-					// Base Defense and AA-Only Turret Shield: tie defense cap to real army size and block AA without enemy air
+					// Base Defense and AA-Only Turret Shield: tie defense cap to factories/refineries so early/mid-game
+					// cash builds War Factories & Tank Mass instead of 10-35 static turrets on 1 factory.
 					if (!isInProg && IsBaseDefenseStructV2(pBld))
 					{
 						if (pHouse->NumBarracks == 0 && pHouse->NumWarFactories == 0 && ownedBaseDefenses >= 1)
@@ -1316,7 +1322,11 @@ namespace NeuralAIv2
 						if (IsAAOnlyDefenseV2(pBld) && ownedAADefenses >= 2 && !enemyAirPresent)
 							continue;
 
-						const int maxBaseDefs = std::clamp(2 + ownedRealCombatUnits / 2 + pHouse->NumWarFactories * 2, 2, 14);
+						const int earlyDefCap = ((ownedRefineries < 3 || pHouse->NumWarFactories < 2) && money < 6000)
+							? std::min(4, 2 + pHouse->NumWarFactories)
+							: 12;
+						const int maxBaseDefs = std::clamp(
+							2 + pHouse->NumWarFactories * 2 + ownedRefineries, 2, earlyDefCap);
 
 						if (ownedBaseDefenses >= maxBaseDefs)
 							continue;
@@ -1762,7 +1772,7 @@ namespace NeuralAIv2
 						const bool harvRecNoWait = !hasActiveIncome && ownedRefineries > 0 && ownedHarvesters == 0
 							&& hasHarvInVehLegal && minHarvCost < INT32_MAX && money >= minHarvCost;
 						const bool floatingCashNoWait = hasActiveIncome && !outPool.InBlackout && !savingForSoleMcv
-							&& money >= 1600 && minVehCost <= money;
+							&& money >= 1000 && minVehCost <= money;
 						const bool noWait = harvRecNoWait || floatingCashNoWait;
 
 						if (noWait)
