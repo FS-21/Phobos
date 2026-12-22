@@ -1715,7 +1715,7 @@ namespace NeuralAIv2
 							if (rebuildMissingFactionCy && ownedRealCombatUnits < 3)
 								continue;
 
-							if (!rebuildMissingFactionCy && (ownedRefineries < 2 || ownedCombatVehs < 4))
+							if (!rebuildMissingFactionCy && (ownedRefineries < 2 || (ownedRealCombatUnits < 4 && money < 6000)))
 								continue;
 						}
 					}
