@@ -669,7 +669,7 @@ namespace
 	// it and not at the passage itself. A unit standing in the passage goes on through it. nullptr
 	// when the passage is not blocked, this unit is of the half that keeps to it, or no way goes
 	// around it.
-	CellClass* JamRerouteHop(FootClass* pFoot, const CellStruct& goal)
+	CellClass* JamRerouteHop(FootClass* pFoot, const CellStruct& goal, bool forceFromJam)
 	{
 		auto const pHouse = pFoot ? pFoot->Owner : nullptr;
 		auto const pType = pFoot ? pFoot->GetTechnoType() : nullptr;
@@ -695,8 +695,12 @@ namespace
 		const double toSpot = here.DistanceFrom(spot);
 		const double toGoal = here.DistanceFrom(goal);
 
-		if (toSpot > JamRerouteReachCells || toSpot >= toGoal || spot.DistanceFrom(goal) >= toGoal || spot.DistanceFrom(goal) <= JamAvoidCells
-			|| (toSpot <= JamAvoidCells && IsNarrowPassage(here)))
+		if (toSpot > JamRerouteReachCells || spot.DistanceFrom(goal) <= JamAvoidCells)
+			return nullptr;
+
+		if (!forceFromJam
+			&& (toSpot >= toGoal || spot.DistanceFrom(goal) >= toGoal
+				|| (toSpot <= JamAvoidCells && IsNarrowPassage(here))))
 		{
 			return nullptr;
 		}

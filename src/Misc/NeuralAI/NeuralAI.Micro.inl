@@ -21280,7 +21280,8 @@ v2AfterWavesAndTransports:
 				}
 			}
 			else if (pOwnBld->Type->ConstructionYard && pHouse->NumConYards >= 2
-				&& pOwnBld != pHouse->ConYards.GetItem(0) && SlotGateHeld(scores[82], 60, 82, pOwnBld->UniqueID) && homeCoords != CellStruct::Empty
+				&& (useV2 || (pOwnBld != pHouse->ConYards.GetItem(0) && SlotGateHeld(scores[82], 60, 82, pOwnBld->UniqueID)))
+				&& homeCoords != CellStruct::Empty
 				&& pOwnBld->GetMapCoords().DistanceFrom(homeCoords) > 18.0)
 			{
 				const CellStruct yc = pOwnBld->GetMapCoords();
@@ -21324,7 +21325,8 @@ v2AfterWavesAndTransports:
 						= (GameModeOptionsClass::Instance.MCVRedeploy && pOwnBld->Type->UndeploysInto != nullptr);
 					const int yardZone = MapClass::Instance.GetMovementZoneType(yc, MovementZone::Normal, pOwnBld->OnBridge);
 					const bool onEnemyIsland = (homeGroundZone >= 0 && yardZone >= 0 && yardZone != homeGroundZone);
-					bool hasAmphibTransportOrNavalYard = (pHouse->NumShipyards > 0);
+					bool hasAmphibTransportOrNavalYard = (pHouse->NumShipyards > 0)
+						|| (canUndeployToMCV && CanHouseFerryTypeAcrossWater(pHouse, pOwnBld->Type->UndeploysInto));
 
 					if (onEnemyIsland && !hasAmphibTransportOrNavalYard)
 					{

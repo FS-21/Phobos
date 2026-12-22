@@ -86,6 +86,7 @@ namespace NeuralAIv1Muscles
 	void RefreshV2MemoryCaches(HouseClass* pHouse) noexcept;
 	void RunSurvivalMicroAndWatchdogs(HouseClass* pHouse) noexcept;
 	void RunTransportOperationsForV2(HouseClass* pHouse) noexcept;
+	void UpdatePrimaryFactoriesForV2(HouseClass* pHouse, CellStruct frontTarget, CellStruct engCaptureGoal) noexcept;
 
 	// Order and safe-route helpers
 	bool IssueMoveOrder(FootClass* pFoot, AbstractClass* pDest, double keepWithinCells) noexcept;

@@ -23,6 +23,7 @@
 #include <Unsorted.h>
 #include <WarheadTypeClass.h>
 #include <WeaponTypeClass.h>
+#include <Ext/BuildingType/Body.h>
 #include <Ext/Rules/Body.h>
 #include <Ext/SWType/Body.h>
 #include <Ext/TechnoType/Body.h>
@@ -165,18 +166,112 @@ namespace NeuralAIv2
 			return !hasWeapon;
 		}
 
-		bool HouseHasConYardInZoneV2(const HouseClass* pHouse, int zone) noexcept
+		inline bool DeployerProvidesBuildRadiusV2(const UnitClass* pUnit) noexcept
+		{
+			if (!pUnit || !pUnit->Type || !pUnit->Type->DeploysInto)
+				return false;
+
+			auto const pDep = pUnit->Type->DeploysInto;
+			return pDep->ConstructionYard || pDep->BaseNormal || BuildingTypeExt::IsAIBaseNormal(pDep);
+		}
+
+		bool HouseHasBuildHubInZoneV2(const HouseClass* pHouse, int zone) noexcept
 		{
 			if (!pHouse || zone <= 1)
 				return false;
 
-			for (auto const pCy : pHouse->ConYards)
+			for (auto const pBld : pHouse->Buildings)
 			{
-				if (pCy && pCy->IsAlive && !pCy->InLimbo
-					&& MapClass::Instance.GetMovementZoneType(pCy->GetMapCoords(), MovementZone::Normal, false) == zone)
-				{
+				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type)
+					continue;
+
+				if (!pBld->Type->ConstructionYard && !pBld->Type->BaseNormal && !BuildingTypeExt::IsAIBaseNormal(pBld->Type))
+					continue;
+
+				if (MapClass::Instance.GetMovementZoneType(pBld->GetMapCoords(), MovementZone::Normal, pBld->OnBridge) == zone)
 					return true;
+			}
+
+			return false;
+		}
+
+		bool NodeHasAllyBuildHubV2(const HouseClass* pHouse, const V2SpatialGraph& graph, uint8_t nodeId) noexcept
+		{
+			if (!pHouse || !GameModeOptionsClass::Instance.BuildOffAlly || nodeId >= graph.NodeCount)
+				return false;
+
+			if (graph.NodeStats[nodeId].AlliedPresenceVal <= 0)
+				return false;
+
+			const CellStruct nodeCell { graph.NodeMeta[nodeId].CellX, graph.NodeMeta[nodeId].CellY };
+			const int nodeZone = graph.NodeMeta[nodeId].GroundZone;
+
+			for (auto const pBld : BuildingClass::Array)
+			{
+				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Owner || !pBld->Type)
+					continue;
+
+				if (pBld->Owner == pHouse || !pHouse->IsAlliedWith(pBld->Owner) || pBld->Owner->IsNeutral())
+					continue;
+
+				if (!pBld->Type->EligibileForAllyBuilding)
+					continue;
+
+				if (!pBld->Type->ConstructionYard && !pBld->Type->BaseNormal && !BuildingTypeExt::IsAIBaseNormal(pBld->Type))
+					continue;
+
+				const CellStruct bc = pBld->GetMapCoords();
+
+				if (ManhattanDist(bc, nodeCell) > 16)
+					continue;
+
+				if (nodeZone > 1
+					&& MapClass::Instance.GetMovementZoneType(bc, MovementZone::Normal, pBld->OnBridge) != nodeZone)
+				{
+					continue;
 				}
+
+				return true;
+			}
+
+			return false;
+		}
+
+		bool HasHostileThreatNearCellV2(const HouseClass* pHouse, CellStruct cell, int radiusCells) noexcept
+		{
+			if (!pHouse || cell == CellStruct::Empty)
+				return false;
+
+			for (auto const pEB : BuildingClass::Array)
+			{
+				if (!pEB || !pEB->IsAlive || pEB->InLimbo || !pEB->Type || pEB->Type->Insignificant
+					|| pEB->Type->InvisibleInGame || !IsHostileHouse(pHouse, pEB->Owner)
+					|| !IsEnemyBuildingKnownToV2(pHouse, pEB))
+				{
+					continue;
+				}
+
+				if (ManhattanDist(pEB->GetMapCoords(), cell) <= radiusCells)
+					return true;
+			}
+
+			for (auto const pEF : FootClass::Array)
+			{
+				if (!pEF || !pEF->IsAlive || pEF->InLimbo || pEF->WhatAmI() == AbstractType::Aircraft
+					|| !IsHostileHouse(pHouse, pEF->Owner))
+				{
+					continue;
+				}
+
+				auto const pEType = pEF->GetTechnoType();
+
+				if (!pEType || pEType->Insignificant)
+					continue;
+
+				const CellStruct ec = pEF->GetMapCoords();
+
+				if (ManhattanDist(ec, cell) <= radiusCells && IsCellInSightOfV2(pHouse, ec))
+					return true;
 			}
 
 			return false;
@@ -188,7 +283,7 @@ namespace NeuralAIv2
 			if (!pHouse || groundZone <= 1 || anchorCell == CellStruct::Empty)
 				return;
 
-			if (HouseHasConYardInZoneV2(pHouse, groundZone))
+			if (HouseHasBuildHubInZoneV2(pHouse, groundZone))
 				return;
 
 			const int now = Unsorted::CurrentFrame;
@@ -427,16 +522,21 @@ namespace NeuralAIv2
 
 			const CellStruct here = pUnit->GetMapCoords();
 			const int mcvZone = MapClass::Instance.GetMovementZoneType(here, MovementZone::Normal, pUnit->OnBridge);
+			const bool providesBuildRadius = DeployerProvidesBuildRadiusV2(pUnit);
 
 			if (pUnit->IsDeploying)
 			{
-				ArmColonyBuildDirectiveV2(pHouse, taskId, targetNodeId, here, mcvZone);
+				if (providesBuildRadius)
+					ArmColonyBuildDirectiveV2(pHouse, taskId, targetNodeId, here, mcvZone);
+
 				return;
 			}
 
 			if (pUnit->CurrentMission == Mission::Unload && pUnit->Destination == nullptr)
 			{
-				ArmColonyBuildDirectiveV2(pHouse, taskId, targetNodeId, here, mcvZone);
+				if (providesBuildRadius)
+					ArmColonyBuildDirectiveV2(pHouse, taskId, targetNodeId, here, mcvZone);
+
 				return;
 			}
 
@@ -445,13 +545,12 @@ namespace NeuralAIv2
 			const CellStruct searchAnchor = (mcvZone > 1 && goalZone == mcvZone) ? goal : here;
 
 			// If already close to the target (or standing on a clean foundation on a newly colonized island), try unpacking immediately.
-			const bool isCyDeployer = pUnit->Type && pUnit->Type->DeploysInto && pUnit->Type->DeploysInto->ConstructionYard;
-			const bool onUncolonizedIsland = (isCyDeployer && mcvZone > 1 && !HouseHasConYardInZoneV2(pHouse, mcvZone));
+			const bool onUncolonizedIsland = (providesBuildRadius && mcvZone > 1 && !HouseHasBuildHubInZoneV2(pHouse, mcvZone));
 
 			if ((ManhattanDist(here, searchAnchor) <= 10 || (onUncolonizedIsland && ManhattanDist(here, searchAnchor) > 28))
 				&& TryUnpackDeployerV2(pHouse, pUnit))
 			{
-				if (isCyDeployer)
+				if (providesBuildRadius)
 					ArmColonyBuildDirectiveV2(pHouse, taskId, targetNodeId, here, mcvZone);
 
 				return;
@@ -463,7 +562,7 @@ namespace NeuralAIv2
 			{
 				if (TryUnpackDeployerV2(pHouse, pUnit))
 				{
-					if (isCyDeployer)
+					if (providesBuildRadius)
 						ArmColonyBuildDirectiveV2(pHouse, taskId, targetNodeId, here, mcvZone);
 
 					return;
@@ -482,7 +581,7 @@ namespace NeuralAIv2
 				{
 					if (CellClass* const pDeployCell = MapClass::Instance.TryGetCellAt(deploySpot))
 					{
-						if (isCyDeployer)
+						if (providesBuildRadius)
 							ArmColonyBuildDirectiveV2(pHouse, taskId, targetNodeId, deploySpot, mcvZone);
 
 						NeuralAIv1Muscles::IssueMoveOrder(pUnit, pDeployCell, 1.0);
@@ -1126,8 +1225,9 @@ namespace NeuralAIv2
 					const int mcvZone = MapClass::Instance.GetMovementZoneType(pFoot->GetMapCoords(), MovementZone::Normal, pFoot->OnBridge);
 					const int homeZone = graph.NodeCount > 0 ? graph.NodeMeta[0].GroundZone : -1;
 
-					if (pUnitMcv->Type && pUnitMcv->Type->DeploysInto && pUnitMcv->Type->DeploysInto->ConstructionYard
-						&& mcvZone > 1 && mcvZone != homeZone && !HouseHasConYardInZoneV2(pHouse, mcvZone))
+					if (DeployerProvidesBuildRadiusV2(pUnitMcv)
+						&& mcvZone > 1 && mcvZone != homeZone && !HouseHasBuildHubInZoneV2(pHouse, mcvZone)
+						&& !HasHostileThreatNearCellV2(pHouse, pFoot->GetMapCoords(), 12))
 					{
 						continue;
 					}
@@ -1174,8 +1274,9 @@ namespace NeuralAIv2
 							isUnownedForeignCy = !alreadyOwnsThisCy;
 						}
 
-						// Stolen foreign MCV whose tech tree isn't unlocked yet: never risk ferrying it across water!
-						if (isUnownedForeignCy && mcvZone > 1 && targetZone > 1 && targetZone != mcvZone)
+						// Stolen foreign MCV already safe on home landmass whose tech tree isn't unlocked yet:
+						// never risk ferrying it out across water! (If stranded on a remote island, extracting home is allowed.)
+						if (isUnownedForeignCy && mcvZone == homeZone && targetZone > 1 && targetZone != mcvZone)
 							continue;
 
 						if (isCyDeployer && !isUnownedForeignCy && pHouse->ConYards.Count >= 1)
@@ -2511,6 +2612,7 @@ namespace NeuralAIv2
 		bool hasEligibleHijacker = false;
 		bool hasEligibleArmedSpecOps = false;
 		bool hasEligibleMcv = false;
+		bool hasEligibleSelfWaterDeployer = false;
 		const CellStruct homeCell = SafeNodeCell(graph, 0u);
 		const int32_t now = Unsorted::CurrentFrame;
 		auto const* const pTaskState = GetHouseTaskStateConst(pHouse);
@@ -2590,7 +2692,12 @@ namespace NeuralAIv2
 					reassignableRoles |= roleBit;
 
 					if (isUnleased && IsDeployerVehicle(pFoot))
+					{
 						hasEligibleMcv = true;
+
+						if (IsSelfWaterCrosser(pType))
+							hasEligibleSelfWaterDeployer = true;
+					}
 
 					if (loadedAssaultTrans)
 					{
@@ -2771,6 +2878,7 @@ namespace NeuralAIv2
 
 		const int maxSimultaneousScouts = anyKnownEnemyBuilding ? 2 : 3;
 		const int maxSimultaneousExpands = hasEligibleMcv ? 3 : 2;
+		const bool canDeployerCrossWater = hasEligibleSelfWaterDeployer || (hasEligibleMcv && hasMcvWaterTransport);
 
 		for (uint8_t n = 0u; n < nCount; ++n)
 		{
@@ -2844,12 +2952,12 @@ namespace NeuralAIv2
 				&& stats.OwnBuildingCost == 0 && stats.OwnConYardOrMcvCount == 0);
 			const bool hasNeutralTech = stats.NeutralTechScore > 0 || (meta.AnchorFlags & AnchorTechBuilding) != 0u;
 			const bool islandColonizeOrTech = isUnownedIslandLand
-				&& ((hasEligibleMcv && hasMcvWaterTransport)
+				&& (canDeployerCrossWater
 					|| (hasNeutralTech && hasAmphibOrAirTransport));
 
 			if (n > 0u && activeAmphibCount < 2 && (activeAmphibNodeMask & bit) == 0u
 				&& meta.GroundZone > 1 && (!exploredEmptyOrOwn || islandColonizeOrTech)
-				&& (waterCross || (hasAmphibOrAirTransport && (hasEnemy || !groundReach))))
+				&& (waterCross || ((hasAmphibOrAirTransport || hasEligibleSelfWaterDeployer) && (hasEnemy || !groundReach))))
 			{
 				assaultNodes |= bit;
 			}
@@ -2883,16 +2991,19 @@ namespace NeuralAIv2
 					specOpsNodes |= bit;
 			}
 
+			const bool allyBuildOffNode = NodeHasAllyBuildHubV2(pHouse, graph, n);
 			const bool mcvExpandSlotOpen = hasEligibleMcv && activeExpandWithUnitsCount < 2;
 			const bool expandSlotOpen = activeExpandCount < maxSimultaneousExpands || mcvExpandSlotOpen;
 			const bool validExpandTarget = stats.OwnBuildingCost > 0
+				|| allyBuildOffNode
 				|| (meta.AnchorFlags & (AnchorOreField | AnchorNavalOrIsland | AnchorFrontline | AnchorTechBuilding)) != 0u
-				|| (isUnownedIslandLand && hasEligibleMcv && hasMcvWaterTransport);
+				|| (isUnownedIslandLand && canDeployerCrossWater);
 
 			if (expandSlotOpen && validExpandTarget)
 			{
 				const bool canReachExpand = groundReach || stats.OwnBuildingCost > 0
-					|| (hasEligibleMcv && hasMcvWaterTransport
+					|| allyBuildOffNode
+					|| (canDeployerCrossWater
 						&& !((meta.AnchorFlags & AnchorEnemyBase) != 0u && stats.EnemyBuildingCost > 0));
 
 				if (canReachExpand)
@@ -2959,7 +3070,7 @@ namespace NeuralAIv2
 		}
 
 		if ((scoutEligibleRoles & (AssaultRoles | RoleBit(V2RoleId::HarvesterMCV))) != 0u
-			&& (hasAmphibOrAirTransport || (outMasks.HasAnyTransport && hasWaterCrossNode))
+			&& (hasAmphibOrAirTransport || hasEligibleSelfWaterDeployer || (outMasks.HasAnyTransport && hasWaterCrossNode))
 			&& assaultNodes != 0u)
 		{
 			outMasks.LegalPrimitiveMask |= static_cast<uint16_t>(1u << static_cast<uint8_t>(V2PrimitiveId::AmphibiousOrAirborneAssaultZone));
@@ -3767,7 +3878,7 @@ namespace NeuralAIv2
 					const CellStruct deploySpot = FindValidMcvDeployCellNearV2(pHouse, r.Foot, anchorCell);
 					const int mcvZone = MapClass::Instance.GetMovementZoneType(r.Foot->GetMapCoords(), MovementZone::Normal, r.Foot->OnBridge);
 
-					if (mcvZone > 1 && task.TargetGroundZone > 1 && mcvZone != task.TargetGroundZone)
+					if (task.TargetGroundZone > 1 && mcvZone != task.TargetGroundZone)
 					{
 						task.MaxDurationFrames = 7200;
 						IssueMemberGroundOrTransportOrder(pHouse, task, r.Foot, deploySpot, true, false);
@@ -4148,7 +4259,7 @@ namespace NeuralAIv2
 					const int mcvZone = MapClass::Instance.GetMovementZoneType(pFoot->GetMapCoords(), MovementZone::Normal, pFoot->OnBridge);
 					const int targetZone = MapClass::Instance.GetMovementZoneType(task.AnchorCell, MovementZone::Normal, false);
 
-					if (mcvZone > 1 && targetZone > 1 && mcvZone != targetZone)
+					if (targetZone > 1 && mcvZone != targetZone)
 					{
 						if (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard)
 						{
@@ -4498,15 +4609,16 @@ namespace NeuralAIv2
 			return false;
 		});
 
-		// Island-colonization safety sweep: any free v2 MCV that already crossed water onto an
-		// uncolonized non-home island (e.g. after its transport task ended) must unpack there
-		// and arm a fresh ExpandBase directive instead of sitting packed on the beach.
+		// Island-colonization & MCV-evacuation safety sweep: any free build-radius deployer on an
+		// uncolonized non-home island unpacks there when safe; if packed under hostile fire on a
+		// non-home island (MCVRedeploy evacuation), extract it back home instead of re-unpacking in place.
 		const int homeZone = graph.NodeCount > 0 ? graph.NodeMeta[0].GroundZone : -1;
+		const CellStruct homeAnchor = SafeNodeCell(graph, 0u);
 
 		for (auto const pUnit : UnitClass::Array)
 		{
 			if (!pUnit || pUnit->Owner != pHouse || !pUnit->IsAlive || pUnit->InLimbo
-				|| !pUnit->Type || !pUnit->Type->DeploysInto || !pUnit->Type->DeploysInto->ConstructionYard)
+				|| !IsDeployerVehicle(pUnit) || !DeployerProvidesBuildRadiusV2(pUnit))
 			{
 				continue;
 			}
@@ -4520,10 +4632,55 @@ namespace NeuralAIv2
 			const CellStruct here = pUnit->GetMapCoords();
 			const int mcvZone = MapClass::Instance.GetMovementZoneType(here, MovementZone::Normal, pUnit->OnBridge);
 
-			if (mcvZone > 1 && mcvZone != homeZone && !HouseHasConYardInZoneV2(pHouse, mcvZone))
+			if (mcvZone <= 1)
+				continue;
+
+			// Sole-ConYard recovery: if the house owns zero Construction Yards anywhere on the map,
+			// immediately unpack any free ConYard MCV on its current safe ground (including homeZone)
+			// so building production resumes instead of stalling with floating cash.
+			if (pHouse->ConYards.Count == 0 && pUnit->Type && pUnit->Type->DeploysInto
+				&& pUnit->Type->DeploysInto->ConstructionYard)
 			{
-				GuideAndDeployMcvOnSameLandmassV2(pHouse, pUnit, here, 0u, 0u);
+				if (pUnit->CurrentMission != Mission::Move && pUnit->QueuedMission != Mission::Move)
+					GuideAndDeployMcvOnSameLandmassV2(pHouse, pUnit, here, 0u, 0u);
+
+				continue;
 			}
+
+			if (mcvZone == homeZone)
+				continue;
+
+			const bool underHostileThreat = HealthBelowPercent(pUnit, 65)
+				|| HasHostileThreatNearCellV2(pHouse, here, 12);
+
+			if (underHostileThreat)
+			{
+				if (homeAnchor != CellStruct::Empty
+					&& pUnit->CurrentMission != Mission::Move
+					&& pUnit->QueuedMission != Mission::Move
+					&& !pUnit->IsDeploying)
+				{
+					if (IsSelfWaterCrosser(pUnit->Type))
+					{
+						if (CellClass* const pHomeCell = MapClass::Instance.TryGetCellAt(homeAnchor))
+							NeuralAIv1Muscles::IssueMoveOrder(pUnit, pHomeCell, 3.0);
+					}
+					else if (!NeuralAIv1Muscles::IsFootInTransportOp(pHouse, pUnit->UniqueID)
+						&& NeuralAIv1Muscles::CanHouseCarryNow(pHouse, pUnit->Type, here, homeAnchor))
+					{
+						NeuralAIv1Muscles::RequestCommanderTransport(pHouse, pUnit, homeAnchor,
+							0u, 0u, static_cast<uint8_t>(V2Posture::Cautious), 0u);
+					}
+				}
+
+				continue;
+			}
+
+			if (pUnit->CurrentMission == Mission::Move || pUnit->QueuedMission == Mission::Move)
+				continue;
+
+			if (!HouseHasBuildHubInZoneV2(pHouse, mcvZone))
+				GuideAndDeployMcvOnSameLandmassV2(pHouse, pUnit, here, 0u, 0u);
 		}
 
 		// Landed-Engineer capture safety sweep: any free Engineer already standing next to an

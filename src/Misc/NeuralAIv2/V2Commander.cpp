@@ -20,6 +20,7 @@
 #include <HouseClass.h>
 #include <InfantryClass.h>
 #include <InfantryTypeClass.h>
+#include <MapClass.h>
 #include <TechnoClass.h>
 #include <TechnoTypeClass.h>
 #include <UnitClass.h>
@@ -424,6 +425,252 @@ namespace NeuralAIv2
 			}
 
 			return ownNw > bestOppNw;
+		}
+
+		CellStruct PickPrimaryFactoryFrontTargetV2(const HouseClass* pHouse, const V2SpatialGraph& graph) noexcept
+		{
+			if (!pHouse)
+				return CellStruct::Empty;
+
+			CellStruct bestTaskCell = CellStruct::Empty;
+			int bestTaskPrio = -1;
+			uint16_t bestTaskId = 0xFFFFu;
+
+			if (auto const* const pTaskState = GetHouseTaskStateConst(pHouse))
+			{
+				for (auto const& task : pTaskState->ActiveTasks)
+				{
+					if (task.State == V2TaskState::Completed || task.State == V2TaskState::Aborted
+						|| task.AnchorCell == CellStruct::Empty)
+					{
+						continue;
+					}
+
+					int prio = -1;
+
+					if (task.Primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone)
+						prio = 500;
+					else if (task.Primitive == V2PrimitiveId::AttackZone)
+						prio = 450;
+					else if (task.Primitive == V2PrimitiveId::HarassEcoZone)
+						prio = 350;
+					else if (task.Primitive == V2PrimitiveId::DefendOrInterceptZone
+						&& task.TargetNodeId < graph.NodeCount
+						&& (graph.NodeStats[task.TargetNodeId].OwnUnderAttackUrgency > 0
+							|| graph.NodeStats[task.TargetNodeId].EnemyGroundArmyVal > 0))
+					{
+						prio = 480;
+					}
+					else if (task.Primitive == V2PrimitiveId::ExpandOrFortifyZone
+						&& (task.Posture == static_cast<uint8_t>(V2Posture::Aggressive)
+							|| (task.TargetGroundZone > 1 && graph.HomeGroundZone > 1
+								&& task.TargetGroundZone != graph.HomeGroundZone)))
+					{
+						prio = 300;
+					}
+
+					if (prio > bestTaskPrio || (prio == bestTaskPrio && task.TaskId < bestTaskId))
+					{
+						bestTaskPrio = prio;
+						bestTaskId = task.TaskId;
+						bestTaskCell = task.AnchorCell;
+					}
+				}
+			}
+
+			if (bestTaskCell != CellStruct::Empty)
+				return bestTaskCell;
+
+			CellStruct fallbackCell = CellStruct::Empty;
+			int bestNodeScore = INT32_MIN;
+
+			for (uint8_t ni = 1u; ni < graph.NodeCount && ni < MAX_SPATIAL_NODES; ++ni)
+			{
+				auto const& meta = graph.NodeMeta[ni];
+				auto const& stats = graph.NodeStats[ni];
+				const CellStruct nc { meta.CellX, meta.CellY };
+
+				if (nc == CellStruct::Empty)
+					continue;
+
+				int score = INT32_MIN;
+
+				if ((meta.AnchorFlags & AnchorFrontline) != 0u)
+					score = 4000;
+				else if ((meta.AnchorFlags & AnchorEnemyBase) != 0u || stats.EnemyBuildingCost > 0)
+				{
+					const int distHome = (graph.HomeAnchor != CellStruct::Empty)
+						? (std::abs(static_cast<int>(nc.X) - static_cast<int>(graph.HomeAnchor.X))
+							+ std::abs(static_cast<int>(nc.Y) - static_cast<int>(graph.HomeAnchor.Y)))
+						: 0;
+					score = 3000 - distHome;
+				}
+
+				if (score > bestNodeScore)
+				{
+					bestNodeScore = score;
+					fallbackCell = nc;
+				}
+			}
+
+			if (fallbackCell != CellStruct::Empty)
+				return fallbackCell;
+
+			return graph.MapCenter != CellStruct::Empty ? graph.MapCenter : graph.HomeAnchor;
+		}
+
+		CellStruct PickPrimaryBarracksCaptureGoalV2(const HouseClass* pHouse, const V2SpatialGraph& graph) noexcept
+		{
+			if (!pHouse)
+				return CellStruct::Empty;
+
+			std::vector<int> ownBarracksZones;
+			ownBarracksZones.reserve(8u);
+
+			for (auto const pBld : pHouse->Buildings)
+			{
+				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type)
+					continue;
+
+				if (pBld->Type->Factory != AbstractType::InfantryType || pBld->Type->Naval)
+					continue;
+
+				if (pBld->CurrentMission == Mission::Selling || pBld->QueuedMission == Mission::Selling)
+					continue;
+
+				const int bz = MapClass::Instance.GetMovementZoneType(pBld->GetMapCoords(), MovementZone::Normal, pBld->OnBridge);
+
+				if (bz > 1 && std::find(ownBarracksZones.begin(), ownBarracksZones.end(), bz) == ownBarracksZones.end())
+					ownBarracksZones.push_back(bz);
+			}
+
+			if (ownBarracksZones.empty())
+				return CellStruct::Empty;
+
+			auto hasOwnBarracksInZone = [&](int zone) -> bool
+			{
+				return zone > 1 && std::find(ownBarracksZones.begin(), ownBarracksZones.end(), zone) != ownBarracksZones.end();
+			};
+
+			auto hasEngineerNearCell = [&](CellStruct target, int zone) -> bool
+			{
+				for (auto const pInf : InfantryClass::Array)
+				{
+					if (!pInf || pInf->Owner != pHouse || !pInf->IsAlive || pInf->InLimbo || !pInf->Type || !pInf->Type->Engineer)
+						continue;
+
+					const CellStruct ic = pInf->GetMapCoords();
+
+					if (std::abs(static_cast<int>(ic.X) - static_cast<int>(target.X))
+							+ std::abs(static_cast<int>(ic.Y) - static_cast<int>(target.Y)) <= 14
+						&& MapClass::Instance.GetMovementZoneType(ic, MovementZone::Normal, pInf->OnBridge) == zone)
+					{
+						return true;
+					}
+				}
+
+				return false;
+			};
+
+			// First honor any active neural SpecOpsZone anchor on a landmass where we already own a Barracks.
+			if (auto const* const pTaskState = GetHouseTaskStateConst(pHouse))
+			{
+				for (auto const& task : pTaskState->ActiveTasks)
+				{
+					if (task.Primitive != V2PrimitiveId::SpecOpsZone
+						|| task.State == V2TaskState::Completed || task.State == V2TaskState::Aborted
+						|| task.AnchorCell == CellStruct::Empty)
+					{
+						continue;
+					}
+
+					const int tz = task.TargetGroundZone > 1
+						? task.TargetGroundZone
+						: MapClass::Instance.GetMovementZoneType(task.AnchorCell, MovementZone::Normal, false);
+
+					if (hasOwnBarracksInZone(tz) && !hasEngineerNearCell(task.AnchorCell, tz))
+						return task.AnchorCell;
+				}
+			}
+
+			// Otherwise pick the best explored uncaptured Capturable building sharing a landmass with one of our Barracks
+			// (preferring off-home islands so island Barracks train Engineers locally with zero water-crossing risk).
+			CellStruct bestGoal = CellStruct::Empty;
+			int32_t bestScore = INT32_MIN;
+			DWORD bestUid = 0xFFFFFFFFu;
+
+			for (auto const pBld : BuildingClass::Array)
+			{
+				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Type->Capturable
+					|| pBld->Type->Insignificant || pBld->Type->InvisibleInGame)
+				{
+					continue;
+				}
+
+				const bool isNeutral = !pBld->Owner || pBld->Owner->IsNeutral();
+				const bool isHostile = pBld->Owner && pBld->Owner != pHouse && !pHouse->IsAlliedWith(pBld->Owner) && !isNeutral;
+
+				if (!isNeutral && !isHostile)
+					continue;
+
+				const CellStruct bc = pBld->GetMapCoords();
+
+				if (isHostile && !IsEnemyBuildingKnownToV2(pHouse, pBld))
+					continue;
+
+				if (isNeutral && !IsCellExploredByV2(pHouse, bc))
+					continue;
+
+				const int bz = MapClass::Instance.GetMovementZoneType(bc, MovementZone::Normal, pBld->OnBridge);
+
+				if (!hasOwnBarracksInZone(bz) || hasEngineerNearCell(bc, bz))
+					continue;
+
+				int minBarracksDist = INT32_MAX;
+
+				for (auto const pOwnB : pHouse->Buildings)
+				{
+					if (!pOwnB || !pOwnB->IsAlive || pOwnB->InLimbo || !pOwnB->Type
+						|| pOwnB->Type->Factory != AbstractType::InfantryType || pOwnB->Type->Naval
+						|| pOwnB->CurrentMission == Mission::Selling || pOwnB->QueuedMission == Mission::Selling)
+					{
+						continue;
+					}
+
+					if (MapClass::Instance.GetMovementZoneType(pOwnB->GetMapCoords(), MovementZone::Normal, pOwnB->OnBridge) != bz)
+						continue;
+
+					const CellStruct obc = pOwnB->GetMapCoords();
+					const int d = std::abs(static_cast<int>(obc.X) - static_cast<int>(bc.X))
+						+ std::abs(static_cast<int>(obc.Y) - static_cast<int>(bc.Y));
+
+					if (d < minBarracksDist)
+						minBarracksDist = d;
+				}
+
+				if (minBarracksDist == INT32_MAX || (isHostile && minBarracksDist > 24))
+					continue;
+
+				int32_t score = (bz != graph.HomeGroundZone && graph.HomeGroundZone > 1) ? 4000 : 1000;
+
+				if (pBld->Type->ProduceCashAmount > 0 || pBld->Type->ProduceCashStartup > 0)
+					score += 2000;
+				else if (pBld->Type->ConstructionYard)
+					score += 2500;
+				else if (isNeutral)
+					score += 1200;
+
+				score -= minBarracksDist * 20;
+
+				if (score > bestScore || (score == bestScore && pBld->UniqueID < bestUid))
+				{
+					bestScore = score;
+					bestUid = pBld->UniqueID;
+					bestGoal = bc;
+				}
+			}
+
+			return bestGoal;
 		}
 	} // namespace
 
@@ -956,6 +1203,13 @@ namespace NeuralAIv2
 			}
 
 			PublishV2ProductionPicks(pHouse, prodDec);
+		}
+
+		// Route primary factories to v2's neural frontline / local island capture barracks / empty refineries
+		if (const CellStruct frontTarget = PickPrimaryFactoryFrontTargetV2(pHouse, graph); frontTarget != CellStruct::Empty)
+		{
+			const CellStruct engCapGoal = PickPrimaryBarracksCaptureGoalV2(pHouse, graph);
+			NeuralAIv1Muscles::UpdatePrimaryFactoriesForV2(pHouse, frontTarget, engCapGoal);
 		}
 
 		// End-of-tick lease and ArchiveTarget integrity sweep

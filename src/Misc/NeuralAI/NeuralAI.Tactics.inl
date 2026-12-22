@@ -326,7 +326,7 @@ namespace
 	// A held unit whose order ends within this many cells of its block's centre wants to stand in it.
 	constexpr double JamInsideCells = 6.0;
 
-	CellClass* JamRerouteHop(FootClass* pFoot, const CellStruct& goal);
+	CellClass* JamRerouteHop(FootClass* pFoot, const CellStruct& goal, bool forceFromJam = false);
 
 	// A block in a narrow passage that one of our buildings may hold shut. Only when the ground route
 	// of one of its units to where it wants to go is gone too (GroundRouteHop: buildings close the
@@ -850,6 +850,7 @@ namespace
 		// The passage stayed blocked: held units of the block take the way around it at once
 		// (JamRerouteHop says which ones); the others get it with their next order.
 		int rerouted = 0;
+		const int maxReroute = block.size() >= 20 ? 24 : 12;
 
 		if (now < macro.JamRerouteUntil)
 		{
@@ -857,10 +858,10 @@ namespace
 			{
 				FootClass* const pFoot = pHeld ? pHeld->Foot : nullptr;
 
-				if (rerouted >= 12 || !pFoot || !pFoot->IsAlive || pFoot->InLimbo || left.contains(pFoot))
+				if (rerouted >= maxReroute || !pFoot || !pFoot->IsAlive || pFoot->InLimbo || left.contains(pFoot))
 					continue;
 
-				if (auto const pHop = JamRerouteHop(pFoot, pHeld->Dest))
+				if (auto const pHop = JamRerouteHop(pFoot, pHeld->Dest, true))
 				{
 					// An armed ship that carries nobody, or a unit that was on an attack-move, goes on fighting
 					// (IssueAttackMoveHop).
@@ -879,6 +880,8 @@ namespace
 		}
 
 		// Two-way traffic in a narrow passage: the smaller side backs off.
+		// One-way mega-clog against a cliff/edge choke when no alternate route existed: decompress
+		// the rear of the column so front units can turn around or clear the ramp.
 		int yielded = 0;
 
 		if (narrow)
@@ -916,6 +919,28 @@ namespace
 
 						if (IssueMoveOrder(pFoot, pCell, 0.0))
 							++yielded;
+					}
+				}
+			}
+			else if (rerouted == 0 && blockedFor >= JamRerouteFrames && forward.size() >= 10)
+			{
+				for (auto const& [pFoot, want] : forward)
+				{
+					if (yielded >= 10 || !pFoot || !pFoot->IsAlive || pFoot->InLimbo || left.contains(pFoot))
+						continue;
+
+					if (auto const pCell = findBackOff(pFoot, want.first, want.second))
+					{
+						taken.push_back(pCell->MapCoords);
+						pFoot->ClearMegaMissionData();
+						pFoot->SetTarget(nullptr);
+						pFoot->SetDestination(nullptr, true);
+
+						if (IssueMoveOrder(pFoot, pCell, 0.0))
+						{
+							++yielded;
+							left.insert(pFoot);
+						}
 					}
 				}
 			}
