@@ -1119,7 +1119,8 @@ namespace NeuralAIv2
 			}
 		}
 
-		const bool savingForSoleMcv = rebuildMcvIdx >= 0 && money < rebuildMcvCost;
+		const bool needSoleMcv = rebuildMcvIdx >= 0;
+		const bool savingForSoleMcv = needSoleMcv && money < rebuildMcvCost;
 		outPool.SavingForSoleMcv = savingForSoleMcv;
 
 		const std::array<int, 3> facCatCaps = {
@@ -1719,7 +1720,7 @@ namespace NeuralAIv2
 						}
 					}
 
-					if (!isNaval && savingForSoleMcv && !isMcv && !isInProg)
+					if (!isNaval && needSoleMcv && !isMcv && !isInProg)
 						continue;
 
 					const int cost = std::max(0, pUnit->GetActualCost(pHouse));
@@ -1874,11 +1875,12 @@ namespace NeuralAIv2
 								minVehCost = e.Cost;
 						}
 
+						const bool soleMcvNow = needSoleMcv && !savingForSoleMcv && minVehCost <= money;
 						const bool harvRecNoWait = !hasActiveIncome && ownedRefineries > 0 && ownedHarvesters == 0
 							&& hasHarvInVehLegal && minHarvCost < INT32_MAX && money >= minHarvCost;
 						const bool floatingCashNoWait = hasActiveIncome && !outPool.InBlackout && !savingForSoleMcv
 							&& money >= 1000 && minVehCost <= money;
-						const bool noWait = harvRecNoWait || floatingCashNoWait;
+						const bool noWait = soleMcvNow || harvRecNoWait || floatingCashNoWait;
 
 						if (noWait)
 							outPool.LayerAMask |= (1u << 2);

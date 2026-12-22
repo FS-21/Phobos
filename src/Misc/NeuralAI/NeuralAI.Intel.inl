@@ -1161,7 +1161,8 @@ namespace
 	// Updates PrimaryFactory for Infantry, Vehicles, and Naval units to the factory
 	// closest & zone-connected to the frontline target. Vehicles leave by the primary war factory:
 	// one closed in by the base (HasFactoryRoadOut) is taken only when none has a road out.
-	void UpdatePrimaryFactories(HouseClass* pHouse, CellStruct targetCoords)
+	void UpdatePrimaryFactories(HouseClass* pHouse, CellStruct targetCoords,
+		CellStruct explicitInfCaptureGoal = CellStruct::Empty)
 	{
 		if (!pHouse || targetCoords == CellStruct::Empty)
 			return;
@@ -1490,9 +1491,11 @@ namespace
 		// An engineer comes out of the barracks of ours on the land of the tech it is trained for
 		// (UpdateCaptureBarracks), so that it walks there instead of crossing the water; without such a
 		// tech, out of the barracks nearest the neutral tech nearest home.
-		const CellStruct captureGoal = IsCaptureInfantryType(pCurInfType) ? CaptureEngineerGoal(pHouse) : CellStruct::Empty;
+		const CellStruct captureGoal = IsCaptureInfantryType(pCurInfType)
+			? (explicitInfCaptureGoal != CellStruct::Empty ? explicitInfCaptureGoal : CaptureEngineerGoal(pHouse))
+			: CellStruct::Empty;
 
-		if (captureGoal != CellStruct::Empty)
+		if (captureGoal != CellStruct::Empty && explicitInfCaptureGoal == CellStruct::Empty)
 		{
 			infGoal = captureGoal;
 		}
@@ -1524,7 +1527,7 @@ namespace
 
 		updateCategory(AbstractType::InfantryType, false, infGoal, captureGoal != CellStruct::Empty);
 
-		if (captureGoal != CellStruct::Empty)
+		if (captureGoal != CellStruct::Empty && explicitInfCaptureGoal == CellStruct::Empty)
 		{
 			for (auto const pBld : pHouse->Buildings)
 			{

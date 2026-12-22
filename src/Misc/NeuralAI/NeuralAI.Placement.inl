@@ -3164,6 +3164,8 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 		? MapClass::Instance.GetMovementZoneType(islandHoldYardCell, MovementZone::Normal, false)
 		: -1;
 
+	bool v2PlacingAtAllyHub = false;
+
 	// Strategic plan anchors (UpdateStrategicPlans): defenses of a new island ConYard go next to
 	// it (Island Hold), a second repair station next to our structure closest to the front
 	// (Forward Repair). Elsewhere a defense needed where we are being attacked keeps priority.
@@ -3193,6 +3195,39 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 			center = v2DirectiveAnchor;
 			targetExpansionZone = (v2DirectiveZone >= 0) ? v2DirectiveZone : -1;
 			creepFrontGoal = CellStruct::Empty;
+
+			if (GameModeOptionsClass::Instance.BuildOffAlly)
+			{
+				for (auto const pAllyBld : BuildingClass::Array)
+				{
+					if (!pAllyBld || pAllyBld->InLimbo || !pAllyBld->IsAlive || !pAllyBld->Owner || !pAllyBld->Type
+						|| pAllyBld->Owner == pHouse || !pHouse->IsAlliedWith(pAllyBld->Owner) || pAllyBld->Owner->IsNeutral()
+						|| !pAllyBld->Type->EligibileForAllyBuilding)
+					{
+						continue;
+					}
+
+					if (!pAllyBld->Type->BaseNormal && !pAllyBld->Type->ConstructionYard
+						&& !BuildingTypeExt::IsAIBaseNormal(pAllyBld->Type))
+					{
+						continue;
+					}
+
+					const CellStruct abc = pAllyBld->GetMapCoords();
+
+					if (std::max(std::abs(abc.X - v2DirectiveAnchor.X), std::abs(abc.Y - v2DirectiveAnchor.Y)) > 16)
+						continue;
+
+					if (v2DirectiveZone > 1
+						&& MapClass::Instance.GetMovementZoneType(abc, MovementZone::Normal, pAllyBld->OnBridge) != v2DirectiveZone)
+					{
+						continue;
+					}
+
+					v2PlacingAtAllyHub = true;
+					break;
+				}
+			}
 
 			if (directionalAttackedBld != CellStruct::Empty && directionalAttackedBld.DistanceFrom(center) > 16.0)
 			{
@@ -3404,7 +3439,7 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 		}
 	}
 
-	if (placingAtAllySite || crawlFromAllyAnchor || defendingAlly)
+	if (placingAtAllySite || crawlFromAllyAnchor || defendingAlly || v2PlacingAtAllyHub)
 	{
 		for (auto const pAllyBld : BuildingClass::Array)
 		{
@@ -3457,8 +3492,8 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 			}
 		}
 
-		// A refinery leans on ally buildings only when the crawl to its ore starts from one.
-		if (GameModeOptionsClass::Instance.BuildOffAlly && (!isRefineryOrSlaveMiner || crawlFromAllyAnchor))
+		// A refinery leans on ally buildings only when the crawl to its ore starts from one (or v2 explicitly targets an ally hub).
+		if (GameModeOptionsClass::Instance.BuildOffAlly && (!isRefineryOrSlaveMiner || crawlFromAllyAnchor || v2PlacingAtAllyHub))
 		{
 			for (auto const pAllyBld : BuildingClass::Array)
 			{
@@ -3469,7 +3504,8 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 				}
 
 				if (pAllyBld->Owner != pHouse && pHouse->IsAlliedWith(pAllyBld->Owner) && !pAllyBld->Owner->IsNeutral()
-					&& pAllyBld->Type->EligibileForAllyBuilding && pAllyBld->Type->BaseNormal)
+					&& pAllyBld->Type->EligibileForAllyBuilding
+					&& (pAllyBld->Type->BaseNormal || pAllyBld->Type->ConstructionYard || BuildingTypeExt::IsAIBaseNormal(pAllyBld->Type)))
 				{
 					adjacencyAnchors.push_back(pAllyBld);
 				}
@@ -6493,6 +6529,14 @@ namespace NeuralAIv1Muscles
 			return;
 
 		::UpdateTransportOperations(pHouse);
+	}
+
+	void UpdatePrimaryFactoriesForV2(HouseClass* pHouse, CellStruct frontTarget, CellStruct engCaptureGoal) noexcept
+	{
+		if (!pHouse || pHouse->Defeated || frontTarget == CellStruct::Empty)
+			return;
+
+		::UpdatePrimaryFactories(pHouse, frontTarget, engCaptureGoal);
 	}
 
 	bool IssueMoveOrder(FootClass* pFoot, AbstractClass* pDest, double keepWithinCells) noexcept

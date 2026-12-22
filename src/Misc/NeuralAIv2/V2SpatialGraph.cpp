@@ -1538,6 +1538,33 @@ namespace NeuralAIv2
 				raw.push_back({ bc, AnchorOwnBase, 1u, sc, static_cast<int8_t>(ClampHouseIdx(pHouse)), -1, -1 });
 			}
 
+			// Tier 1 (team BuildOffAlly): expose distant allied build hubs so the neural policy can expand or fortify off allies
+			if (GameModeOptionsClass::Instance.BuildOffAlly)
+			{
+				for (const auto* pBld : BuildingClass::Array)
+				{
+					if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type || !pBld->Owner)
+						continue;
+
+					if (pBld->Owner == pHouse || !pHouse->IsAlliedWith(pBld->Owner) || pBld->Owner->IsNeutral())
+						continue;
+
+					if (!pBld->Type->EligibileForAllyBuilding)
+						continue;
+
+					if (!pBld->Type->ConstructionYard && !pBld->Type->BaseNormal && !BuildingTypeExt::IsAIBaseNormal(pBld->Type))
+						continue;
+
+					const CellStruct bc = pBld->GetMapCoords();
+
+					if (DistSqCells(bc, graph.HomeAnchor) <= 256)
+						continue;
+
+					const int32_t sc = pBld->Type->ConstructionYard ? 3900 : 3700;
+					raw.push_back({ bc, AnchorOwnBase, 1u, sc, static_cast<int8_t>(ClampHouseIdx(pBld->Owner)), -1, -1 });
+				}
+			}
+
 			// Tier 2: Fog-fair known enemy bases and expansion clusters
 			std::array<int64_t, MAX_HOUSES> eSumX {};
 			std::array<int64_t, MAX_HOUSES> eSumY {};
