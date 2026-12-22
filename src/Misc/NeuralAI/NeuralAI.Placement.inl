@@ -6578,6 +6578,77 @@ namespace NeuralAIv1Muscles
 		return ::IsInLandTaxi(pHouse, uid);
 	}
 
+	bool IsFootInTransportOp(const HouseClass* pHouse, DWORD uid) noexcept
+	{
+		return pHouse && ::IsInTransportOp(pHouse, uid);
+	}
+
+	int CountPendingCarryallDemand(HouseClass* pHouse) noexcept
+	{
+		if (!pHouse || pHouse->Defeated)
+			return 0;
+
+		auto const& macro = ::GetMacroState(pHouse);
+		std::unordered_set<DWORD> unservedOpUids;
+
+		for (auto const& op : macro.TransportOps)
+		{
+			if (op.Over)
+				continue;
+
+			for (auto const& member : op.Members)
+			{
+				if (!member.Aboard && member.Transport == 0u)
+					unservedOpUids.insert(member.UniqueID);
+			}
+		}
+
+		const bool hasRepairStation = pHouse->UnitRepairStations.Count > 0;
+
+		if (unservedOpUids.empty() && !hasRepairStation)
+			return 0;
+
+		int demand = 0;
+
+		for (auto const pUnit : UnitClass::Array)
+		{
+			if (!pUnit || pUnit->Owner != pHouse || !pUnit->IsAlive || pUnit->InLimbo || !pUnit->Type)
+				continue;
+
+			auto const pType = pUnit->Type;
+
+			if (pType->Naval || pType->Organic || pType->NonVehicle)
+				continue;
+
+			auto const pTypeExt = TechnoTypeExt::TryFetch(pType);
+
+			if (pTypeExt && !pTypeExt->Carryall_Allowed.Get())
+				continue;
+
+			if (!::CarryallRideAccepted(pUnit) || ::IsAirliftRefused(pUnit))
+				continue;
+
+			if (unservedOpUids.contains(pUnit->UniqueID))
+			{
+				demand++;
+				continue;
+			}
+
+			if (hasRepairStation && !pType->Harvester && !pType->ResourceGatherer && !pType->Weeder
+				&& pType->Enslaves == nullptr
+				&& (pType->Cost >= 1000 || pUnit->Veterancy.IsVeteran() || pUnit->Veterancy.IsElite())
+				&& pUnit->Health > 0 && pType->Strength > 0
+				&& static_cast<int64_t>(pUnit->Health) * 2LL < static_cast<int64_t>(pType->Strength)
+				&& !::IsInTransportOp(pHouse, pUnit->UniqueID)
+				&& !::IsOnRepairTrip(pHouse, pUnit->UniqueID))
+			{
+				demand++;
+			}
+		}
+
+		return demand;
+	}
+
 	bool HasNoManualTransportTags(const TechnoTypeClass* pType) noexcept
 	{
 		return ::HasNoManualUnload(pType) || ::HasNoManualEnter(pType);

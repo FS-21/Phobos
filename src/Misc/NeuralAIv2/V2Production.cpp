@@ -22,6 +22,7 @@
 #include <Ext/BuildingType/Body.h>
 #include <Ext/House/Body.h>
 #include <Ext/TechnoType/Body.h>
+#include <Ext/Unit/Body.h>
 #include <Ext/WeaponType/Body.h>
 
 #include <algorithm>
@@ -278,6 +279,15 @@ namespace NeuralAIv2
 			return hasHeal;
 		}
 
+		bool IsUnitCarryallV2(const UnitTypeClass* pUnit) noexcept
+		{
+			if (!pUnit)
+				return false;
+
+			auto const pExt = TechnoTypeExt::TryFetch(pUnit);
+			return pExt && pExt->Carryall;
+		}
+
 		bool IsTransportUnitV2(const UnitTypeClass* pUnit) noexcept
 		{
 			if (!pUnit || pUnit->Harvester || pUnit->ResourceGatherer || pUnit->Weeder
@@ -293,8 +303,7 @@ namespace NeuralAIv2
 				return true;
 			}
 
-			auto const pExt = TechnoTypeExt::TryFetch(pUnit);
-			return pExt && pExt->Carryall;
+			return IsUnitCarryallV2(pUnit);
 		}
 
 		bool IsCarryallAircraftV2(const AircraftTypeClass* pAir) noexcept
@@ -699,6 +708,7 @@ namespace NeuralAIv2
 
 		int idleDockedAircraft = 0;
 		int ownedCarryalls = 0;
+		int idleCarryalls = 0;
 		int ownedAirTransports = 0;
 
 		for (auto const pOwnAir : AircraftClass::Array)
@@ -723,9 +733,24 @@ namespace NeuralAIv2
 			}
 
 			if (IsCarryallAircraftV2(pOwnAir->Type))
+			{
 				ownedCarryalls++;
+
+				const bool isCarryallIdle = pOwnAir->Passengers.NumPassengers == 0
+					&& pOwnAir->Destination == nullptr
+					&& pOwnAir->Target == nullptr
+					&& (pOwnAir->CurrentMission == Mission::Guard
+						|| pOwnAir->CurrentMission == Mission::Area_Guard
+						|| pOwnAir->CurrentMission == Mission::Sleep)
+					&& !NeuralAIv1Muscles::IsFootInTransportOp(pHouse, pOwnAir->UniqueID);
+
+				if (isCarryallIdle)
+					idleCarryalls++;
+			}
 			else if (IsAirTransportV2(pOwnAir->Type))
+			{
 				ownedAirTransports++;
+			}
 		}
 
 		// Economy, power, defense, MCV, and factory category counts for Layer A safety shields
@@ -898,7 +923,24 @@ namespace NeuralAIv2
 			if (isMcv)
 				ownsUndeployedMcv++;
 
-			if (IsTransportUnitV2(pUnit->Type))
+			if (IsUnitCarryallV2(pUnit->Type))
+			{
+				ownedCarryalls++;
+				auto const pCarryState = UnitExt::TryFetch(pUnit);
+				const bool isCarryallIdle = pUnit->Passengers.NumPassengers == 0
+					&& (!pCarryState || (!pCarryState->CarryallCargo && !pCarryState->CarryallTarget))
+					&& pUnit->Destination == nullptr
+					&& pUnit->Target == nullptr
+					&& (pUnit->CurrentMission == Mission::Guard
+						|| pUnit->CurrentMission == Mission::Area_Guard
+						|| pUnit->CurrentMission == Mission::Sleep
+						|| pUnit->CurrentMission == Mission::Unload)
+					&& !NeuralAIv1Muscles::IsFootInTransportOp(pHouse, pUnit->UniqueID);
+
+				if (isCarryallIdle)
+					idleCarryalls++;
+			}
+			else if (IsTransportUnitV2(pUnit->Type))
 				ownedTransports++;
 			else if (IsRepairOrUnarmedSupportUnitV2(pUnit->Type))
 				ownedSupportVehs++;
@@ -916,6 +958,21 @@ namespace NeuralAIv2
 		}
 
 		const int ownedRealCombatUnits = ownedCombatVehs + ownedCombatInf / 2;
+
+		// Demand-driven Carryall production (user directive):
+		// - If any Carryall (aircraft or unit) is free/idle, never build another.
+		// - If 0 Carryalls are owned, allow 1 standby/first Carryall.
+		// - If all owned Carryalls are currently busy (idleCarryalls == 0) AND a lift is requested,
+		//   allow producing another Carryall — scaling naturally on demand (safety fuse 12 against frozen flight edge cases).
+		int pendingCarryallDemand = NeuralAIv1Muscles::CountPendingCarryallDemand(pHouse);
+
+		if (mapNeedsWaterTransport && ownsUndeployedMcv > 0)
+			pendingCarryallDemand++;
+
+		constexpr int MaxCarryallSafetyFuse = 12;
+		const bool allowAnotherCarryall = (idleCarryalls == 0)
+			&& (ownedCarryalls < MaxCarryallSafetyFuse)
+			&& (ownedCarryalls == 0 || pendingCarryallDemand > 0);
 
 		const bool hasActiveIncome = (ownedHarvesters > 0 && ownedRefineries > 0) || ownedCashProduces > 0;
 		// Distinguish genuine power deficit from temporary Spy/EMP PowerBlackoutTimer (where engine forces PowerOutput=0
@@ -1708,7 +1765,12 @@ namespace NeuralAIv2
 								continue;
 						}
 
-						if (IsTransportUnitV2(pUnit))
+						if (IsUnitCarryallV2(pUnit))
+						{
+							if (!allowAnotherCarryall)
+								continue;
+						}
+						else if (IsTransportUnitV2(pUnit))
 						{
 							const int maxTransports = mapNeedsWaterTransport ? 3 : 1;
 
@@ -1907,6 +1969,7 @@ namespace NeuralAIv2
 			else
 			{
 				std::vector<V2CandEntry> legal;
+				bool hasCombatAirInQ4 = false;
 
 				for (auto const pAir : AircraftTypeClass::Array)
 				{
@@ -1928,18 +1991,19 @@ namespace NeuralAIv2
 						continue;
 					}
 
-					// Carryall & Air-Transport Spam Shield: prevent non-docked transports (e.g. TSCARRYALL, SHAD)
-					// from being force-queued infinitely once combat airpad docks fill up.
+					const bool isCarryallAir = IsCarryallAircraftV2(pAir);
+					const bool isAirTrans = IsAirTransportV2(pAir);
+
+					// Demand-driven Carryall & Air-Transport guard:
+					// Carryalls scale dynamically while all existing ones are busy and lift requests are pending.
 					if (!isInProg)
 					{
-						if (IsCarryallAircraftV2(pAir))
+						if (isCarryallAir)
 						{
-							const int maxCarryalls = mapNeedsWaterTransport ? 3 : 2;
-
-							if (ownedCarryalls >= maxCarryalls)
+							if (!allowAnotherCarryall)
 								continue;
 						}
-						else if (IsAirTransportV2(pAir))
+						else if (isAirTrans)
 						{
 							const int maxAirTransports = mapNeedsWaterTransport ? 3 : 1;
 
@@ -1968,6 +2032,9 @@ namespace NeuralAIv2
 						}
 					}
 
+					if (!isCarryallAir && !isAirTrans)
+						hasCombatAirInQ4 = true;
+
 					V2CandEntry entry {};
 					entry.EngineTypeIdx = static_cast<int16_t>(pAir->ArrayIndex);
 					entry.Type = pAir;
@@ -1987,8 +2054,11 @@ namespace NeuralAIv2
 							minAirCost = e.Cost;
 					}
 
+					// Never force building an unrequested Carryall/transport when combat aircraft docks are full;
+					// allow Wait unless a combat aircraft is legal or active carryall/water-transport demand exists.
+					const bool q4HasActiveDemand = hasCombatAirInQ4 || pendingCarryallDemand > 0 || mapNeedsWaterTransport;
 					const bool floatingCashNoWait = hasActiveIncome && !outPool.InBlackout && !savingForSoleMcv
-						&& money >= 1600 && minAirCost <= money;
+						&& q4HasActiveDemand && money >= 1600 && minAirCost <= money;
 
 					if (floatingCashNoWait)
 						outPool.LayerAMask |= (1u << 4);
