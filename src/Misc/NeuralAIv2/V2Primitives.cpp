@@ -1662,10 +1662,13 @@ namespace NeuralAIv2
 					bool hasSpy = false;
 					bool hasArmedSpec = false;
 					InspectLoadedTransportPassengersV2(pFoot, hasEng, hasSpy, hasArmedSpec);
-					const bool hasSpec = hasEng || hasSpy || hasArmedSpec;
-					effectiveRoleMask = hasSpec
-						? static_cast<uint16_t>(RoleBit(V2RoleId::SpecOpsEngSpy) | RoleBit(V2RoleId::RaiderFast))
-						: RoleBit(V2RoleId::RaiderFast);
+					const bool hasEngOrSpy = hasEng || hasSpy;
+					const bool hasSpec = hasEngOrSpy || hasArmedSpec;
+					effectiveRoleMask = hasEngOrSpy
+						? RoleBit(V2RoleId::SpecOpsEngSpy)
+						: (hasArmedSpec
+							? static_cast<uint16_t>(RoleBit(V2RoleId::SpecOpsEngSpy) | RoleBit(V2RoleId::RaiderFast))
+							: RoleBit(V2RoleId::RaiderFast));
 
 					if (hasSpec && (roleMask & RoleBit(V2RoleId::SpecOpsEngSpy)) != 0u)
 						role = V2RoleId::SpecOpsEngSpy;
@@ -3343,10 +3346,12 @@ namespace NeuralAIv2
 			if (loadedAssaultTrans)
 			{
 				InspectLoadedTransportPassengersV2(pFoot, loadedTransEng, loadedTransSpy, loadedTransArmedSpec);
-				const bool hasSpec = loadedTransEng || loadedTransSpy || loadedTransArmedSpec;
-				roleBit = hasSpec
-					? static_cast<uint16_t>(RoleBit(V2RoleId::SpecOpsEngSpy) | RoleBit(V2RoleId::RaiderFast))
-					: RoleBit(V2RoleId::RaiderFast);
+				const bool hasEngOrSpy = loadedTransEng || loadedTransSpy;
+				roleBit = hasEngOrSpy
+					? RoleBit(V2RoleId::SpecOpsEngSpy)
+					: (loadedTransArmedSpec
+						? static_cast<uint16_t>(RoleBit(V2RoleId::SpecOpsEngSpy) | RoleBit(V2RoleId::RaiderFast))
+						: RoleBit(V2RoleId::RaiderFast));
 			}
 
 			if (isUnleased || IsRoutineDefendOrZoneHoldV2(pLease))
@@ -3671,21 +3676,21 @@ namespace NeuralAIv2
 					navalNodes |= bit;
 			}
 
-			if (n > 0u && activeSpecOpsCount < 2 && (activeSpecOpsNodeMask & bit) == 0u
+			if (n > 0u && activeSpecOpsCount < 3 && (activeSpecOpsNodeMask & bit) == 0u
 				&& (groundReach || hasInfantryWaterTransport))
 			{
-				const bool hasTechOrBld = stats.NeutralTechScore > 0
-					|| (meta.AnchorFlags & AnchorTechBuilding) != 0u
-					|| stats.EnemyBuildingCost > 0
-					|| (meta.AnchorFlags & AnchorEnemyBase) != 0u;
+				const bool hasTechTarget = stats.NeutralTechScore > 0
+					|| (meta.AnchorFlags & AnchorTechBuilding) != 0u;
 				const bool hasBrokenBridge = (edgeFromHome & EdgeBit::BrokenBridge) != 0u;
 				const bool hasEnemyBld = stats.EnemyBuildingCost > 0 || (meta.AnchorFlags & AnchorEnemyBase) != 0u;
-				const bool specMatch = (hasEligibleEngineer && (hasTechOrBld || hasBrokenBridge))
+				const bool unguardedEnemyBld = hasEnemyBld
+					&& stats.EnemyGroundDefVal == 0 && stats.EnemyGroundArmyVal <= 300;
+				const bool specMatch = (hasEligibleEngineer && (hasTechTarget || hasBrokenBridge || unguardedEnemyBld))
 					|| (hasEligibleSpy && hasEnemyBld)
 					|| (hasEligibleHijacker && stats.EnemyGroundArmyVal > 0)
 					|| (hasEligibleArmedSpecOps && (hasEnemyBld || stats.EnemyGroundArmyVal > 0))
 					|| (!hasEligibleEngineer && !hasEligibleSpy && !hasEligibleHijacker && !hasEligibleArmedSpecOps
-						&& (hasTechOrBld || stats.EnemyGroundArmyVal > 0));
+						&& (hasTechTarget || hasEnemyBld || stats.EnemyGroundArmyVal > 0));
 
 				if (specMatch)
 					specOpsNodes |= bit;
@@ -4956,7 +4961,10 @@ namespace NeuralAIv2
 						}
 
 						if (NeuralAIv1Muscles::IsFootInLandTaxi(pHouse, pInf->UniqueID))
+						{
+							++inTransitCount;
 							continue;
+						}
 
 						const bool isEnterSpecialist = pInf->Type
 							&& (pInf->Type->Engineer || (pInf->Type->Infiltrate && pInf->Type->Agent) || pInf->Type->VehicleThief);
@@ -5239,6 +5247,9 @@ namespace NeuralAIv2
 					const bool isSpecInf = pCandInf->Type->Engineer
 						|| (pCandInf->Type->Infiltrate && pCandInf->Type->Agent)
 						|| pCandInf->Type->C4 || pCandInf->Type->VehicleThief;
+
+					if (pCandInf->Type->Engineer && task.Primitive != V2PrimitiveId::SpecOpsZone)
+						continue;
 
 					if (!AttachUnitToTask(pHouse, task, pCandInf, V2TaskPriority::RoutineTask,
 						isSpecInf ? V2LeaseMode::EnterOrDeploy : V2LeaseMode::Transit,

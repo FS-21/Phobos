@@ -176,10 +176,40 @@ namespace NeuralAIv2
 				{
 					const auto* pW0 = pUnit->GetWeapon(0, false).WeaponType;
 					const auto* pW1 = pUnit->GetWeapon(1, false).WeaponType;
-					const bool hasCombatWeapon = (pW0 && pW0->Damage > 0) || (pW1 && pW1->Damage > 0);
+					const bool hasCombatWeapon = (pW0 && pW0->Damage > 1) || (pW1 && pW1->Damage > 1);
 
 					if (!hasCombatWeapon)
 						return V2RoleId::TransportCarryall;
+
+					// Airborne closed multi-seat transports with only a light self-defense weapon
+					// belong to TransportCarryall, not AirStrike.
+					const bool isAirborneTransport = pUnit->JumpJet
+						|| pUnit->MovementZone == MovementZone::Fly
+						|| pUnit->ConsideredAircraft;
+
+					if (isAirborneTransport)
+					{
+						auto isHeavyGunshipWeapon = [](const WeaponTypeClass* pW) noexcept -> bool
+						{
+							if (!pW || pW->Damage <= 1)
+								return false;
+
+							if (pW->Damage >= 50 || pW->Range >= 7 * Unsorted::LeptonsPerCell)
+								return true;
+
+							if (pW->Warhead)
+							{
+								const size_t heavyIdx = static_cast<size_t>(Armor::Heavy);
+								if (heavyIdx < 11u && DoubleGeThreshold(pW->Warhead->Verses[heavyIdx], 0x3FE0000000000000LL))
+									return true;
+							}
+
+							return false;
+						};
+
+						if (!isHeavyGunshipWeapon(pW0) && !isHeavyGunshipWeapon(pW1))
+							return V2RoleId::TransportCarryall;
+					}
 				}
 			}
 

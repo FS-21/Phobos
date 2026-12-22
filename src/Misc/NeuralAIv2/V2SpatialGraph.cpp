@@ -1811,9 +1811,40 @@ namespace NeuralAIv2
 					continue;
 
 				const CellStruct bc = pBld->GetMapCoords();
+				int32_t bz = MapClass::Instance.GetMovementZoneType(bc, MovementZone::Normal, pBld->OnBridge);
+
+				if (bz <= 1)
+				{
+					const int w = std::max<int>(1, pBld->Type->GetFoundationWidth());
+					const int h = std::max<int>(1, pBld->Type->GetFoundationHeight(false));
+
+					for (int dy = -1; dy <= h && bz <= 1; ++dy)
+					{
+						for (int dx = -1; dx <= w && bz <= 1; ++dx)
+						{
+							if (dx >= 0 && dx < w && dy >= 0 && dy < h)
+								continue;
+
+							const CellStruct around {
+								static_cast<short>(bc.X + dx),
+								static_cast<short>(bc.Y + dy)
+							};
+
+							if (MapClass::Instance.CoordinatesLegal(around))
+							{
+								const int candZ = MapClass::Instance.GetMovementZoneType(around, MovementZone::Normal, false);
+
+								if (candZ > 1)
+									bz = candZ;
+							}
+						}
+					}
+				}
+
+				const bool sameLand = graph.HomeGroundZone > 1 && bz == graph.HomeGroundZone;
 				const bool isCash = pBld->Type->ProduceCashAmount > 0 || pBld->Type->ProduceCashStartup > 0;
 				const int32_t sc = 1600 + (isCash ? 800 : 200) + (pBld->Owner->IsNeutral() ? 500 : 0)
-					- ChebDistCells(bc, graph.HomeAnchor) * 4;
+					+ (sameLand ? 550 : 0) - ChebDistCells(bc, graph.HomeAnchor) * 4;
 				const int8_t ownerIdx = pBld->Owner->IsNeutral() ? static_cast<int8_t>(-1) : static_cast<int8_t>(ClampHouseIdx(pBld->Owner));
 				raw.push_back({ bc, AnchorTechBuilding, 6u, sc, ownerIdx, -1, -1 });
 			}
@@ -1888,7 +1919,7 @@ namespace NeuralAIv2
 				return a.OreBlockKey < b.OreBlockKey;
 			});
 
-			static constexpr uint8_t TierQuota[10] = { 1u, 2u, 4u, 1u, 4u, 6u, 3u, 3u, 2u, 24u };
+			static constexpr uint8_t TierQuota[10] = { 1u, 2u, 4u, 1u, 4u, 6u, 5u, 3u, 2u, 24u };
 			uint8_t tierUsed[10] {};
 			std::vector<RawAnchor> kept;
 			std::vector<RawAnchor> overflow;
