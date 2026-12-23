@@ -6652,6 +6652,16 @@ namespace NeuralAIv1Muscles
 		return ::CanHouseCarryNow(pHouse, pType, from, to);
 	}
 
+	bool CanHouseCarryWithOwnedTransport(HouseClass* pHouse, const TechnoTypeClass* pType, CellStruct from, CellStruct to) noexcept
+	{
+		return ::CanHouseCarryWithOwnedTransport(pHouse, pType, from, to);
+	}
+
+	void NoteCommanderCrossingNeed(HouseClass* pHouse, CellStruct from, CellStruct to, int passSize) noexcept
+	{
+		::NoteCrossingNeed(pHouse, from, to, passSize);
+	}
+
 	bool TryBookCommanderLandTaxi(HouseClass* pHouse, InfantryClass* pInf, CellStruct goalCell, int landZone, bool specialistEnter) noexcept
 	{
 		const ::NeuralOrderPriorityScope orderPriority { ::NeuralOrderPriority::Operation };

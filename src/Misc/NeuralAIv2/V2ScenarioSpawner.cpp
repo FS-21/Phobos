@@ -113,6 +113,7 @@ namespace NeuralAIv2
 			int32_t InitialRoleBDefenses { 0 };
 			int32_t InitialRoleBAir { 0 };
 			int32_t InitialRoleBStealth { 0 };
+			int32_t InitialRoleAHarvesters { 0 };
 			int32_t InitialRoleBHarvesters { 0 };
 			int32_t InitialRoleACoastalInfra { 0 };
 			int32_t InitialRoleBCoastalInfra { 0 };
@@ -121,6 +122,8 @@ namespace NeuralAIv2
 			int32_t InitialRoleANetWorth { 0 };
 			int32_t RoleBDefensesDestroyed { 0 };
 			int32_t RoleBAirDestroyed { 0 };
+			int32_t RoleAHarvestersDestroyed { 0 };
+			int32_t RoleBHarvestersDestroyed { 0 };
 			int32_t RoleACoastalInfraDestroyed { 0 };
 			int32_t RoleBCoastalInfraDestroyed { 0 };
 			int32_t RoleAKeyInfraDestroyed { 0 };
@@ -149,6 +152,7 @@ namespace NeuralAIv2
 				this->InitialRoleBDefenses = 0;
 				this->InitialRoleBAir = 0;
 				this->InitialRoleBStealth = 0;
+				this->InitialRoleAHarvesters = 0;
 				this->InitialRoleBHarvesters = 0;
 				this->InitialRoleACoastalInfra = 0;
 				this->InitialRoleBCoastalInfra = 0;
@@ -157,6 +161,8 @@ namespace NeuralAIv2
 				this->InitialRoleANetWorth = 0;
 				this->RoleBDefensesDestroyed = 0;
 				this->RoleBAirDestroyed = 0;
+				this->RoleAHarvestersDestroyed = 0;
+				this->RoleBHarvestersDestroyed = 0;
 				this->RoleACoastalInfraDestroyed = 0;
 				this->RoleBCoastalInfraDestroyed = 0;
 				this->RoleAKeyInfraDestroyed = 0;
@@ -2286,6 +2292,18 @@ namespace NeuralAIv2
 			}
 		}
 
+		bool sideHasExplicitHarv[2] { false, false };
+
+		for (const V2ScenarioSpawnEntry& entry : entries)
+		{
+			if (entry.RoleId == static_cast<uint8_t>(V2RoleId::HarvesterMCV)
+				&& (entry.Flags & SpawnFlagPreferMcv) == 0u)
+			{
+				const int sr = (entry.SideSlot == 0u) ? 0 : 1;
+				sideHasExplicitHarv[sr] = true;
+			}
+		}
+
 		for (const V2ScenarioSpawnEntry& entry : entries)
 		{
 			const int sideRole = (entry.SideSlot == 0u) ? 0 : 1;
@@ -2322,10 +2340,26 @@ namespace NeuralAIv2
 				if (!pBldType)
 					continue;
 
+				const int homeZone = MapClass::Instance.GetMovementZoneType(homeSelf, MovementZone::Normal, false);
+
 				for (int i = 0; i < spawnTimes; ++i)
 				{
-					if (SpawnBuildingAt(pOwner, pBldType, anchor, entry.VetLevel, entry.HealthPct))
+					if (BuildingClass* const pSpawnedBld = SpawnBuildingAt(pOwner, pBldType, anchor, entry.VetLevel, entry.HealthPct))
+					{
 						spawnedCount++;
+
+						// Unlimbo() under ScenarioInit skips Refinery FreeUnit spawning; materialize each refinery's
+						// native harvester when the scenario has no explicit Harvester entry for this side.
+						if (entry.RoleId == RoleBldRefinery && !sideHasExplicitHarv[sideRole] && pBldType->FreeUnit)
+						{
+							if (FootClass* const pFreeHarv = SpawnFootAt(pOwner, pBldType->FreeUnit, pSpawnedBld->GetMapCoords(),
+								homeSelf, homeEnemy, homeZone > 1 ? homeZone : -1, 0u, 100u, 0u))
+							{
+								pFreeHarv->QueueMission(Mission::Harvest, false);
+								spawnedCount++;
+							}
+						}
+					}
 				}
 			}
 			else
@@ -2399,6 +2433,7 @@ namespace NeuralAIv2
 			}
 		}
 
+		ScenarioState.InitialRoleAHarvesters = CountHouseHarvestersAndMiners(pRoleA);
 		ScenarioState.InitialRoleBHarvesters = CountHouseHarvestersAndMiners(pRoleB);
 		ScenarioState.InitialRoleACoastalInfra = std::max<int32_t>(1, CountHouseCoastalInfraValue(pRoleA));
 		ScenarioState.InitialRoleBCoastalInfra = std::max<int32_t>(1, CountHouseCoastalInfraValue(pRoleB));
@@ -2447,6 +2482,14 @@ namespace NeuralAIv2
 			if (isRoleB && pBld->Type && pBld->Type->IsBaseDefense)
 				ScenarioState.RoleBDefensesDestroyed++;
 
+			if (pBld->Type && IsSlaveMinerBuildingType(pBld->Type))
+			{
+				if (isRoleB)
+					ScenarioState.RoleBHarvestersDestroyed++;
+				else
+					ScenarioState.RoleAHarvestersDestroyed++;
+			}
+
 			const int32_t coastalW = GetCoastalInfraWeight(pBld);
 
 			if (coastalW > 0)
@@ -2482,6 +2525,14 @@ namespace NeuralAIv2
 		{
 			if (isRoleB && IsScenarioAirType(pVictim->WhatAmI(), pType))
 				ScenarioState.RoleBAirDestroyed++;
+
+			if (IsHarvesterOnlyType(pType))
+			{
+				if (isRoleB)
+					ScenarioState.RoleBHarvestersDestroyed++;
+				else
+					ScenarioState.RoleAHarvestersDestroyed++;
+			}
 
 			if (ScenarioState.ScenarioId == 5u && isRoleB && !pType->Naval
 				&& ScenarioState.HomeGroundZoneB > 1
@@ -2753,14 +2804,40 @@ namespace NeuralAIv2
 			const int harvsA = CountHouseHarvestersAndMiners(pRoleA);
 			const int harvsB = CountHouseHarvestersAndMiners(pRoleB);
 
+			const int initA = std::max(1, ScenarioState.InitialRoleAHarvesters);
 			const int initB = std::max(1, ScenarioState.InitialRoleBHarvesters);
-			objA = std::clamp<int32_t>(((initB - harvsB) * 65536) / initB, 0, 65536);
-			objB = std::clamp<int32_t>((harvsB * 65536) / initB, 0, 65536);
+			const int killedB = std::max(ScenarioState.RoleBHarvestersDestroyed, std::max(0, initB - harvsB));
+			const int killedA = std::max(ScenarioState.RoleAHarvestersDestroyed, std::max(0, initA - harvsA));
+			const int32_t dmgOnB = std::clamp<int32_t>(
+				static_cast<int32_t>((static_cast<int64_t>(killedB) * 65536LL) / initB), 0, 65536);
+			const int32_t dmgOnA = std::clamp<int32_t>(
+				static_cast<int32_t>((static_cast<int64_t>(killedA) * 65536LL) / initA), 0, 65536);
+			const int32_t harassShareA = std::clamp<int32_t>(32768 + (dmgOnB - dmgOnA) / 2, 0, 65536);
+			const int32_t aliveShareA = (harvsA + harvsB > 0)
+				? std::clamp<int32_t>((harvsA * 65536) / (harvsA + harvsB), 0, 65536)
+				: 32768;
+
+			const int32_t nwA = ComputeHouseNetWorthInt(pRoleA);
+			const int32_t nwB = ComputeHouseNetWorthInt(pRoleB);
+			const int64_t nwSum = std::max<int64_t>(1LL, static_cast<int64_t>(nwA) + static_cast<int64_t>(nwB));
+			const int32_t nwShareA = std::clamp<int32_t>(
+				static_cast<int32_t>((static_cast<int64_t>(nwA) * 65536LL) / nwSum), 0, 65536);
+
+			objA = std::clamp<int32_t>((harassShareA * 50 + aliveShareA * 30 + nwShareA * 20) / 100, 0, 65536);
+			objB = 65536 - objA;
 
 			if (earlyWinAllowed && frame >= 450 && harvsB == 0 && harvsA > 0)
+			{
 				earlyWinnerIdx = idxA;
+				objA = 65536;
+				objB = 0;
+			}
 			else if (earlyWinAllowed && frame >= 450 && harvsA == 0 && harvsB > 0)
+			{
 				earlyWinnerIdx = idxB;
+				objA = 0;
+				objB = 65536;
+			}
 
 			break;
 		}

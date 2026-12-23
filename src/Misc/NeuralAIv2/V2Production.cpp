@@ -1098,7 +1098,11 @@ namespace NeuralAIv2
 							continue;
 						}
 
-						if (pBld->Factory != AbstractType::UnitType || pBld->Naval)
+						const bool isWfBld = pBld->Factory == AbstractType::UnitType && !pBld->Naval;
+						const bool isFreeHarvRef = IsRefineryOrMinerBldV2(pBld)
+							&& (pBld->FreeUnit != nullptr || pBld->Enslaves != nullptr || pBld->ResourceGatherer);
+
+						if (!isWfBld && !isFreeHarvRef)
 							continue;
 
 						if (HouseExt::IsDisabledFromShell(pHouse, pBld)
@@ -1352,14 +1356,22 @@ namespace NeuralAIv2
 							continue;
 					}
 
-					// Pre-refinery anti-softlock: block base defenses, tank bunkers, and duplicate factories until first refinery exists
-					if (!outPool.InBlackout && !hasActiveIncome && ownedRefineries == 0 && !isInProg)
+					// Pre-refinery & zero-harvester anti-softlock: block base defenses, tank bunkers, and non-income
+					// buildings until active income is restored (first refinery or War Factory / FreeUnit refinery).
+					if (!outPool.InBlackout && !hasActiveIncome && !isInProg)
 					{
-						if (pBld->IsBaseDefense || pBld->BuildCat == BuildCat::Combat || pBld->Bunker)
-							continue;
+						if (ownedRefineries == 0)
+						{
+							if (pBld->IsBaseDefense || pBld->BuildCat == BuildCat::Combat || pBld->Bunker)
+								continue;
 
-						if (cat >= 0 && facCatCounts[static_cast<size_t>(cat)] >= 1)
+							if (cat >= 0 && facCatCounts[static_cast<size_t>(cat)] >= 1)
+								continue;
+						}
+						else if (ownedHarvesters == 0 && pHouse->NumWarFactories == 0 && !isIncomeRec)
+						{
 							continue;
+						}
 					}
 
 					// Never spam empty tank/battle bunkers: require army infrastructure and scale cap with real combat units (max 3)
@@ -1769,6 +1781,11 @@ namespace NeuralAIv2
 					const bool isHarvUnit = pUnit->Harvester || pUnit->ResourceGatherer || pUnit->Weeder
 						|| pUnit->Enslaves != nullptr;
 					const bool isEcoRec = isHarvUnit || isMcv;
+					const bool needSoleHarv = !needSoleMcv && !hasActiveIncome && ownedRefineries > 0
+						&& ownedHarvesters == 0 && minHarvCost < INT32_MAX;
+
+					if (!isNaval && needSoleHarv && !isHarvUnit && !isInProg)
+						continue;
 
 					// Harvester Spam Shield: scale with refineries up to 32 so multi-outpost expansions boom like v1
 					if (!isNaval && isHarvUnit && !isInProg)

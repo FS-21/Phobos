@@ -141,9 +141,11 @@ namespace NeuralAIv2
 			if (pW->Damage <= 5 || (pUnitType->OpenTopped && pUnitType->Passengers > 0))
 				return true;
 
-			// Heavy armor index is 5 (Armor::Heavy); 0.50 in IEEE-754 double is 0x3FE0000000000000
-			const size_t heavyIdx = static_cast<size_t>(Armor::Heavy);
-			return heavyIdx < 11u && DoubleGeThreshold(pW->Warhead->Verses[heavyIdx], 0x3FE0000000000000LL);
+			// Heavy armor index is Armor::Heavy; 0.50 in IEEE-754 double is 0x3FE0000000000000.
+			// Read via GeneralUtils::GetWarheadVersusArmor so Ares/Phobos custom Verses are honored accurately.
+			return DoubleGeThreshold(
+				GeneralUtils::GetWarheadVersusArmor(const_cast<WarheadTypeClass*>(pW->Warhead), Armor::Heavy),
+				0x3FE0000000000000LL);
 		}
 
 		V2RoleId ClassifyRoleInt(const TechnoTypeClass* pType) noexcept
@@ -344,8 +346,11 @@ namespace NeuralAIv2
 
 				if (pW0 && pW0->Warhead)
 				{
-					const bool strongVsInf = DoubleGeThreshold(pW0->Warhead->Verses[static_cast<size_t>(Armor::None)], 0x3FE8000000000000LL);
-					const bool weakVsHeavy = !DoubleGeThreshold(pW0->Warhead->Verses[static_cast<size_t>(Armor::Heavy)], 0x3FD8000000000000LL);
+					auto* const pWH0 = const_cast<WarheadTypeClass*>(pW0->Warhead);
+					const bool strongVsInf = DoubleGeThreshold(
+						GeneralUtils::GetWarheadVersusArmor(pWH0, Armor::None), 0x3FE8000000000000LL);
+					const bool weakVsHeavy = !DoubleGeThreshold(
+						GeneralUtils::GetWarheadVersusArmor(pWH0, Armor::Heavy), 0x3FD8000000000000LL);
 
 					if (strongVsInf && weakVsHeavy)
 						return V2RoleId::AntiInfantry;
