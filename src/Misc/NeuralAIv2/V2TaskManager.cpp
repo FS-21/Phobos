@@ -163,6 +163,8 @@ namespace NeuralAIv2
 			st.IncomingHostileSwCell = CellStruct::Empty;
 			st.IncomingHostileSwFrame = -100000;
 			st.LastNomadPackFrame = -100000;
+			st.LastRemnantSweepFrame = -100000;
+			st.LastKnownHostileBldFrame = -1;
 		}
 	}
 

@@ -20,6 +20,7 @@
 #include <Unsorted.h>
 #include <WarheadTypeClass.h>
 #include <WeaponTypeClass.h>
+#include <Utilities/GeneralUtils.h>
 
 #include <algorithm>
 #include <bit>
@@ -199,9 +200,13 @@ namespace NeuralAIv2
 
 							if (pW->Warhead)
 							{
-								const size_t heavyIdx = static_cast<size_t>(Armor::Heavy);
-								if (heavyIdx < 11u && DoubleGeThreshold(pW->Warhead->Verses[heavyIdx], 0x3FE0000000000000LL))
+								// Use GeneralUtils::GetWarheadVersusArmor so Ares/Phobos custom armor Verses are read accurately
+								if (DoubleGeThreshold(
+									GeneralUtils::GetWarheadVersusArmor(const_cast<WarheadTypeClass*>(pW->Warhead), Armor::Heavy),
+									0x3FE0000000000000LL))
+								{
 									return true;
+								}
 							}
 
 							return false;

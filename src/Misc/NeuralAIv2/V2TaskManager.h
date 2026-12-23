@@ -29,6 +29,7 @@ namespace NeuralAIv2
 		int32_t IncomingHostileSwFrame { -100000 };
 		int32_t LastNomadPackFrame { -100000 };
 		int32_t LastRemnantSweepFrame { -100000 };
+		int32_t LastKnownHostileBldFrame { -1 };
 	};
 
 	// Reset and house configuration hooks invoked by lifecycle and commander
