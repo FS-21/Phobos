@@ -1382,7 +1382,11 @@ namespace NeuralAIv2
 						if (ownedRefineries >= 2 && pHouse->NumWarFactories == 0 && hasLegalWarFactory)
 							continue;
 
-						const int maxRefs = std::clamp(6 + pHouse->ConYards.Count * 3, 8, 22);
+						// v1-parity Refinery scaling: never trap a 1-ConYard base-crawling or multi-outpost house at 9 refineries
+						// while v1 scales to 15-17 refineries across free ore fields; scale with ConYards, War Factories, and bank.
+						const int maxRefs = std::clamp(
+							6 + pHouse->ConYards.Count * 4 + std::min(6, pHouse->NumWarFactories) + (money >= 15000 ? 4 : 0),
+							10, 24);
 
 						if (ownedRefineries >= maxRefs)
 							continue;
@@ -1736,10 +1740,10 @@ namespace NeuralAIv2
 						|| pUnit->Enslaves != nullptr;
 					const bool isEcoRec = isHarvUnit || isMcv;
 
-					// Harvester Spam Shield: scale with refineries up to 10 so multi-outpost expansions boom like v1
+					// Harvester Spam Shield: scale with refineries up to 32 so multi-outpost expansions boom like v1
 					if (!isNaval && isHarvUnit && !isInProg)
 					{
-						const int maxHarvs = std::clamp(ownedRefineries * 2, 2, 24);
+						const int maxHarvs = std::clamp(ownedRefineries * 2, 2, 32);
 
 						if (ownedHarvesters >= maxHarvs)
 							continue;

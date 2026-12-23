@@ -2884,19 +2884,6 @@ namespace NeuralAIv2
 				{
 					if (NeuralAIv1Muscles::TryBookCommanderLandTaxi(pHouse, pInf, pDefaultBld->GetMapCoords(), infZone, true))
 						return true;
-
-					const CellStruct landing = NeuralAIv1Muscles::FindSafeLandingCell(
-						pHouse, pDefaultBld->GetMapCoords(), bldZone, true);
-
-					if (landing != CellStruct::Empty
-						&& NeuralAIv1Muscles::CanHouseCarryNow(pHouse, pInfType, pInf->GetMapCoords(), landing)
-						&& NeuralAIv1Muscles::RequestCommanderStrikeTransport(pHouse, pInf, landing,
-							pDefaultBld->GetMapCoords(), task.TaskId, task.TargetNodeId, task.Posture, pDefaultBld->UniqueID))
-					{
-						SetUnitLeaseMode(pHouse, pInf->UniqueID, V2LeaseMode::TransportOp,
-							V2TaskPriority::TransportOp, landing);
-						return true;
-					}
 				}
 
 				if (NeuralAIv1Muscles::OrderFootToEnter(pInf, pDefaultBld))
@@ -3007,6 +2994,7 @@ namespace NeuralAIv2
 				const CellStruct landing = NeuralAIv1Muscles::FindSafeLandingCell(pHouse, goalCell, goalZone, true);
 
 				if (landing != CellStruct::Empty
+					&& NeuralAIv1Muscles::CanHouseCarryNow(pHouse, pType, pFoot->GetMapCoords(), landing)
 					&& NeuralAIv1Muscles::RequestCommanderStrikeTransport(pHouse, pFoot, landing, goalCell,
 						task.TaskId, task.TargetNodeId, task.Posture, task.FocusTargetUid))
 				{
