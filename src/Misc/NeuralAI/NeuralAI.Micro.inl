@@ -394,13 +394,61 @@ namespace
 					}
 
 					// Drive the fast taxi right next to the slow soldier (and onto land if parked on water),
-					// then stop so YR accepts Enter!
+					// then stop so YR accepts Enter! For a Naval amphibious hovercraft starting on water,
+					// rendezvous at the nearest Beach cell on the passenger's landmass so YR can beach cleanly.
 					auto const pTaxiCell = pTaxi->GetCell();
 					const bool taxiOnWater = pTaxiCell && pTaxiCell->LandType == LandType::Water;
 
 					if ((nearestDist > 2.6 || taxiOnWater) && pTaxi->Passengers.NumPassengers == 0)
 					{
-						if (auto const pMeet = pNearest->GetCell())
+						CellClass* pMeet = pNearest->GetCell();
+
+						if (taxiOnWater && pTaxi->Type->Naval && NeuralAIv2::UseV2Commander(pHouse))
+						{
+							const CellStruct nearC = pNearest->GetMapCoords();
+							const CellStruct taxiC = pTaxi->GetMapCoords();
+							const int nearZ = ObjectZone(pNearest, MovementZone::Normal);
+							CellClass* pBestBeach = nullptr;
+							double bestBeachScore = 1e9;
+
+							for (int dy = -14; dy <= 14; ++dy)
+							{
+								for (int dx = -14; dx <= 14; ++dx)
+								{
+									const CellStruct cand { static_cast<short>(nearC.X + dx), static_cast<short>(nearC.Y + dy) };
+									auto const pC = MapClass::Instance.CoordinatesLegal(cand)
+										? MapClass::Instance.TryGetCellAt(cand)
+										: nullptr;
+
+									if (!pC || pC->LandType != LandType::Beach || pC->GetBuilding())
+										continue;
+
+									if (nearZ > 1 && MapClass::Instance.GetMovementZoneType(cand, MovementZone::Normal, false) != nearZ)
+										continue;
+
+									const double sc = cand.DistanceFrom(nearC) + cand.DistanceFrom(taxiC) * 0.5;
+
+									if (sc < bestBeachScore)
+									{
+										bestBeachScore = sc;
+										pBestBeach = pC;
+									}
+								}
+							}
+
+							if (pBestBeach)
+							{
+								pMeet = pBestBeach;
+
+								for (auto const pW : waitingOutside)
+								{
+									if (pW->GetMapCoords().DistanceFrom(pBestBeach->MapCoords) > 2.5)
+										IssueMoveOrder(pW, pBestBeach, 1.5);
+								}
+							}
+						}
+
+						if (pMeet)
 							IssueMoveOrder(pTaxi, pMeet, 1.5);
 					}
 					else
@@ -431,8 +479,12 @@ namespace
 
 				const CellStruct tc = pTaxi->GetMapCoords();
 				const double distToDrop = tc.DistanceFrom(job.DropCell);
-				const double dropRadius = job.SpyStealthDrop ? 8.5 : (job.SpecialistDrop ? 3.2 : 4.5);
-				bool shouldUnloadNow = distToDrop <= dropRadius || pTaxi->GetHealthPercentage() < 0.72;
+				const bool isV2Taxi = NeuralAIv2::UseV2Commander(pHouse);
+				const double dropRadius = job.SpyStealthDrop ? 8.5 : (job.SpecialistDrop ? (isV2Taxi ? 2.4 : 3.2) : 4.5);
+				const bool stoppedNextToLargeBld = isV2Taxi && job.SpecialistDrop && distToDrop <= 3.5
+					&& (pTaxi->CurrentMission == Mission::Guard || pTaxi->CurrentMission == Mission::Area_Guard)
+					&& !pTaxi->Destination;
+				bool shouldUnloadNow = distToDrop <= dropRadius || stoppedNextToLargeBld || pTaxi->GetHealthPercentage() < 0.72;
 
 				if (!shouldUnloadNow && !job.SpecialistDrop)
 				{
@@ -460,7 +512,7 @@ namespace
 				}
 
 				auto const pTC = pTaxi->GetCell();
-				const bool canUnloadHere = pTC && pTC->LandType != LandType::Water && !pTaxi->OnBridge;
+				const bool canUnloadHere = pTC && pTC->LandType != LandType::Water && !pTaxi->OnBridge && !pTC->GetBuilding();
 
 				if (shouldUnloadNow && canUnloadHere)
 				{
@@ -472,7 +524,7 @@ namespace
 				}
 				else if (auto const pDropCell = MapClass::Instance.TryGetCellAt(job.DropCell))
 				{
-					IssueMoveOrder(pTaxi, pDropCell, 2.0);
+					IssueMoveOrder(pTaxi, pDropCell, (isV2Taxi && job.SpecialistDrop) ? 1.0 : 2.0);
 				}
 			}
 			else if (job.Phase == 2)
@@ -482,18 +534,68 @@ namespace
 					macro.PassengerFillDone[pTaxi->UniqueID] = now;
 
 					if (pTaxi->Passengers.NumPassengers == 0
-						&& NeuralAIv2::UseV2Commander(pHouse)
-						&& NeuralAIv2::GetUnitTaskId(pHouse, pTaxi->UniqueID) == 0u)
+						&& NeuralAIv2::UseV2Commander(pHouse))
 					{
-						CellStruct returnHome = pHouse->BaseCenter != CellStruct::Empty ? pHouse->BaseCenter : pHouse->BaseSpawnCell;
-
-						if (pHouse->ConYards.Count > 0 && pHouse->ConYards.GetItem(0))
-							returnHome = pHouse->ConYards.GetItem(0)->GetMapCoords();
-
-						if (returnHome != CellStruct::Empty)
+						// Immediately hand off unloaded V2 Engineers to the capturable landmark at DropCell
+						// so they enter Mission::Enter on the exact unload frame instead of waiting for the next task tick.
+						if (job.SpecialistDrop)
 						{
-							if (CellClass* const pHomeCell = MapClass::Instance.TryGetCellAt(returnHome))
-								IssueMoveOrder(pTaxi, pHomeCell, 4.0);
+							BuildingClass* pDropCap = nullptr;
+							double bestCapDist = 1e9;
+
+							for (auto const pBld : BuildingClass::Array)
+							{
+								if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type
+									|| !pBld->Type->Capturable || pBld->Type->InvisibleInGame)
+								{
+									continue;
+								}
+
+								const bool neutral = !pBld->Owner || pBld->Owner->IsNeutral();
+								const bool hostile = pBld->Owner && pBld->Owner != pHouse && !pHouse->IsAlliedWith(pBld->Owner) && !neutral;
+
+								if (!neutral && !hostile)
+									continue;
+
+								if (hostile && !IsEnemyBuildingKnown(pHouse, pBld))
+									continue;
+
+								const double bd = pBld->GetMapCoords().DistanceFrom(job.DropCell);
+
+								if (bd <= 8.0 && bd < bestCapDist)
+								{
+									bestCapDist = bd;
+									pDropCap = pBld;
+								}
+							}
+
+							if (pDropCap)
+							{
+								for (auto const pEng : waitingOutside)
+								{
+									if (pEng && pEng->Owner == pHouse && pEng->IsAlive && !pEng->InLimbo
+										&& pEng->Type && pEng->Type->Engineer
+										&& pEng->CurrentMission != Mission::Enter
+										&& pEng->GetMapCoords().DistanceFrom(pDropCap->GetMapCoords()) <= 16.0)
+									{
+										OrderFootToEnter(pEng, pDropCap);
+									}
+								}
+							}
+						}
+
+						if (NeuralAIv2::GetUnitTaskId(pHouse, pTaxi->UniqueID) == 0u)
+						{
+							CellStruct returnHome = pHouse->BaseCenter != CellStruct::Empty ? pHouse->BaseCenter : pHouse->BaseSpawnCell;
+
+							if (pHouse->ConYards.Count > 0 && pHouse->ConYards.GetItem(0))
+								returnHome = pHouse->ConYards.GetItem(0)->GetMapCoords();
+
+							if (returnHome != CellStruct::Empty)
+							{
+								if (CellClass* const pHomeCell = MapClass::Instance.TryGetCellAt(returnHome))
+									IssueMoveOrder(pTaxi, pHomeCell, 4.0);
+							}
 						}
 					}
 
@@ -592,7 +694,7 @@ namespace
 				|| IsInTransportOp(pHouse, pU->UniqueID) || IsActiveScout(pHouse, pU->UniqueID)
 				|| IsSneakStrikeActive(pHouse, pU->UniqueID) || IsOnRepairTrip(pHouse, pU->UniqueID)
 				|| macro.WaveGoals.contains(pU->UniqueID)
-				|| (isV2HoverLandTaxi ? (FindFerryTrip(pU->UniqueID) != nullptr) : !IsTransportFreeForLandStrike(pHouse, pU))
+				|| (isV2 ? (FindFerryTrip(pU->UniqueID) != nullptr) : !IsTransportFreeForLandStrike(pHouse, pU))
 				|| (isV2 && NeuralAIv2::GetUnitTaskId(pHouse, pU->UniqueID) != 0u))
 			{
 				continue;
@@ -633,7 +735,10 @@ namespace
 			// then 1-seat Gunner IFVs (FV) as high-speed fallback when pure transports are lacking.
 			const double rolePenalty = pU->Type->Gunner ? 2.5 : (isArmedTaxi ? 1.5 : 0.0);
 			const double score = rawTime + rolePenalty;
-			const bool timeOk = (isSubterranean && isSpecialist) || (rawTime < maxAllowedTime);
+			const double effectiveMaxTime = (isV2 && isSpecialist && CrossesWaterAlone(pU->Type))
+				? (walkDist / infSpeed * 1.15)
+				: maxAllowedTime;
+			const bool timeOk = (isSubterranean && isSpecialist) || (rawTime < effectiveMaxTime);
 
 			if (timeOk && score < bestScore)
 			{
@@ -645,10 +750,75 @@ namespace
 		if (!pBestTaxi)
 			return false;
 
+		CellStruct resolvedDrop = goalCell;
+
+		if (isV2)
+		{
+			if (auto const pGoalCell = MapClass::Instance.TryGetCellAt(goalCell))
+			{
+				if (BuildingClass* const pGoalBld = pGoalCell->GetBuilding())
+				{
+					const CellStruct origin = pGoalBld->GetMapCoords();
+					const int bw = std::max<int>(1, pGoalBld->Type->GetFoundationWidth());
+					const int bh = std::max<int>(1, pGoalBld->Type->GetFoundationHeight(false));
+					CellStruct bestPerim = CellStruct::Empty;
+					double bestPerimDist = 1e9;
+
+					for (int ring = 1; ring <= 2 && bestPerim == CellStruct::Empty; ++ring)
+					{
+						for (int dy = -ring; dy < bh + ring; ++dy)
+						{
+							for (int dx = -ring; dx < bw + ring; ++dx)
+							{
+								if (dx > -ring && dx < bw + ring - 1 && dy > -ring && dy < bh + ring - 1)
+									continue;
+
+								const CellStruct cand { static_cast<short>(origin.X + dx), static_cast<short>(origin.Y + dy) };
+								auto const pCandCell = MapClass::Instance.CoordinatesLegal(cand)
+									? MapClass::Instance.TryGetCellAt(cand)
+									: nullptr;
+
+								if (!pCandCell || pCandCell->GetBuilding() || pCandCell->LandType == LandType::Water
+									|| GetWallOverlayAt(cand))
+								{
+									continue;
+								}
+
+								const int cz = MapClass::Instance.GetMovementZoneType(cand, MovementZone::Normal, false);
+
+								if (cz != landZone)
+									continue;
+
+								const double d = cand.DistanceFrom(infCell);
+
+								if (d < bestPerimDist)
+								{
+									bestPerimDist = d;
+									bestPerim = cand;
+								}
+							}
+						}
+					}
+
+					if (bestPerim != CellStruct::Empty)
+					{
+						resolvedDrop = bestPerim;
+					}
+					else
+					{
+						CellStruct approach = CellStruct::Empty;
+
+						if (BuildingApproachGround(pGoalBld, approach) == landZone && approach != CellStruct::Empty)
+							resolvedDrop = approach;
+					}
+				}
+			}
+		}
+
 		NeuralLandTaxiJob job {};
 		job.TaxiID = pBestTaxi->UniqueID;
 		job.PassengerIDs.push_back(pInf->UniqueID);
-		job.DropCell = goalCell;
+		job.DropCell = resolvedDrop;
 		job.StartFrame = Unsorted::CurrentFrame;
 		job.Phase = 0;
 		job.PhaseFrame = Unsorted::CurrentFrame;
@@ -664,7 +834,7 @@ namespace
 			st.LogCount++;
 			Debug::Log("[NeuralAI] Frame %d | House #%d LandTaxi: %s %u picks up %s %u at (%d,%d) for (%d,%d) (%d cells)\n",
 				Unsorted::CurrentFrame, pHouse->ArrayIndex, pBestTaxi->Type->ID, pBestTaxi->UniqueID, pInf->Type->ID, pInf->UniqueID,
-				infCell.X, infCell.Y, goalCell.X, goalCell.Y, static_cast<int>(walkDist));
+				infCell.X, infCell.Y, resolvedDrop.X, resolvedDrop.Y, static_cast<int>(walkDist));
 		}
 
 		return true;

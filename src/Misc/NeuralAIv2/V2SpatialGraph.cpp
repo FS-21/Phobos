@@ -1995,7 +1995,39 @@ namespace NeuralAIv2
 				m.CellY = src.Cell.Y;
 				graph.ProjectCell(src.Cell, m.CanonFwdQ10, m.CanonRightQ10, m.DistHomeQ10);
 				m.AnchorFlags = src.AnchorFlags;
-				m.GroundZone = static_cast<int16_t>(MapClass::Instance.GetMovementZoneType(src.Cell, MovementZone::Normal, false));
+				int32_t nodeGz = MapClass::Instance.GetMovementZoneType(src.Cell, MovementZone::Normal, false);
+
+				// Building-centered anchors (e.g. AnchorTechBuilding) can sit on impassable footprint cells (zone <= 1);
+				// resolve their surrounding perimeter landmass zone so SameGroundZone edges are accurate.
+				if (nodeGz <= 1)
+				{
+					for (int r = 1; r <= 3 && nodeGz <= 1; ++r)
+					{
+						for (int dy = -r; dy <= r && nodeGz <= 1; ++dy)
+						{
+							for (int dx = -r; dx <= r && nodeGz <= 1; ++dx)
+							{
+								if (std::abs(dx) != r && std::abs(dy) != r)
+									continue;
+
+								const CellStruct around {
+									static_cast<short>(src.Cell.X + dx),
+									static_cast<short>(src.Cell.Y + dy)
+								};
+
+								if (MapClass::Instance.CoordinatesLegal(around))
+								{
+									const int candZ = MapClass::Instance.GetMovementZoneType(around, MovementZone::Normal, false);
+
+									if (candZ > 1)
+										nodeGz = candZ;
+								}
+							}
+						}
+					}
+				}
+
+				m.GroundZone = static_cast<int16_t>(nodeGz);
 				m.WaterZone = static_cast<int16_t>(FindNearestUsefulWaterZone(src.Cell));
 				m.PriorityTier = src.Tier;
 				m.PrimaryOwner = src.PrimaryOwner;

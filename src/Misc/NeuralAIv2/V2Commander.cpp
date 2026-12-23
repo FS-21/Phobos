@@ -524,6 +524,45 @@ namespace NeuralAIv2
 			if (!pHouse)
 				return CellStruct::Empty;
 
+			auto buildingGroundZone = [](const BuildingClass* pBld) noexcept -> int
+			{
+				if (!pBld || !pBld->Type)
+					return -1;
+
+				const CellStruct bc = pBld->GetMapCoords();
+				int z = MapClass::Instance.GetMovementZoneType(bc, MovementZone::Normal, pBld->OnBridge);
+
+				if (z > 1)
+					return z;
+
+				const int w = std::max<int>(1, pBld->Type->GetFoundationWidth());
+				const int h = std::max<int>(1, pBld->Type->GetFoundationHeight(false));
+
+				for (int dy = -2; dy <= h + 1; ++dy)
+				{
+					for (int dx = -2; dx <= w + 1; ++dx)
+					{
+						if (dx >= 0 && dx < w && dy >= 0 && dy < h)
+							continue;
+
+						const CellStruct around {
+							static_cast<short>(bc.X + dx),
+							static_cast<short>(bc.Y + dy)
+						};
+
+						if (MapClass::Instance.CoordinatesLegal(around))
+						{
+							const int cz = MapClass::Instance.GetMovementZoneType(around, MovementZone::Normal, false);
+
+							if (cz > 1)
+								return cz;
+						}
+					}
+				}
+
+				return z;
+			};
+
 			std::vector<int> ownBarracksZones;
 			ownBarracksZones.reserve(8u);
 
@@ -538,7 +577,7 @@ namespace NeuralAIv2
 				if (pBld->CurrentMission == Mission::Selling || pBld->QueuedMission == Mission::Selling)
 					continue;
 
-				const int bz = MapClass::Instance.GetMovementZoneType(pBld->GetMapCoords(), MovementZone::Normal, pBld->OnBridge);
+				const int bz = buildingGroundZone(pBld);
 
 				if (bz > 1 && std::find(ownBarracksZones.begin(), ownBarracksZones.end(), bz) == ownBarracksZones.end())
 					ownBarracksZones.push_back(bz);
@@ -601,8 +640,10 @@ namespace NeuralAIv2
 
 			for (auto const pBld : BuildingClass::Array)
 			{
+				// Capturable neutral tech landmarks (Oil Derricks, Hospitals, Airports, etc.) are marked Insignificant=yes
+				// in RA2/YR/mods so owning them does not keep a defeated house alive; allow Capturable buildings here.
 				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Type->Capturable
-					|| pBld->Type->Insignificant || pBld->Type->InvisibleInGame)
+					|| pBld->Type->InvisibleInGame)
 				{
 					continue;
 				}
@@ -621,7 +662,7 @@ namespace NeuralAIv2
 				if (isNeutral && !IsCellExploredByV2(pHouse, bc))
 					continue;
 
-				const int bz = MapClass::Instance.GetMovementZoneType(bc, MovementZone::Normal, pBld->OnBridge);
+				const int bz = buildingGroundZone(pBld);
 
 				if (!hasOwnBarracksInZone(bz) || hasEngineerNearCell(bc, bz))
 					continue;
