@@ -5594,6 +5594,163 @@ namespace NeuralAIv2
 			GuideAndDeployMcvOnSameLandmassV2(pHouse, pUnit, chosenAnchor, 0u, 0u);
 		}
 
+		// Orphaned loaded transport recovery sweep: if a hovercraft, carryall, or vehicle-carrying
+		// transport is released from an ended/aborted transport op with passengers still aboard
+		// (e.g. miners, MCVs, or vehicles trapped inside an idle hovercraft), drive it to flat
+		// clear terrain and unload so cargo is never permanently entombed in Mission::Guard.
+		if ((now + pHouse->ArrayIndex * 11) % 45 == 0)
+		{
+			auto rescueOrphanTransport = [&](FootClass* pTrans) noexcept
+			{
+				if (!pTrans || pTrans->Owner != pHouse || !pTrans->IsAlive || pTrans->InLimbo
+					|| pTrans->Passengers.NumPassengers <= 0 || pTrans->IsMindControlled()
+					|| pTrans->Deactivated || pTrans->IsUnderEMP())
+				{
+					return;
+				}
+
+				auto const pType = pTrans->GetTechnoType();
+
+				if (!pType || pType->OpenTopped || pType->Gunner || pType->Passengers <= 0
+					|| pType->ResourceGatherer || pType->Enslaves != nullptr
+					|| pType->Spawns != nullptr || IsDeployerVehicle(pTrans) || IsHarvesterUnit(pTrans)
+					|| NeuralAIv1Muscles::HasNoManualTransportTags(pType))
+				{
+					return;
+				}
+
+				auto const pTypeExt = TechnoTypeExt::TryFetch(const_cast<TechnoTypeClass*>(pType));
+
+				if (pTypeExt && pTypeExt->NoManualUnload.Get(false))
+					return;
+
+				if (NeuralAIv1Muscles::IsFootInTransportOp(pHouse, pTrans->UniqueID)
+					|| NeuralAIv1Muscles::IsFootInLandTaxi(pHouse, pTrans->UniqueID))
+				{
+					return;
+				}
+
+				if (auto const* pLease = FindUnitLease(*pState, pTrans->UniqueID);
+					pLease && pLease->TaskId != V2TaskNone)
+				{
+					return;
+				}
+
+				// Non-naval closed transports carrying only infantry are recruited by V2's neural tasks.
+				if (IsLoadedAssaultTransportV2(pHouse, pTrans))
+					return;
+
+				const Mission m = pTrans->CurrentMission;
+
+				if (m != Mission::Guard && m != Mission::Area_Guard && m != Mission::Sleep)
+					return;
+
+				const CellStruct here = pTrans->GetMapCoords();
+
+				if (pTrans->Destination != nullptr
+					&& ManhattanDist(here, CellClass::Coord2Cell(pTrans->Destination->GetCoords())) > 2)
+				{
+					return;
+				}
+
+				const bool isAir = pTrans->WhatAmI() == AbstractType::Aircraft;
+				const bool isAirCarryall = isAir && static_cast<const AircraftTypeClass*>(pType)->Carryall;
+				const bool isExtCarryall = pTypeExt && pTypeExt->Carryall.Get();
+				const bool isCarryall = isAirCarryall || isExtCarryall;
+
+				FootClass* const pFirstPass = pTrans->Passengers.GetFirstPassenger();
+				const TechnoTypeClass* const pPassType = pFirstPass ? pFirstPass->GetTechnoType() : nullptr;
+				const bool cargoNeedsWater = pPassType != nullptr && pPassType->Naval
+					&& pPassType->SpeedType != SpeedType::Hover
+					&& pPassType->SpeedType != SpeedType::Amphibious
+					&& pPassType->MovementZone != MovementZone::Amphibious
+					&& pPassType->MovementZone != MovementZone::AmphibiousDestroyer
+					&& pPassType->MovementZone != MovementZone::AmphibiousCrusher;
+
+				auto isValidDropCell = [&](CellStruct c, bool allowOccupied) noexcept -> CellClass*
+				{
+					if (!MapClass::Instance.IsWithinUsableArea(c, true))
+						return nullptr;
+
+					auto const pCell = MapClass::Instance.TryGetCellAt(c);
+
+					if (!pCell || pCell->GetBuilding() || pCell->LandType == LandType::Rock
+						|| pCell->LandType == LandType::Wall || pCell->SlopeIndex != 0)
+					{
+						return nullptr;
+					}
+
+					if (!allowOccupied && pCell->FirstObject != nullptr)
+						return nullptr;
+
+					if (cargoNeedsWater)
+					{
+						if (pCell->LandType != LandType::Water)
+							return nullptr;
+					}
+					else if (pCell->LandType == LandType::Water)
+					{
+						return nullptr;
+					}
+
+					if (!isAir && !pCell->IsClearToMove(pType->SpeedType, false, false, -1, pType->MovementZone, -1, false))
+						return nullptr;
+
+					if (pPassType && !pCell->IsClearToMove(pPassType->SpeedType, false, false, -1, pPassType->MovementZone, -1, false))
+						return nullptr;
+
+					return pCell;
+				};
+
+				if (!isCarryall && !pTrans->OnBridge && isValidDropCell(here, true) != nullptr)
+				{
+					pTrans->SetDestination(nullptr, true);
+					pTrans->ClearNavigationList();
+					pTrans->QueueMission(Mission::Unload, true);
+					return;
+				}
+
+				CellClass* pDropCell = nullptr;
+
+				for (int r = 1; r <= 20 && !pDropCell; ++r)
+				{
+					for (int dy = -r; dy <= r && !pDropCell; ++dy)
+					{
+						for (int dx = -r; dx <= r && !pDropCell; ++dx)
+						{
+							if (std::abs(dx) != r && std::abs(dy) != r)
+								continue;
+
+							const CellStruct cand {
+								static_cast<short>(here.X + dx),
+								static_cast<short>(here.Y + dy)
+							};
+							pDropCell = isValidDropCell(cand, false);
+						}
+					}
+				}
+
+				if (pDropCell)
+				{
+					if (isCarryall)
+					{
+						pTrans->SetDestination(pDropCell, true);
+						pTrans->QueueMission(Mission::Move, true);
+					}
+					else
+					{
+						NeuralAIv1Muscles::IssueMoveOrder(pTrans, pDropCell, 1.0);
+					}
+				}
+			};
+
+			for (auto const pUnit : UnitClass::Array)
+				rescueOrphanTransport(pUnit);
+
+			for (auto const pAir : AircraftClass::Array)
+				rescueOrphanTransport(pAir);
+		}
+
 		// Landed-Engineer capture safety sweep: any free Engineer already standing next to an
 		// uncaptured capturable building on the same landmass finishes the capture instead of idling.
 		std::vector<DWORD> sweepClaimedCapUids = CollectClaimedCapturableUidsV2(pHouse, pState, 0u);
