@@ -533,6 +533,21 @@ namespace
 		return CanHouseCarry(pHouse, query);
 	}
 
+	bool CanHouseCarryWithOwnedTransport(HouseClass* pHouse, const TechnoTypeClass* pFootType, const CellStruct& from, const CellStruct& to)
+	{
+		if (!pFootType)
+			return false;
+
+		CarryQuery query {};
+		query.Cargo = pFootType;
+		query.From = from;
+		query.To = to;
+		query.Sources = CarryOwned;
+		query.Rules = CarrySlingAir | CarryAirHolds | CarryLink | CarryOwnedComes | CarryOwnedNoStrayCargo;
+
+		return CanHouseCarry(pHouse, query);
+	}
+
 	// A crossing our units wait for and no transport the house owns makes: the passenger transport
 	// types of its side that would make it (CanTransportTypeLink, a seat for the unit) and that it
 	// owns none of are noted for the production. It builds the buildings they still lack and then one
