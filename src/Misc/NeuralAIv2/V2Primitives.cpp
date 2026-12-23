@@ -1817,6 +1817,8 @@ namespace NeuralAIv2
 						const CellStruct engCell = pInf->GetMapCoords();
 						const int engZone = MapClass::Instance.GetMovementZoneType(engCell, MovementZone::Normal, pInf->OnBridge);
 						const int targetZone = MapClass::Instance.GetMovementZoneType(targetCell, MovementZone::Normal, false);
+						const int homeZone = graph.NodeCount > 0 ? graph.NodeMeta[0].GroundZone : -1;
+						const bool onOffHomeIsland = engZone > 1 && homeZone > 1 && engZone != homeZone;
 						const bool pullsCrossWater = engZone > 1 && targetZone > 1 && engZone != targetZone;
 						const int distToTask = ManhattanDist(engCell, targetCell);
 
@@ -1829,15 +1831,16 @@ namespace NeuralAIv2
 							const bool sameLand = engZone <= 1 || capZone <= 1 || engZone == capZone;
 
 							if (sameLand
-								&& ((distToTask > 18 || pullsCrossWater) && distToNearCap <= 18
+								&& ((onOffHomeIsland && (distToTask > 18 || pullsCrossWater) && distToNearCap <= 18)
 									|| (distToNearCap <= 10 && distToNearCap + 4 < distToTask)))
 							{
 								hasLocalIslandCap = true;
 							}
 						}
 
-						// Never ferry an Engineer off an island that still has an uncaptured tech building on the same landmass
-						if (!hasLocalIslandCap && pullsCrossWater && engZone > 1)
+						// Never ferry an Engineer off an off-home island that still has an uncaptured tech building
+						// on the same landmass (keep home-base Engineers free to launch cross-water SpecOps ferries).
+						if (!hasLocalIslandCap && onOffHomeIsland && pullsCrossWater)
 						{
 							for (auto const pBld : BuildingClass::Array)
 							{
