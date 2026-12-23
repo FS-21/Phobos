@@ -871,6 +871,32 @@ namespace NeuralAIv2
 			}
 		}
 
+		int knownUncapturedTechs = 0;
+
+		for (auto const pBld : BuildingClass::Array)
+		{
+			if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type
+				|| !pBld->Type->Capturable || pBld->Type->InvisibleInGame)
+			{
+				continue;
+			}
+
+			const bool isNeutral = !pBld->Owner || pBld->Owner->IsNeutral();
+			const bool isHostile = pBld->Owner && pBld->Owner != pHouse && !pHouse->IsAlliedWith(pBld->Owner) && !isNeutral;
+
+			if (!isNeutral && !(isHostile && IsEnemyBuildingKnownToV2(pHouse, pBld)))
+				continue;
+
+			const bool isTechLandmark = pBld->Type->ProduceCashAmount > 0
+				|| pBld->Type->ProduceCashStartup > 0
+				|| pBld->Type->Hospital
+				|| pBld->Type->Armory
+				|| (pBld->Type->TechLevel < 0 && !pBld->Type->CanBeOccupied && !pBld->Type->ConstructionYard);
+
+			if (isTechLandmark)
+				knownUncapturedTechs++;
+		}
+
 		int ownedDogs = 0;
 		int ownedSuicideInf = 0;
 		int ownedEngineers = 0;
@@ -1597,7 +1623,11 @@ namespace NeuralAIv2
 						if (IsSuicideInfantryV2(pInf) && ownedSuicideInf >= 2)
 							continue;
 
-						if (pInf->Engineer && ownedEngineers >= 2)
+						// v1-parity Engineer cap: scale from 2 up to 5 when uncaptured tech landmarks exist on the map
+						// so V2 can contest multiple tech buildings / island derricks in parallel like v1.
+						const int maxEngineers = std::clamp(2 + std::min(3, knownUncapturedTechs / 2), 2, 5);
+
+						if (pInf->Engineer && ownedEngineers >= maxEngineers)
 							continue;
 
 						if (IsSpyInfantryV2(pInf) && ownedSpies >= 2)
