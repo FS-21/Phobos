@@ -129,9 +129,37 @@ namespace NeuralAIv2
 			return false;
 		}
 
+		bool HasResourceProductionV2(const BuildingTypeClass* pBld) noexcept
+		{
+			if (!pBld)
+				return false;
+
+			if (pBld->ProduceCashAmount > 0)
+				return true;
+
+			if (auto const pExt = TechnoTypeExt::TryFetch(pBld))
+			{
+				for (auto const& prod : pExt->ResourceProductions)
+				{
+					if (prod.Amount > 0)
+						return true;
+				}
+			}
+
+			return false;
+		}
+
+		bool IsEcoBoosterBuildingV2(const BuildingTypeClass* pBld) noexcept
+		{
+			return pBld && (HasResourceProductionV2(pBld) || pBld->OrePurifier || pBld->FactoryPlant);
+		}
+
 		bool IsBaseDefenseStructV2(const BuildingTypeClass* pBld) noexcept
 		{
 			if (!pBld)
+				return false;
+
+			if (!pBld->IsBaseDefense && IsEcoBoosterBuildingV2(pBld))
 				return false;
 
 			return pBld->IsBaseDefense || (pBld->BuildCat == BuildCat::Combat && !pBld->HasSuperWeapon());
@@ -432,10 +460,22 @@ namespace NeuralAIv2
 
 			if (e.Type->WhatAmI() == AbstractType::BuildingType)
 			{
+				auto const pBld = const_cast<BuildingTypeClass*>(static_cast<const BuildingTypeClass*>(e.Type));
+
+				// Keep legal resource-generating & economy-multiplier structures (ProduceCash, Phobos
+				// ResourceProductions, OrePurifier, FactoryPlant) visible in Q0 (never forced).
+				if (IsEcoBoosterBuildingV2(pBld))
+				{
+					const int owned = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pBld, pHouse);
+					const int visLimit = HasResourceProductionV2(pBld) ? 6 : 1;
+
+					if (owned < visLimit)
+						return true;
+				}
+
 				if (e.OwnsNativeSide)
 					return false;
 
-				auto const pBld = const_cast<BuildingTypeClass*>(static_cast<const BuildingTypeClass*>(e.Type));
 				const bool isUnlock = pBld->Factory != AbstractType::None
 					|| pBld->UnitRepair
 					|| pBld->HasSuperWeapon()
@@ -449,8 +489,10 @@ namespace NeuralAIv2
 			{
 				auto const pUnit = static_cast<const UnitTypeClass*>(e.Type);
 
+				// Keep any legal MCV visible in Q2 so the neural net always sees the expansion/backup
+				// MCV option without truncation (never forced; only needSoleMcv when ConYards==0).
 				if (pUnit->DeploysInto && pUnit->DeploysInto->ConstructionYard)
-					return BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pUnit->DeploysInto, pHouse) == 0;
+					return true;
 			}
 
 			return false;
@@ -1191,25 +1233,6 @@ namespace NeuralAIv2
 		const bool savingForSoleMcv = needSoleMcv && money < rebuildMcvCost;
 		outPool.SavingForSoleMcv = savingForSoleMcv;
 
-		// Backup (Plan B) & Multi-ConYard Speed/Expansion MCV assist (v1 parity):
-		// Extra ConYards accelerate Q0 building construction (MultipleFactory), provide Plan B survival
-		// against lightning air/commando snipes, and enable forward/island outposts.
-		// Never triggers during opening, blackout, low combat force, or when home base is under attack.
-		const int curConYards = pHouse->ConYards.Count;
-		const bool wantSecondCy = curConYards == 1
-			&& ((ownedRefineries >= 3 && ownedRealCombatUnits >= 8 && money >= 6000)
-				|| (ownedRefineries >= 2 && ownedRealCombatUnits >= 6 && money >= 15000));
-		const bool wantThirdCy = curConYards == 2
-			&& ownedRefineries >= 5 && pHouse->NumWarFactories >= 2
-			&& ownedRealCombatUnits >= 12 && money >= 18000;
-		const bool wantFourthCy = curConYards == 3
-			&& ownedRefineries >= 7 && pHouse->NumWarFactories >= 3
-			&& ownedRealCombatUnits >= 16 && money >= 30000;
-		const bool wantExpansionMcv = !needSoleMcv && ownsUndeployedMcv == 0
-			&& pHouse->NumWarFactories > 0 && hasActiveIncome && !outPool.InBlackout
-			&& !homeUnderThreat
-			&& (wantSecondCy || wantThirdCy || wantFourthCy);
-
 		const std::array<int, 3> facCatCaps = {
 			NeuralAIv1Muscles::GetFactoryCategoryCap(pHouse, 0),
 			NeuralAIv1Muscles::GetFactoryCategoryCap(pHouse, 1),
@@ -1357,7 +1380,9 @@ namespace NeuralAIv2
 					const bool isPurePowerPlant = IsPurePowerPlantV2(pBld);
 					const bool isRefineryBld = IsRefineryOrMinerBldV2(pBld);
 					const bool isCashBld = pBld->ProduceCashAmount > 0;
+					const bool isResourceGenBld = HasResourceProductionV2(pBld);
 					const bool isPureSilo = pBld->Storage > 0 && !isRefineryBld && !isPowerPlant
+						&& !isResourceGenBld
 						&& !pBld->IsBaseDefense && pBld->Factory == AbstractType::None
 						&& !pBld->HasSuperWeapon() && !pBld->Radar && !pBld->SpySat && !pBld->UnitRepair;
 
@@ -1413,7 +1438,7 @@ namespace NeuralAIv2
 					{
 						if (ownedRefineries == 0)
 						{
-							if (pBld->IsBaseDefense || pBld->BuildCat == BuildCat::Combat || pBld->Bunker)
+							if (!isCashBld && (pBld->IsBaseDefense || pBld->BuildCat == BuildCat::Combat || pBld->Bunker))
 								continue;
 
 							if (cat >= 0 && facCatCounts[static_cast<size_t>(cat)] >= 1)
@@ -1500,7 +1525,7 @@ namespace NeuralAIv2
 								continue;
 						}
 
-						if (!isRefineryBld && !isPurePowerPlant && !isCashBld && pBld->Factory == AbstractType::None
+						if (!isRefineryBld && !isPurePowerPlant && !isResourceGenBld && pBld->Factory == AbstractType::None
 							&& (IsPassiveTechBuildingV2(pBld) || IsUniqueUtilityBuildingV2(pBld) || pBld->HasSuperWeapon()))
 						{
 							continue;
@@ -2045,28 +2070,6 @@ namespace NeuralAIv2
 
 					if (!vehLegal.empty())
 					{
-						if (wantExpansionMcv)
-						{
-							std::vector<V2CandEntry> affordableMcvs;
-
-							for (auto const& e : vehLegal)
-							{
-								if (!e.Type || e.Type->WhatAmI() != AbstractType::UnitType || e.Cost > money)
-									continue;
-
-								auto const pU = static_cast<const UnitTypeClass*>(e.Type);
-
-								if (pU->DeploysInto && pU->DeploysInto->ConstructionYard)
-									affordableMcvs.push_back(e);
-							}
-
-							if (!affordableMcvs.empty())
-							{
-								vehLegal = std::move(affordableMcvs);
-								outPool.LayerAMask |= (1u << 2);
-							}
-						}
-
 						int minVehCost = INT32_MAX;
 
 						for (auto const& e : vehLegal)
