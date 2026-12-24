@@ -2208,11 +2208,23 @@ namespace
 
 		NeuralTransportOperation* pOp = nullptr;
 
-		auto const sharesCrossing = [client, v2TaskId](const NeuralTransportOperation& other)
+		auto const sharesCrossing = [client, v2TaskId, ground](const NeuralTransportOperation& other)
 		{
 			if (client == NeuralOpClient::CommanderTask || other.Client == NeuralOpClient::CommanderTask)
-				return other.Client == NeuralOpClient::CommanderTask && client == NeuralOpClient::CommanderTask
-					&& other.V2TaskId == v2TaskId && !other.V2SameLandDrop;
+			{
+				if (other.Client != NeuralOpClient::CommanderTask || client != NeuralOpClient::CommanderTask
+					|| other.V2SameLandDrop)
+				{
+					return false;
+				}
+
+				if (other.V2TaskId == v2TaskId)
+					return true;
+
+				const int targetDist = std::abs(static_cast<int>(other.Target.X) - static_cast<int>(ground.X))
+					+ std::abs(static_cast<int>(other.Target.Y) - static_cast<int>(ground.Y));
+				return targetDist <= 30;
+			}
 
 			return other.Client == client
 				|| ((other.Client == NeuralOpClient::Wave || other.Client == NeuralOpClient::Economy)
@@ -2229,6 +2241,13 @@ namespace
 				&& (op.Staging == CellStruct::Empty || op.Staging.DistanceFrom(footCoords) <= OpJoinStagingCells))
 			{
 				pOp = &op;
+
+				if (client == NeuralOpClient::CommanderTask && v2TaskId != 0u
+					&& !NeuralAIv2::IsTaskActive(pHouse, pOp->V2TaskId))
+				{
+					pOp->V2TaskId = v2TaskId;
+				}
+
 				break;
 			}
 		}
@@ -3173,7 +3192,34 @@ namespace
 
 		if (op.Client == NeuralOpClient::CommanderTask)
 		{
-			v2TaskGone = !NeuralAIv2::IsTaskActive(pHouse, op.V2TaskId);
+			bool anyMemberTaskActive = NeuralAIv2::IsTaskActive(pHouse, op.V2TaskId);
+
+			if (!anyMemberTaskActive)
+			{
+				for (auto const& m : op.Members)
+				{
+					if (m.Client == NeuralOpClient::CommanderTask && NeuralAIv2::IsTaskActive(pHouse, m.V2TaskId))
+					{
+						op.V2TaskId = m.V2TaskId;
+						anyMemberTaskActive = true;
+						break;
+					}
+				}
+			}
+
+			// Never dump waiting troops while a transport is already assigned and en route; if no ferry is
+			// assigned and every member task has ended, apply the same OpWaveGoneFrames grace as v1 Wave ops.
+			if (anyMemberTaskActive || !op.Transports.empty())
+			{
+				op.WaveGoneSince = -1;
+			}
+			else
+			{
+				if (op.WaveGoneSince < 0)
+					op.WaveGoneSince = now;
+
+				v2TaskGone = (now - op.WaveGoneSince) >= OpWaveGoneFrames;
+			}
 		}
 		else if (op.Client == NeuralOpClient::Wave || op.Client == NeuralOpClient::Economy)
 		{
