@@ -972,8 +972,34 @@ namespace NeuralAIv2
 				if (pBld->Type->IsBaseDefense)
 					outDefBldVal += cost;
 
-				if (pBld->Type->ProduceCashAmount > 0 && pBld->Type->Capturable)
+				auto isEcoGenType = [](const BuildingTypeClass* pBT) noexcept -> bool
+				{
+					if (!pBT)
+						return false;
+
+					if (pBT->ProduceCashAmount > 0 || pBT->OrePurifier || pBT->FactoryPlant)
+						return true;
+
+					if (auto const pTypeExt = TechnoTypeExt::TryFetch(pBT))
+					{
+						for (auto const& prod : pTypeExt->ResourceProductions)
+						{
+							if (prod.Amount > 0)
+								return true;
+						}
+					}
+
+					return false;
+				};
+
+				if (isEcoGenType(pBld->Type))
 					outTechDerricks++;
+
+				for (auto const pUpg : pBld->Upgrades)
+				{
+					if (isEcoGenType(pUpg))
+						outTechDerricks++;
+				}
 			}
 
 			for (auto const pTech : TechnoClass::Array)
@@ -1857,7 +1883,18 @@ namespace NeuralAIv2
 			outTraits[94] = ClampRangeQ10(RoundDivide64(static_cast<int64_t>(pBld->PowerBonus - pBld->PowerDrain) * ACT_ONE, 200),
 				-4096, 4096);
 			outTraits[95] = ScaleLinearQ10(std::max(0, pBld->NumberOfDocks), 4, 2048);
-			outTraits[96] = Log1pScaledQ10(std::max(0, pBld->ProduceCashAmount), 50);
+			int32_t resProdAmount = std::max(0, pBld->ProduceCashAmount);
+
+			if (auto const pTypeExt = TechnoTypeExt::TryFetch(pBld))
+			{
+				for (auto const& prod : pTypeExt->ResourceProductions)
+				{
+					if (prod.Amount > 0)
+						resProdAmount += prod.Amount * 20;
+				}
+			}
+
+			outTraits[96] = Log1pScaledQ10(resProdAmount, 50);
 			outTraits[97] = pBld->BuildCat == BuildCat::Combat ? ACT_ONE : 0;
 			outTraits[98] = pBld->ConstructionYard ? ACT_ONE : 0;
 			outTraits[99] = pBld->Factory == AbstractType::InfantryType ? ACT_ONE : 0;
@@ -1865,7 +1902,7 @@ namespace NeuralAIv2
 			outTraits[101] = (pBld->Factory == AbstractType::UnitType && pBld->Naval) ? ACT_ONE : 0;
 			outTraits[102] = (pBld->Factory == AbstractType::AircraftType || pBld->Helipad) ? ACT_ONE : 0;
 			outTraits[103] = pBld->Refinery ? ACT_ONE : 0;
-			outTraits[104] = pBld->OrePurifier ? ACT_ONE : 0;
+			outTraits[104] = (pBld->OrePurifier || pBld->FactoryPlant) ? ACT_ONE : 0;
 			outTraits[105] = pBld->Powered ? ACT_ONE : 0;
 			outTraits[106] = pBld->Radar ? ACT_ONE : 0;
 			outTraits[107] = pBld->SpySat ? ACT_ONE : 0;
