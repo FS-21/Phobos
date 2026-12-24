@@ -1191,6 +1191,25 @@ namespace NeuralAIv2
 		const bool savingForSoleMcv = needSoleMcv && money < rebuildMcvCost;
 		outPool.SavingForSoleMcv = savingForSoleMcv;
 
+		// Backup (Plan B) & Multi-ConYard Speed/Expansion MCV assist (v1 parity):
+		// Extra ConYards accelerate Q0 building construction (MultipleFactory), provide Plan B survival
+		// against lightning air/commando snipes, and enable forward/island outposts.
+		// Never triggers during opening, blackout, low combat force, or when home base is under attack.
+		const int curConYards = pHouse->ConYards.Count;
+		const bool wantSecondCy = curConYards == 1
+			&& ((ownedRefineries >= 3 && ownedRealCombatUnits >= 8 && money >= 6000)
+				|| (ownedRefineries >= 2 && ownedRealCombatUnits >= 6 && money >= 15000));
+		const bool wantThirdCy = curConYards == 2
+			&& ownedRefineries >= 5 && pHouse->NumWarFactories >= 2
+			&& ownedRealCombatUnits >= 12 && money >= 18000;
+		const bool wantFourthCy = curConYards == 3
+			&& ownedRefineries >= 7 && pHouse->NumWarFactories >= 3
+			&& ownedRealCombatUnits >= 16 && money >= 30000;
+		const bool wantExpansionMcv = !needSoleMcv && ownsUndeployedMcv == 0
+			&& pHouse->NumWarFactories > 0 && hasActiveIncome && !outPool.InBlackout
+			&& !homeUnderThreat
+			&& (wantSecondCy || wantThirdCy || wantFourthCy);
+
 		const std::array<int, 3> facCatCaps = {
 			NeuralAIv1Muscles::GetFactoryCategoryCap(pHouse, 0),
 			NeuralAIv1Muscles::GetFactoryCategoryCap(pHouse, 1),
@@ -2026,6 +2045,28 @@ namespace NeuralAIv2
 
 					if (!vehLegal.empty())
 					{
+						if (wantExpansionMcv)
+						{
+							std::vector<V2CandEntry> affordableMcvs;
+
+							for (auto const& e : vehLegal)
+							{
+								if (!e.Type || e.Type->WhatAmI() != AbstractType::UnitType || e.Cost > money)
+									continue;
+
+								auto const pU = static_cast<const UnitTypeClass*>(e.Type);
+
+								if (pU->DeploysInto && pU->DeploysInto->ConstructionYard)
+									affordableMcvs.push_back(e);
+							}
+
+							if (!affordableMcvs.empty())
+							{
+								vehLegal = std::move(affordableMcvs);
+								outPool.LayerAMask |= (1u << 2);
+							}
+						}
+
 						int minVehCost = INT32_MAX;
 
 						for (auto const& e : vehLegal)
