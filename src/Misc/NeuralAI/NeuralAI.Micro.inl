@@ -372,7 +372,8 @@ namespace
 					job.Phase = 1;
 					job.PhaseFrame = now;
 				}
-				else if (waitingOutside.empty() || now - job.PhaseFrame > 540)
+				else if (waitingOutside.empty()
+					|| now - job.PhaseFrame > (NeuralAIv2::UseV2Commander(pHouse) ? 300 : 540))
 				{
 					st.Jobs.erase(st.Jobs.begin() + static_cast<std::ptrdiff_t>(i));
 					continue;
@@ -480,10 +481,12 @@ namespace
 				const CellStruct tc = pTaxi->GetMapCoords();
 				const double distToDrop = tc.DistanceFrom(job.DropCell);
 				const bool isV2Taxi = NeuralAIv2::UseV2Commander(pHouse);
-				const double dropRadius = job.SpyStealthDrop ? 8.5 : (job.SpecialistDrop ? (isV2Taxi ? 2.4 : 3.2) : 4.5);
-				const bool stoppedNextToLargeBld = isV2Taxi && job.SpecialistDrop && distToDrop <= 3.5
-					&& (pTaxi->CurrentMission == Mission::Guard || pTaxi->CurrentMission == Mission::Area_Guard)
-					&& !pTaxi->Destination;
+				const double dropRadius = job.SpyStealthDrop ? 8.5 : (job.SpecialistDrop ? 3.2 : 4.5);
+				const bool stoppedNextToLargeBld = isV2Taxi && job.SpecialistDrop
+					&& ((distToDrop <= 6.5
+							&& (pTaxi->CurrentMission == Mission::Guard || pTaxi->CurrentMission == Mission::Area_Guard)
+							&& !pTaxi->Destination)
+						|| (now - job.PhaseFrame >= 450 && distToDrop <= 10.0));
 				bool shouldUnloadNow = distToDrop <= dropRadius || stoppedNextToLargeBld || pTaxi->GetHealthPercentage() < 0.72;
 
 				if (!shouldUnloadNow && !job.SpecialistDrop)
@@ -512,7 +515,8 @@ namespace
 				}
 
 				auto const pTC = pTaxi->GetCell();
-				const bool canUnloadHere = pTC && pTC->LandType != LandType::Water && !pTaxi->OnBridge && !pTC->GetBuilding();
+				const bool canUnloadHere = pTC && pTC->LandType != LandType::Water && !pTaxi->OnBridge
+					&& !pTC->ContainsBridge() && !pTC->GetBuilding();
 
 				if (shouldUnloadNow && canUnloadHere)
 				{
@@ -521,6 +525,42 @@ namespace
 					pTaxi->SetDestination(nullptr, true);
 					pTaxi->QueueMission(Mission::Unload, true);
 					NoteOrderCaller(pTaxi, "unload");
+				}
+				else if (shouldUnloadNow && !canUnloadHere && isV2Taxi)
+				{
+					CellClass* pSafeCell = nullptr;
+					double bestSafeDist = 1e9;
+
+					for (int dy = -4; dy <= 4; ++dy)
+					{
+						for (int dx = -4; dx <= 4; ++dx)
+						{
+							const CellStruct cand { static_cast<short>(tc.X + dx), static_cast<short>(tc.Y + dy) };
+							auto const pC = MapClass::Instance.CoordinatesLegal(cand)
+								? MapClass::Instance.TryGetCellAt(cand)
+								: nullptr;
+
+							if (!pC || pC->GetBuilding() || pC->LandType == LandType::Water
+								|| pC->LandType == LandType::Rock || pC->LandType == LandType::Wall
+								|| pC->SlopeIndex != 0 || pC->ContainsBridge() || GetWallOverlayAt(cand))
+							{
+								continue;
+							}
+
+							const double d = cand.DistanceFrom(job.DropCell);
+
+							if (d < bestSafeDist)
+							{
+								bestSafeDist = d;
+								pSafeCell = pC;
+							}
+						}
+					}
+
+					if (pSafeCell)
+						IssueMoveOrder(pTaxi, pSafeCell, 1.0);
+					else if (auto const pDropCell = MapClass::Instance.TryGetCellAt(job.DropCell))
+						IssueMoveOrder(pTaxi, pDropCell, 1.0);
 				}
 				else if (auto const pDropCell = MapClass::Instance.TryGetCellAt(job.DropCell))
 				{
@@ -619,7 +659,7 @@ namespace
 	bool TryBookLandTaxi(HouseClass* pHouse, InfantryClass* pInf, const CellStruct& goalCell, int landZone, bool specialistEnter)
 	{
 		if (!pHouse || !pInf || !pInf->Type || pInf->InLimbo || !pInf->IsAlive || pInf->Transporter
-			|| pInf->Type->JumpJet || pInf->Type->Teleporter || pInf->Type->Doggie || pInf->Type->Slaved)
+			|| pInf->Type->JumpJet || IsTrueTeleporterType(pInf->Type) || pInf->Type->Doggie || pInf->Type->Slaved)
 		{
 			return false;
 		}
@@ -679,13 +719,7 @@ namespace
 			if (!pU || pU->Owner != pHouse || pU->InLimbo || !pU->IsAlive || !pU->Type)
 				continue;
 
-			const bool isV2HoverLandTaxi = isV2 && pU->Type->Naval
-				&& (pU->Type->SpeedType == SpeedType::Hover || pU->Type->SpeedType == SpeedType::Amphibious
-					|| pU->Type->MovementZone == MovementZone::Amphibious
-					|| pU->Type->MovementZone == MovementZone::AmphibiousDestroyer
-					|| pU->Type->MovementZone == MovementZone::AmphibiousCrusher);
-
-			if ((pU->Type->Naval && !isV2HoverLandTaxi)
+			if (pU->Type->Naval
 				|| pU->Type->OpenTopped || pU->Type->Passengers < 1 || pU->Passengers.NumPassengers > 0
 				|| pU->Type->Harvester || pU->Type->ResourceGatherer || pU->Type->DeploysInto != nullptr
 				|| IsRepairerUnitType(pU->Type) || HasNoManualEnter(pU->Type) || HasNoManualUnload(pU->Type)
@@ -720,7 +754,7 @@ namespace
 
 			const CellStruct uc = pU->GetMapCoords();
 			const double pickupDist = uc.DistanceFrom(infCell);
-			const double maxPickupDist = isV2HoverLandTaxi ? 26.0 : 22.0;
+			const double maxPickupDist = 22.0;
 			const bool zoneOk = ObjectZone(pU, MovementZone::Normal) == landZone
 				|| (isV2 && CrossesWaterAlone(pU->Type));
 
@@ -761,10 +795,38 @@ namespace
 					const CellStruct origin = pGoalBld->GetMapCoords();
 					const int bw = std::max<int>(1, pGoalBld->Type->GetFoundationWidth());
 					const int bh = std::max<int>(1, pGoalBld->Type->GetFoundationHeight(false));
+					const bool taxiFlies = pBestTaxi->Type->MovementZone == MovementZone::Fly
+						|| pBestTaxi->Type->JumpJet || pBestTaxi->Type->ConsideredAircraft;
 					CellStruct bestPerim = CellStruct::Empty;
-					double bestPerimDist = 1e9;
+					double bestPerimScore = 1e9;
 
-					for (int ring = 1; ring <= 2 && bestPerim == CellStruct::Empty; ++ring)
+					auto isClearDropCell = [&](CellStruct cand) -> bool
+					{
+						auto const pC = MapClass::Instance.CoordinatesLegal(cand)
+							? MapClass::Instance.TryGetCellAt(cand)
+							: nullptr;
+
+						if (!pC || pC->GetBuilding() || pC->LandType == LandType::Water
+							|| pC->LandType == LandType::Rock || pC->LandType == LandType::Wall
+							|| pC->SlopeIndex != 0 || pC->ContainsBridge()
+							|| pC->FirstObject != nullptr || GetWallOverlayAt(cand))
+						{
+							return false;
+						}
+
+						if (MapClass::Instance.GetMovementZoneType(cand, MovementZone::Normal, false) != landZone)
+							return false;
+
+						if (!taxiFlies && !pC->IsClearToMove(pBestTaxi->Type->SpeedType, true, true, -1, pBestTaxi->Type->MovementZone, -1, false))
+							return false;
+
+						if (!pC->IsClearToMove(pInf->Type->SpeedType, true, true, -1, pInf->Type->MovementZone, -1, false))
+							return false;
+
+						return true;
+					};
+
+					for (int ring = 1; ring <= 3 && bestPerim == CellStruct::Empty; ++ring)
 					{
 						for (int dy = -ring; dy < bh + ring; ++dy)
 						{
@@ -774,26 +836,42 @@ namespace
 									continue;
 
 								const CellStruct cand { static_cast<short>(origin.X + dx), static_cast<short>(origin.Y + dy) };
-								auto const pCandCell = MapClass::Instance.CoordinatesLegal(cand)
-									? MapClass::Instance.TryGetCellAt(cand)
-									: nullptr;
 
-								if (!pCandCell || pCandCell->GetBuilding() || pCandCell->LandType == LandType::Water
-									|| GetWallOverlayAt(cand))
-								{
+								if (!isClearDropCell(cand))
 									continue;
+
+								int openNeighbors = 0;
+
+								for (int ny = -1; ny <= 1; ++ny)
+								{
+									for (int nx = -1; nx <= 1; ++nx)
+									{
+										if (nx == 0 && ny == 0)
+											continue;
+
+										const CellStruct nb { static_cast<short>(cand.X + nx), static_cast<short>(cand.Y + ny) };
+										auto const pNb = MapClass::Instance.CoordinatesLegal(nb)
+											? MapClass::Instance.TryGetCellAt(nb)
+											: nullptr;
+
+										if (pNb && !pNb->GetBuilding() && pNb->LandType != LandType::Water
+											&& pNb->LandType != LandType::Rock && pNb->LandType != LandType::Wall
+											&& pNb->SlopeIndex == 0 && !pNb->ContainsBridge()
+											&& pNb->FirstObject == nullptr && !GetWallOverlayAt(nb))
+										{
+											++openNeighbors;
+										}
+									}
 								}
 
-								const int cz = MapClass::Instance.GetMovementZoneType(cand, MovementZone::Normal, false);
-
-								if (cz != landZone)
+								if (!taxiFlies && openNeighbors < 2)
 									continue;
 
-								const double d = cand.DistanceFrom(infCell);
+								const double sc = cand.DistanceFrom(infCell) - std::min(openNeighbors, 5) * 1.5;
 
-								if (d < bestPerimDist)
+								if (sc < bestPerimScore)
 								{
-									bestPerimDist = d;
+									bestPerimScore = sc;
 									bestPerim = cand;
 								}
 							}
