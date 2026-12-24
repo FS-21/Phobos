@@ -255,6 +255,11 @@ namespace NeuralAIv2
 			return pWep && pWep->Warhead && (pWep->Warhead->MindControl || pWep->Warhead->Psychedelic);
 		}
 
+		bool IsRealOffensiveWeaponV2(const WeaponTypeClass* pWep) noexcept
+		{
+			return pWep && pWep->Damage > 0 && !pWep->NeverUse && !pWep->Camera;
+		}
+
 		bool IsHealerInfantryV2(const InfantryTypeClass* pInf) noexcept
 		{
 			if (!pInf || pInf->Engineer)
@@ -269,7 +274,7 @@ namespace NeuralAIv2
 				if (!pWep)
 					continue;
 
-				if (pWep->Damage > 0)
+				if (IsRealOffensiveWeaponV2(pWep))
 					return false;
 
 				if (pWep->Damage < 0)
@@ -339,7 +344,7 @@ namespace NeuralAIv2
 
 			const auto* pW0 = pUnit->GetWeapon(0, false).WeaponType;
 			const auto* pW1 = pUnit->GetWeapon(1, false).WeaponType;
-			const bool hasWeapon = (pW0 && pW0->Damage > 0) || (pW1 && pW1->Damage > 0);
+			const bool hasWeapon = IsRealOffensiveWeaponV2(pW0) || IsRealOffensiveWeaponV2(pW1);
 			return !hasWeapon;
 		}
 
@@ -359,7 +364,7 @@ namespace NeuralAIv2
 			{
 				auto const* const pWep = pUnit->GetWeapon(i, false).WeaponType;
 
-				if (pWep && pWep->Damage > 0)
+				if (IsRealOffensiveWeaponV2(pWep))
 					return false;
 			}
 
@@ -1328,12 +1333,14 @@ namespace NeuralAIv2
 							&& pHouse->NumWarFactories == 0 && ownedHarvesters == 0);
 
 					// Power-Plant Overflow Hard Shield: block redundant pure power plants once surplus is ample (+350W),
-					// while preserving stepping-stone power plants during active ExpandOrFortifyZone base-crawling
+					// while preserving stepping-stone power plants during active base-crawling once core eco exists
 					if (!outPool.InBlackout && isPurePowerPlant && !isInProg)
 					{
-						const bool baseCrawlActive = CountActiveBuildDirectives(pHouse) > 0;
+						const bool baseCrawlActive = CountActiveBuildDirectives(pHouse) > 0
+							&& ownedRefineries >= 2 && pHouse->NumWarFactories >= 1;
+						const int crawlPwrCap = std::clamp(ownedRefineries + pHouse->NumWarFactories + 1, 4, 8);
 						const bool powerOverflow = baseCrawlActive
-							? (ownedPowerPlants >= 8 || netPower >= 900)
+							? (ownedPowerPlants >= crawlPwrCap || netPower >= 550)
 							: (ownedPowerPlants >= 1 && netPower >= 350);
 
 						if ((ownedRefineries == 0 && hasLegalRefinery && ownedPowerPlants >= 1 && netPower >= 50)
@@ -1430,8 +1437,8 @@ namespace NeuralAIv2
 							continue;
 					}
 
-					// Pre-WarFactory guard: cap Barracks at 1, Base Defenses at 2, and defer non-island Shipyards
-					// while first War Factory is legal but unbuilt.
+					// Pre-WarFactory guard: cap Barracks at 1, Base Defenses at 1, and defer passive tech/superweapons/non-island Shipyards
+					// while first War Factory is legal but unbuilt so opening cash reaches tank/harvester production quickly.
 					if (!isInProg && pHouse->NumWarFactories == 0 && hasLegalWarFactory)
 					{
 						if (cat == 0 && facCatCounts[0] >= 1)
@@ -1440,8 +1447,14 @@ namespace NeuralAIv2
 						if (cat == 2 && !mapNeedsWaterTransport)
 							continue;
 
-						if (IsBaseDefenseStructV2(pBld) && ownedBaseDefenses >= 2)
+						if (IsBaseDefenseStructV2(pBld) && ownedBaseDefenses >= 1)
 							continue;
+
+						if (!isRefineryBld && !isPurePowerPlant && !isCashBld && pBld->Factory == AbstractType::None
+							&& (IsPassiveTechBuildingV2(pBld) || IsUniqueUtilityBuildingV2(pBld) || pBld->HasSuperWeapon()))
+						{
+							continue;
+						}
 					}
 
 					// Shipyard Scaling (v1 parity + eco guard): never spam 12 shipyards on 3 refineries;
@@ -1473,11 +1486,12 @@ namespace NeuralAIv2
 						if (IsAAOnlyDefenseV2(pBld) && ownedAADefenses >= 2 && !enemyAirPresent)
 							continue;
 
-						const int earlyDefCap = ((ownedRefineries < 3 || pHouse->NumWarFactories < 2) && money < 6000)
+						const int extraOutposts = std::max(0, pHouse->ConYards.Count - 1);
+						const int defCeiling = ((ownedRefineries < 3 || pHouse->NumWarFactories < 2) && money < 6000)
 							? std::min(4, 2 + pHouse->NumWarFactories)
-							: 12;
+							: std::clamp(12 + extraOutposts * 4 + (money >= 15000 ? 4 : 0), 12, 24);
 						const int maxBaseDefs = std::clamp(
-							2 + pHouse->NumWarFactories * 2 + ownedRefineries, 2, earlyDefCap);
+							2 + pHouse->NumWarFactories * 2 + ownedRefineries + extraOutposts * 2, 2, defCeiling);
 
 						if (ownedBaseDefenses >= maxBaseDefs)
 							continue;
@@ -1563,11 +1577,12 @@ namespace NeuralAIv2
 					const bool zeroIncNoWait = !outPool.InBlackout && !hasActiveIncome && ownedRefineries == 0
 						&& ((hasLegalRefinery && money >= minRefCost)
 							|| (!hasLegalRefinery && !powerLegal.empty() && money >= minPowerCost));
+					const bool openingNoWait = !outPool.InBlackout && minAllCost <= money
+						&& (pHouse->NumBarracks == 0 || pHouse->NumWarFactories == 0) && money >= 2500;
 					const bool floatingCashNoWait = hasActiveIncome && !outPool.InBlackout
 						&& minAllCost <= money
-						&& (((pHouse->NumBarracks == 0 || pHouse->NumWarFactories == 0) && money >= 2500)
-							|| money >= 5000);
-					const bool noWait = zeroIncNoWait || floatingCashNoWait;
+						&& (money >= 5000 || ((ownedRefineries < 2 || pHouse->NumWarFactories < 2) && money >= 2500));
+					const bool noWait = zeroIncNoWait || openingNoWait || floatingCashNoWait;
 
 					if (noWait)
 						outPool.LayerAMask |= (1u << 0);
