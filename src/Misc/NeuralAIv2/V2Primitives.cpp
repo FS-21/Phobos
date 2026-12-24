@@ -3031,6 +3031,11 @@ namespace NeuralAIv2
 					&& NeuralAIv1Muscles::RequestCommanderStrikeTransport(pHouse, pFoot, landing, goalCell,
 						task.TaskId, task.TargetNodeId, task.Posture, task.FocusTargetUid))
 				{
+					const int32_t neededDur = std::min<int32_t>(9000, (Unsorted::CurrentFrame - task.CreatedFrame) + 3600);
+
+					if (neededDur > task.MaxDurationFrames)
+						task.MaxDurationFrames = neededDur;
+
 					SetUnitLeaseMode(pHouse, pFoot->UniqueID, V2LeaseMode::TransportOp, V2TaskPriority::TransportOp, landing);
 					return;
 				}
@@ -3043,6 +3048,11 @@ namespace NeuralAIv2
 					if (NeuralAIv1Muscles::RequestCommanderTransport(pHouse, pFoot, goalCell,
 						task.TaskId, task.TargetNodeId, task.Posture, task.FocusTargetUid))
 					{
+						const int32_t neededDur = std::min<int32_t>(9000, (Unsorted::CurrentFrame - task.CreatedFrame) + 3600);
+
+						if (neededDur > task.MaxDurationFrames)
+							task.MaxDurationFrames = neededDur;
+
 						SetUnitLeaseMode(pHouse, pFoot->UniqueID, V2LeaseMode::TransportOp, V2TaskPriority::TransportOp, goalCell);
 						return;
 					}
@@ -5549,7 +5559,8 @@ namespace NeuralAIv2
 			if (task.State == V2TaskState::Completed || task.State == V2TaskState::Aborted)
 				continue;
 
-			if (elapsed < 0 || elapsed >= task.MaxDurationFrames)
+			if (elapsed < 0 || (elapsed >= task.MaxDurationFrames
+				&& (inTransitCount == 0 || elapsed >= task.MaxDurationFrames + 3600)))
 			{
 				const bool timedSuccess = task.Primitive == V2PrimitiveId::DefendOrInterceptZone
 					|| task.Primitive == V2PrimitiveId::SuperweaponStrikeZone
@@ -5646,7 +5657,7 @@ namespace NeuralAIv2
 			}
 
 			if (task.Primitive == V2PrimitiveId::DefendOrInterceptZone && elapsed >= 300
-				&& task.TargetNodeId < graph.NodeCount)
+				&& inTransitCount == 0 && task.TargetNodeId < graph.NodeCount)
 			{
 				auto const& st = graph.NodeStats[task.TargetNodeId];
 
@@ -5682,7 +5693,8 @@ namespace NeuralAIv2
 				const int32_t emptyClearFrames = isHoldPosture ? 450 : 180;
 				const bool executingCleared = (task.State == V2TaskState::Executing
 					&& now - task.StateEnteredFrame >= emptyClearFrames);
-				const bool visibleEmptyStall = (elapsed >= 600 && task.TargetNodeId < graph.NodeCount
+				const bool visibleEmptyStall = (elapsed >= 600 && inTransitCount == 0
+					&& task.TargetNodeId < graph.NodeCount
 					&& graph.NodeStats[task.TargetNodeId].VisionStateQ10 >= 1024);
 
 				const bool idleCombatStall = !isHoldPosture && inTransitCount == 0
