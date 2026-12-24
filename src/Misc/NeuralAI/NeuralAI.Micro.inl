@@ -8955,7 +8955,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 		// Slot 79 (Surgical Enemy Power, Superweapon & Factory Snipe): When inside
 		// range of a critical enemy structure, prioritize the nearest one over walls/silos!
-		if (!useV2 && surgicalEnemyBldCount > 0 && isUnitIdle && pPrimaryWpn && pPrimaryWpn->Damage > 0 && SlotGateHeld(scores[79], 80, 79, pUnit->UniqueID))
+		if ((!useV2 || NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pUnit))
+			&& surgicalEnemyBldCount > 0 && isUnitIdle && pPrimaryWpn && pPrimaryWpn->Damage > 0 && SlotGateHeld(scores[79], 80, 79, pUnit->UniqueID))
 		{
 			const int maxSnipeDist = std::max(1280, static_cast<int>(pPrimaryWpn->Range) + 384);
 			BuildingClass* pNearestSurgical = nullptr;
@@ -8986,7 +8987,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 		// Slot 80 (Fast Flanker & Jumpjet Counter-Battery vs Enemy Artillery): a flanker has Speed=8 or more in
 		// the rules (IniSpeedOf).
-		if (!useV2 && pEnemyArtilleryUnit && isUnitIdle && pPrimaryWpn && pPrimaryWpn->Damage > 0
+		if ((!useV2 || NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pUnit))
+			&& pEnemyArtilleryUnit && isUnitIdle && pPrimaryWpn && pPrimaryWpn->Damage > 0
 			&& (IniSpeedOf(pType) >= 8 || pType->JumpJet) && SlotGateHeld(scores[80], 80, 80, pUnit->UniqueID)
 			&& pUnit->DistanceFrom(pEnemyArtilleryUnit) <= 4608)
 		{
@@ -8997,7 +8999,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 		// Slot 78 (High-Ground Cliff Advantage Positioning): Siege/long-range units
 		// step onto nearby higher-elevation cells (CellClass::Level) when idle!
-		if (!useV2 && isUnitIdle && pPrimaryWpn && pPrimaryWpn->Range >= (7 * 256) && !pType->Naval && SlotGateHeld(scores[78], 90, 78, pUnit->UniqueID)
+		if ((!useV2 || NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pUnit))
+			&& isUnitIdle && pPrimaryWpn && pPrimaryWpn->Range >= (7 * 256) && !pType->Naval && SlotGateHeld(scores[78], 90, 78, pUnit->UniqueID)
 			&& (IsAITickWindow(120, 20)))
 		{
 			if (auto const pCurC = pUnit->GetCell())
@@ -9339,7 +9342,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// through the walls (Phobos PenetratesGarrison) empty enemy garrisons in sight without
 		// demolishing the building, so our infantry can take it; up to 8 cells beyond their range
 		// while Expert 9 is in charge. Long-range siege vehicles go for garrisons and defenses.
-		if (!useV2 && enemyGarrisonCount > 0 && isUnitIdle && pPrimaryWpn && HasGarrisonPenetratingWeapon(pType))
+		if ((!useV2 || NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pUnit))
+			&& enemyGarrisonCount > 0 && isUnitIdle && pPrimaryWpn && HasGarrisonPenetratingWeapon(pType))
 		{
 			const int maxGarrDist = std::max(1536, static_cast<int>(pPrimaryWpn->Range)
 				+ (pExt->NeuralAI_ActiveExpert == 9 ? 8 : 2) * Unsorted::LeptonsPerCell);
@@ -9369,7 +9373,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			}
 		}
 
-		if (!useV2 && pPrioritySiegeBld && isUnitIdle && pPrimaryWpn && pPrimaryWpn->Range >= (7 * 256)
+		if ((!useV2 || NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pUnit))
+			&& pPrioritySiegeBld && isUnitIdle && pPrimaryWpn && pPrimaryWpn->Range >= (7 * 256)
 			&& pUnit->DistanceFrom(pPrioritySiegeBld) <= static_cast<int>(pPrimaryWpn->Range) + 512)
 		{
 			DispatchFootToTargetOrTransport(pUnit, pPrioritySiegeBld, Mission::Attack, true);
@@ -9382,7 +9387,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// cells) immediately intercepts enemy Engineers/tanks threatening it, or
 		// moves directly around the stolen ConYard/MCV as a protective human shield
 		// to draw enemy fire away while it escapes!
-		if (!useV2 && pStolenConYardOrMCV && pUnit != pStolenConYardOrMCV && !pType->Naval
+		if ((!useV2 || NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pUnit))
+			&& pStolenConYardOrMCV && pUnit != pStolenConYardOrMCV && !pType->Naval
 			&& pUnit->DistanceFrom(pStolenConYardOrMCV) <= 4096)
 		{
 			if (pThreatToStolenAsset && pPrimaryWpn && pPrimaryWpn->Damage > 0 && pUnit->Target != pThreatToStolenAsset)
@@ -9473,7 +9479,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		const bool isUnarmedSupportEscort
 			= (pPrimaryWpn == nullptr && !pType->Harvester && !pType->ResourceGatherer && pType->Passengers == 0
 				&& (pType->DeploysInto == nullptr || !IsTrueBaseStructureTarget(pType->DeploysInto)));
-		if (!useV2 && pLeadHeavyTank && pUnit != pLeadHeavyTank && isUnitIdle && !pType->Naval
+		if ((!useV2 || NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pUnit))
+			&& pLeadHeavyTank && pUnit != pLeadHeavyTank && isUnitIdle && !pType->Naval
 			&& (isUnarmedSupportEscort
 				|| (((pPrimaryWpn && pPrimaryWpn->Projectile && pPrimaryWpn->Projectile->AA) || pType->Sensors)
 					&& SlotGateHeld(scores[60], 120, 60, pUnit->UniqueID))
@@ -9524,7 +9531,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			&& (pType->CanDisguise || pType->PermaDisguise || pType->Cloakable) && pPrimaryWpn
 			&& pPrimaryWpn->Damage > 0;
 
-		if (!useV2 && isCamoAmbushTank && SlotGateHeld(scores[83], 60, 83, pUnit->UniqueID) && homeCoords != CellStruct::Empty)
+		if ((!useV2 || (isUnitIdle && NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pUnit)))
+			&& isCamoAmbushTank && SlotGateHeld(scores[83], 60, 83, pUnit->UniqueID) && homeCoords != CellStruct::Empty)
 		{
 			const CellStruct uc = pUnit->GetMapCoords();
 			auto const pUC = pUnit->GetCell();
@@ -9922,7 +9930,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 		// Slot 69 (Submarine Cloak Ambush & Anti-Submarine Destroyer Escort). While only enemy ships or
 		// submarines remain (NavalRemnantUntil) the hunt runs whatever the learned gate says.
-		if (!useV2 && pType->Naval && (SlotGateHeld(scores[69], 80, 69, pUnit->UniqueID) || GetMacroState(pHouse).NavalRemnantUntil > Unsorted::CurrentFrame
+		if ((!useV2 || NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pUnit))
+			&& pType->Naval && (SlotGateHeld(scores[69], 80, 69, pUnit->UniqueID) || GetMacroState(pHouse).NavalRemnantUntil > Unsorted::CurrentFrame
 			|| GetMacroState(pHouse).SubThreatUntil > Unsorted::CurrentFrame))
 		{
 			if (pType->Cloakable && pUnit->GetHealthPercentage() < 0.45 && homeCoords != CellStruct::Empty
@@ -9959,7 +9968,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			// With no enemy ship to go for, an idle warship (armed, or with sonar) outside a plan, a capital group or a
 			// naval sweep attack-moves to the fleet staging cell of its sea (fleetStagingCellFor) unless it is within
 			// NavalStagingKeepCells of it already.
-			else if (isUnitIdle
+			else if (!useV2 && isUnitIdle
 				&& (pType->Sensors || pType->Spawns || (pPrimaryWpn && pPrimaryWpn->Damage > 0)
 					|| (pType->GetWeapon(1) && pType->GetWeapon(1)->WeaponType && pType->GetWeapon(1)->WeaponType->Damage > 0))
 				&& !IsAmphibiousOrAirTransport(pType) && !IsWaitingAtNavalPassage(pUnit) && !IsPlanMember(pHouse, pUnit->UniqueID)
@@ -10475,7 +10484,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// cells) immediately gun down enemy Engineers trying to recapture our
 		// stolen ConYard, or form a human shield perimeter around the stolen
 		// ConYard/MCV to absorb enemy fire during extraction!
-		if (!useV2 && pStolenConYardOrMCV && !pInf->Type->Engineer && !IsSpyInfantryType(pInf->Type)
+		if ((!useV2 || NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pInf))
+			&& pStolenConYardOrMCV && !pInf->Type->Engineer && !IsSpyInfantryType(pInf->Type)
 			&& pInf->DistanceFrom(pStolenConYardOrMCV) <= 3584)
 		{
 			if (pThreatToStolenAsset && pInfWpn && pInfWpn->Damage > 0 && pInf->Target != pThreatToStolenAsset)
@@ -11942,9 +11952,13 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 		// Buildings worth holding (urban opportunity >= 150) are taken every tick from the start,
 		// whatever the expert (user: strategic positions decide matches); slot 23 sets the pace
-		// otherwise.
-		if (!useV2 && isIdle && (urbanExpert || UrbanOpportunity(pHouse) >= 150 || IsAITickWindow(90, garrisonWindow))
-			&& RunUrbanGarrison(pHouse, pInf, urbanExpert, garrisonRangeCells, DispatchFootToTargetOrTransport,
+		// otherwise. For v2, only unassigned/reflex-eligible idle occupiers enter garrisons.
+		const bool v2UrbanAllowed = useV2 && isIdle && NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pInf)
+			&& !IsInLandTaxi(pHouse, pInf->UniqueID) && !IsInTransportOp(pHouse, pInf->UniqueID)
+			&& (UrbanOpportunity(pHouse) >= 150 || IsAITickWindow(90, 20));
+
+		if (((!useV2 && isIdle && (urbanExpert || UrbanOpportunity(pHouse) >= 150 || IsAITickWindow(90, garrisonWindow))) || v2UrbanAllowed)
+			&& RunUrbanGarrison(pHouse, pInf, !useV2 && urbanExpert, useV2 ? 12 : garrisonRangeCells, DispatchFootToTargetOrTransport,
 				IsFootActivelyAttackingOrMovingToEnemy))
 		{
 			continue;
@@ -21177,6 +21191,19 @@ v2AfterWavesAndTransports:
 					WaitOnAirPad(pHouse, pAir);
 					continue;
 				}
+			}
+		}
+
+		if (useV2 && hasAirLoad && isAirIdle && isAirForceCraft
+			&& pAir->GetHealthPercentage() >= 0.4 && AircraftHitsAir(pAir->Type)
+			&& NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pAir))
+		{
+			if (TechnoClass* const pInterceptTarget = pickAirInterceptTarget(pAir))
+			{
+				OrderAircraftAttack(pAir, pInterceptTarget);
+				CountDecision(NeuralDecision::AirInterceptSortie, pHouse->ArrayIndex);
+				NoteAirTask(pHouse, pAir, NeuralAirTask::Intercept);
+				continue;
 			}
 		}
 
