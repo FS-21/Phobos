@@ -14,6 +14,7 @@
 #include <HouseClass.h>
 #include <InfantryClass.h>
 #include <InfantryTypeClass.h>
+#include <LocomotionClass.h>
 #include <MapClass.h>
 #include <SuperClass.h>
 #include <SuperWeaponTypeClass.h>
@@ -128,6 +129,11 @@ namespace NeuralAIv2
 			return pType && (pType->JumpJet || pType->ConsideredAircraft || pType->MovementZone == MovementZone::Fly);
 		}
 
+		inline bool IsTrueTeleporterTypeV2(const TechnoTypeClass* pType) noexcept
+		{
+			return pType && pType->Teleporter && pType->Locomotor == LocomotionClass::CLSIDs::Teleport;
+		}
+
 		inline bool IsSelfWaterCrosser(const TechnoTypeClass* pType) noexcept
 		{
 			if (!pType)
@@ -141,7 +147,7 @@ namespace NeuralAIv2
 				|| pType->SpeedType == SpeedType::Hover
 				|| pType->SpeedType == SpeedType::Winged
 				|| pType->JumpJet
-				|| pType->Teleporter;
+				|| IsTrueTeleporterTypeV2(pType);
 		}
 
 		inline bool IsDeployerVehicle(const FootClass* pFoot) noexcept
@@ -2749,7 +2755,7 @@ namespace NeuralAIv2
 				{
 					const int bldZone = BuildingGroundZoneV2(pSpyBld);
 
-					if (allowCrossWater && infZone > 1 && bldZone > 1 && infZone != bldZone)
+					if (allowCrossWater && !IsSelfWaterCrosser(pInfType) && infZone > 1 && bldZone > 1 && infZone != bldZone)
 					{
 						IssueMemberGroundOrTransportOrder(pHouse, task, pInf, pSpyBld->GetMapCoords(), true, false);
 						return true;
@@ -2774,7 +2780,7 @@ namespace NeuralAIv2
 				{
 					const int vehZone = MapClass::Instance.GetMovementZoneType(pStealVeh->GetMapCoords(), MovementZone::Normal, pStealVeh->OnBridge);
 
-					if (allowCrossWater && infZone > 1 && vehZone > 1 && infZone != vehZone)
+					if (allowCrossWater && !IsSelfWaterCrosser(pInfType) && infZone > 1 && vehZone > 1 && infZone != vehZone)
 					{
 						IssueMemberGroundOrTransportOrder(pHouse, task, pInf, pStealVeh->GetMapCoords(), true, false);
 						return true;
@@ -2834,7 +2840,7 @@ namespace NeuralAIv2
 
 					const int bldZone = BuildingGroundZoneV2(pCapBld);
 
-					if (allowCrossWater && infZone > 1 && bldZone > 1 && infZone != bldZone)
+					if (allowCrossWater && !IsSelfWaterCrosser(pInfType) && infZone > 1 && bldZone > 1 && infZone != bldZone)
 					{
 						if (NeuralAIv1Muscles::CanHouseCarryWithOwnedTransport(pHouse, pInfType, pInf->GetMapCoords(), pCapBld->GetMapCoords()))
 						{
@@ -2883,7 +2889,7 @@ namespace NeuralAIv2
 			{
 				const int bldZone = BuildingGroundZoneV2(pDefaultBld);
 
-				if (allowCrossWater && infZone > 1 && bldZone > 1 && infZone != bldZone)
+				if (allowCrossWater && !IsSelfWaterCrosser(pInfType) && infZone > 1 && bldZone > 1 && infZone != bldZone)
 				{
 					IssueMemberGroundOrTransportOrder(pHouse, task, pInf, pDefaultBld->GetMapCoords(), true, false);
 					return true;
@@ -4673,7 +4679,7 @@ namespace NeuralAIv2
 								? BuildingGroundZoneV2(pFallbackTarget)
 								: MapClass::Instance.GetMovementZoneType(fallbackGoal, MovementZone::Normal, false);
 
-							if (infZ > 1 && goalZ > 1 && infZ != goalZ)
+							if (!IsSelfWaterCrosser(pInf->Type) && infZ > 1 && goalZ > 1 && infZ != goalZ)
 							{
 								if (NeuralAIv1Muscles::CanHouseCarryWithOwnedTransport(pHouse, pInf->Type, pInf->GetMapCoords(), fallbackGoal)
 									&& NeuralAIv1Muscles::RequestCommanderTransport(pHouse, pInf, fallbackGoal,
@@ -5150,13 +5156,16 @@ namespace NeuralAIv2
 
 						if (needsSpecDispatch)
 						{
-							BuildingClass* pSpecTarget = FindSpecOpsBuildingInNode(pHouse, task.AnchorCell, task.Posture, &tickAssignedCapUids);
+							const uint8_t specPosture = (pInf->Type && pInf->Type->Engineer)
+								? static_cast<uint8_t>(V2Posture::Standard)
+								: task.Posture;
+							BuildingClass* pSpecTarget = FindSpecOpsBuildingInNode(pHouse, task.AnchorCell, specPosture, &tickAssignedCapUids);
 
 							if (!pSpecTarget && pInf->Type && pInf->Type->Engineer)
 								pSpecTarget = FindSpecOpsBuildingInNode(pHouse, pInf->GetMapCoords(), static_cast<uint8_t>(V2Posture::Standard), &tickAssignedCapUids);
 
 							if (!pSpecTarget)
-								pSpecTarget = FindSpecOpsBuildingInNode(pHouse, task.AnchorCell, task.Posture);
+								pSpecTarget = FindSpecOpsBuildingInNode(pHouse, task.AnchorCell, specPosture);
 
 							if (DispatchSpecOpsInfantryByCapability(pHouse, task, pInf, task.AnchorCell, pSpecTarget, true, &tickAssignedCapUids))
 								continue;
@@ -5480,13 +5489,16 @@ namespace NeuralAIv2
 
 					if (isSpecInf || task.Primitive == V2PrimitiveId::SpecOpsZone)
 					{
-						BuildingClass* pSpecTarget = FindSpecOpsBuildingInNode(pHouse, task.AnchorCell, task.Posture, &tickAssignedCapUids);
+						const uint8_t dropPosture = pCandInf->Type->Engineer
+							? static_cast<uint8_t>(V2Posture::Standard)
+							: task.Posture;
+						BuildingClass* pSpecTarget = FindSpecOpsBuildingInNode(pHouse, task.AnchorCell, dropPosture, &tickAssignedCapUids);
 
 						if (!pSpecTarget)
 							pSpecTarget = FindSpecOpsBuildingInNode(pHouse, infCell, static_cast<uint8_t>(V2Posture::Standard), &tickAssignedCapUids);
 
 						if (!pSpecTarget)
-							pSpecTarget = FindSpecOpsBuildingInNode(pHouse, task.AnchorCell, task.Posture);
+							pSpecTarget = FindSpecOpsBuildingInNode(pHouse, task.AnchorCell, dropPosture);
 
 						if (!DispatchSpecOpsInfantryByCapability(pHouse, task, pCandInf, task.AnchorCell, pSpecTarget, true, &tickAssignedCapUids))
 						{

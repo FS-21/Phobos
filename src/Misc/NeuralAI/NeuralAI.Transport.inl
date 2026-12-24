@@ -3,6 +3,14 @@
 
 namespace
 {
+	// Only units with the actual Teleport locomotor (e.g. Chrono Legionnaire / Chrono Miner)
+	// can teleport across terrain and water; mods often set Teleporter=yes on walking infantry
+	// (e.g. cyborgs) for chrono-effect immunity without changing their Walk locomotor.
+	bool IsTrueTeleporterType(const TechnoTypeClass* pType)
+	{
+		return pType && pType->Teleporter && pType->Locomotor == LocomotionClass::CLSIDs::Teleport;
+	}
+
 	// A unit that needs no transport over water or cliffs: amphibious, hovering, flying, burrowing,
 	// teleporting, or a ship.
 	bool CrossesWaterAlone(const TechnoTypeClass* pType)
@@ -13,8 +21,8 @@ namespace
 		return pType->MovementZone == MovementZone::Amphibious || pType->MovementZone == MovementZone::AmphibiousDestroyer
 			|| pType->MovementZone == MovementZone::AmphibiousCrusher || pType->MovementZone == MovementZone::Fly
 			|| pType->MovementZone == MovementZone::Subterrannean || pType->MovementZone == MovementZone::Water
-			|| pType->SpeedType == SpeedType::Hover || pType->SpeedType == SpeedType::Winged || pType->JumpJet || pType->Teleporter
-			|| pType->Naval;
+			|| pType->SpeedType == SpeedType::Hover || pType->SpeedType == SpeedType::Winged || pType->JumpJet
+			|| IsTrueTeleporterType(pType) || pType->Naval;
 	}
 
 	bool IsAmphibiousOrAirTransport(const TechnoTypeClass* pType)
