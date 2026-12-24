@@ -6456,13 +6456,14 @@ namespace NeuralAIv1Muscles
 
 		::UpdateRepairTrips(pHouse);
 		::UpdatePassengerFill(pHouse);
-		// Enable verified pure unit-level combat/survival micro reflexes (respecting V2LeaseMode)
-		// while keeping all macro/strategic slots (0..57, 69, 75, 78..83) at 0 so the v2 neural policy owns strategy.
+		// Enable verified unit-level combat/survival micro reflexes (respecting V2LeaseMode via MayApplyLocalCombatReflex)
+		// while keeping macro/strategic slots (0..56, 75, 81) at 0 so the v2 neural policy owns strategy.
 		std::array<int16_t, NeuralAI::OutputVectorSize> v2MicroScores {};
 		constexpr int16_t V2MicroReflexScore = 160;
 		constexpr size_t V2SafeMicroSlots[] = {
-			58u, 59u, 60u, 61u, 62u, 63u, 64u, 65u, 66u,
-			67u, 68u, 70u, 71u, 72u, 73u, 74u, 76u, 77u
+			57u, 58u, 59u, 60u, 61u, 62u, 63u, 64u, 65u, 66u,
+			67u, 68u, 69u, 70u, 71u, 72u, 73u, 74u, 76u, 77u,
+			78u, 79u, 80u, 82u, 83u
 		};
 
 		for (const size_t slotIdx : V2SafeMicroSlots)
@@ -6486,37 +6487,139 @@ namespace NeuralAIv1Muscles
 		if (Unsorted::CurrentFrame > 1800
 			&& (Unsorted::CurrentFrame + pHouse->ArrayIndex * 17) % 150 == 0)
 		{
+			const int now = Unsorted::CurrentFrame;
+			auto& macro = ::GetMacroState(pHouse);
 			static const std::vector<DWORD> emptyRelaxed {};
 			::RecycleObsoleteRefineries(pHouse, false, emptyRelaxed);
 
-			if (pHouse->ConYards.Count > 0 && pHouse->Available_Money() < 1000)
+			std::vector<BuildingClass*> refineries;
+			std::vector<UnitClass*> harvesters;
+			int ownedRefs = 0;
+			int ownedEcoUnits = 0;
+			int cashBuildings = 0;
+			int refsDepleted = 0;
+
+			for (auto const pBld : pHouse->Buildings)
 			{
-				int ownedRefs = 0;
-				int ownedEcoUnits = 0;
-
-				for (auto const pBld : pHouse->Buildings)
+				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type
+					|| pBld->CurrentMission == Mission::Selling || pBld->QueuedMission == Mission::Selling)
 				{
-					if (pBld && pBld->IsAlive && !pBld->InLimbo && pBld->Type)
-					{
-						if (pBld->Type->Refinery || pBld->Type->ResourceDestination)
-							ownedRefs++;
+					continue;
+				}
 
-						if (pBld->Type->ResourceGatherer || pBld->Type->Enslaves != nullptr)
-							ownedEcoUnits++;
+				if (pBld->Type->ProduceCashAmount > 0)
+					cashBuildings++;
+
+				if (pBld->Type->ResourceGatherer || pBld->Type->Enslaves != nullptr)
+					ownedEcoUnits++;
+
+				if (pBld->Type->Refinery || pBld->Type->ResourceDestination)
+				{
+					ownedRefs++;
+
+					if (!pBld->Type->ResourceGatherer)
+					{
+						refineries.push_back(pBld);
+
+						if (::IsRefineryExhausted(pBld, CellStruct::Empty, false))
+							refsDepleted++;
+					}
+				}
+			}
+
+			for (auto const pUnit : UnitClass::Array)
+			{
+				if (pUnit && pUnit->Owner == pHouse && pUnit->IsAlive && !pUnit->InLimbo && pUnit->Type
+					&& (pUnit->Type->Harvester || pUnit->Type->ResourceGatherer || pUnit->Type->Weeder
+						|| pUnit->Type->Enslaves != nullptr))
+				{
+					ownedEcoUnits++;
+					harvesters.push_back(pUnit);
+				}
+			}
+
+			// Harvester survival retreat under fire (v1 parity): pull damaged harvesters back to a safe refinery.
+			{
+				std::unordered_map<DWORD, int> keptRetreats;
+
+				for (auto const pHarv : harvesters)
+				{
+					if (!pHarv->Type->Harvester || pHarv->Type->DeploysInto || pHarv->IsInAir()
+						|| pHarv->Type->Teleporter)
+					{
+						continue;
+					}
+
+					const CellStruct hc = pHarv->GetMapCoords();
+
+					if (::VisibleEnemyThreatNear(pHouse, hc, 7) <= 0)
+						continue;
+
+					auto const lastIt = macro.HarvesterRetreatFrames.find(pHarv->UniqueID);
+					const bool recentOrder = lastIt != macro.HarvesterRetreatFrames.end() && now - lastIt->second < 600;
+
+					if (recentOrder)
+						keptRetreats.emplace(pHarv->UniqueID, lastIt->second);
+
+					if (recentOrder || pHarv->GetHealthPercentage() >= 0.90
+						|| pHarv->CurrentMission == Mission::Enter || pHarv->CurrentMission == Mission::Unload
+						|| pHarv->QueuedMission == Mission::Enter || pHarv->HasAnyLink())
+					{
+						continue;
+					}
+
+					const int harvZone = ::ObjectZone(pHarv, pHarv->Type->MovementZone);
+					BuildingClass* pSafeRef = nullptr;
+					int bestCost = INT_MAX;
+
+					for (auto const pRef : refineries)
+					{
+						if (!pRef->Type->Refinery || !::IsBuildingEnterableFromZone(pRef, harvZone))
+							continue;
+
+						const int dist = static_cast<int>(pRef->GetMapCoords().DistanceFrom(hc));
+
+						if (dist < 6 || dist > 60 || ::VisibleEnemyThreatNear(pHouse, pRef->GetMapCoords(), 8) > 0)
+							continue;
+
+						const int cost = dist + ::RouteHeatAlong(pHouse, hc, pRef->GetMapCoords()) / 40;
+
+						if (cost < bestCost)
+						{
+							bestCost = cost;
+							pSafeRef = pRef;
+						}
+					}
+
+					if (pSafeRef)
+					{
+						::OrderFootToEnter(pHarv, pSafeRef);
+						keptRetreats[pHarv->UniqueID] = now;
+						::CountDecision(::NeuralDecision::HarvesterRetreat, pHouse->ArrayIndex);
 					}
 				}
 
-				for (auto const pUnit : UnitClass::Array)
-				{
-					if (pUnit && pUnit->Owner == pHouse && pUnit->IsAlive && !pUnit->InLimbo && pUnit->Type
-						&& (pUnit->Type->Harvester || pUnit->Type->ResourceGatherer || pUnit->Type->Weeder
-							|| pUnit->Type->Enslaves != nullptr))
-					{
-						ownedEcoUnits++;
-					}
-				}
+				macro.HarvesterRetreatFrames = std::move(keptRetreats);
+			}
 
-				::RaiseEmergencyMoneyForRefinery(pHouse, ownedRefs, ownedEcoUnits, pHouse->Available_Money());
+			const int money = pHouse->Available_Money();
+
+			if (pHouse->ConYards.Count > 0 && money < 1000)
+				::RaiseEmergencyMoneyForRefinery(pHouse, ownedRefs, ownedEcoUnits, money);
+
+			// Dry economy sale (v1 parity): when ore fields are depleted and no harvest income arrived for 3600f,
+			// sell one redundant non-essential building every 300f to keep funding the army.
+			const bool fieldsDepleted = !refineries.empty()
+				&& refsDepleted * 2 >= static_cast<int>(refineries.size());
+			const bool dryEconomy = ownedEcoUnits > 0 && ownedRefs > 0 && cashBuildings == 0 && money < 1500
+				&& now > 9000 && fieldsDepleted
+				&& (macro.LastHarvestIncomeFrame < 0 || now - macro.LastHarvestIncomeFrame > 3600);
+			macro.DryEconomyActive = dryEconomy;
+
+			if (dryEconomy && now - macro.LastDrySaleFrame >= 300)
+			{
+				if (::SellForDryEconomy(pHouse))
+					macro.LastDrySaleFrame = now;
 			}
 		}
 
@@ -6872,6 +6975,43 @@ namespace NeuralAIv1Muscles
 	{
 		const ::NeuralOrderPriorityScope orderPriority { ::NeuralOrderPriority::Operation };
 		return ::OrderWallBreach(pFoot, wallCell);
+	}
+
+	bool TryBreachWallAroundBuildingForV2(HouseClass* pHouse, const BuildingClass* pTarget, CellStruct& outWallCell) noexcept
+	{
+		outWallCell = CellStruct::Empty;
+
+		if (!pHouse || !pTarget || !pTarget->IsAlive || pTarget->InLimbo)
+			return false;
+
+		CellStruct wall = CellStruct::Empty;
+		CellStruct approach = CellStruct::Empty;
+		int zone = -1;
+		const int wallState = ::GetEnemyWallForPlan(pHouse, pTarget, wall, approach, zone, true);
+
+		if (wallState != 1 || wall == CellStruct::Empty)
+			return false;
+
+		outWallCell = wall;
+		std::vector<FootClass*> breakers;
+		::CollectWallBreakersForPlan(pHouse, wall, zone, 4, breakers);
+		int ordered = 0;
+
+		for (auto const pBreaker : breakers)
+		{
+			if (!pBreaker || !NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pBreaker))
+				continue;
+
+			const ::NeuralOrderPriorityScope orderPriority { ::NeuralOrderPriority::Operation };
+
+			if (::OrderWallBreach(pBreaker, wall))
+			{
+				if (++ordered >= 2)
+					break;
+			}
+		}
+
+		return ordered > 0;
 	}
 
 	bool AdvanceSpyInfiltration(HouseClass* pHouse, InfantryClass* pSpy, BuildingClass* pTarget) noexcept

@@ -2768,6 +2768,8 @@ namespace NeuralAIv2
 						return true;
 					}
 
+					CellStruct spyWallCell = CellStruct::Empty;
+					NeuralAIv1Muscles::TryBreachWallAroundBuildingForV2(pHouse, pSpyBld, spyWallCell);
 					NeuralAIv1Muscles::AdvanceSpyInfiltration(pHouse, pInf, pSpyBld);
 					return true;
 				}
@@ -2863,9 +2865,10 @@ namespace NeuralAIv2
 					}
 
 					// Same landmass: prefer direct door-to-door LandTaxi when far (>= 12 cells), otherwise
-					// walk straight in via OrderFootToEnter. Never open a beach-staging StrikeTransport op
-					// on the same landmass, as shoreline landings can be further from inland tech buildings
-					// than the Engineer already is and cause infinite re-boarding loops.
+					// walk straight in via OrderFootToEnter. Breach enclosing walls if present so Engineers reach walled landmarks.
+					CellStruct capWallCell = CellStruct::Empty;
+					NeuralAIv1Muscles::TryBreachWallAroundBuildingForV2(pHouse, pCapBld, capWallCell);
+
 					if (infZone > 1 && infZone == bldZone
 						&& ManhattanDist(pInf->GetMapCoords(), pCapBld->GetMapCoords()) >= 12)
 					{
@@ -6009,6 +6012,7 @@ namespace NeuralAIv2
 			}
 
 			const CellStruct here = pInf->GetMapCoords();
+			const int engZone = MapClass::Instance.GetMovementZoneType(here, MovementZone::Normal, pInf->OnBridge);
 			BuildingClass* pNearCap = FindSpecOpsBuildingInNode(pHouse, here, static_cast<uint8_t>(V2Posture::Standard), &sweepClaimedCapUids);
 
 			if (!pNearCap)
@@ -6016,12 +6020,14 @@ namespace NeuralAIv2
 
 			if (pNearCap)
 			{
-				const int engZone = MapClass::Instance.GetMovementZoneType(here, MovementZone::Normal, pInf->OnBridge);
 				const int capZone = BuildingGroundZoneV2(pNearCap);
 
 				if (ManhattanDist(here, pNearCap->GetMapCoords()) <= 18
 					&& (engZone <= 1 || capZone <= 1 || engZone == capZone))
 				{
+					CellStruct nearWall = CellStruct::Empty;
+					NeuralAIv1Muscles::TryBreachWallAroundBuildingForV2(pHouse, pNearCap, nearWall);
+
 					if (NeuralAIv1Muscles::OrderFootToEnter(pInf, pNearCap))
 					{
 						if (std::find(sweepClaimedCapUids.begin(), sweepClaimedCapUids.end(), pNearCap->UniqueID) == sweepClaimedCapUids.end())
@@ -6032,12 +6038,81 @@ namespace NeuralAIv2
 				}
 			}
 
+			// Idle unassigned Engineer neutral-tech sweep (v1 parity for S07 & FULL oil derricks):
+			// if an Engineer has NO active V2 task lease and is idling in Guard/Area_Guard, dispatch
+			// it (via LandTaxi if >= 12 cells) to the nearest unclaimed neutral Capturable tech landmark
+			// on the same landmass instead of letting it sit idle while waiting for a SpecOps roll.
+			const auto* const pEngLease = FindUnitLease(*pState, pInf->UniqueID);
+			const bool hasActiveTaskLease = pEngLease && pEngLease->TaskId != 0u;
+			const bool isIdleEngineer = pInf->CurrentMission == Mission::Guard
+				|| pInf->CurrentMission == Mission::Area_Guard;
+
+			if (!hasActiveTaskLease && isIdleEngineer)
+			{
+				BuildingClass* pBestNeutralTech = nullptr;
+				int bestDist = INT32_MAX;
+				DWORD bestUid = UINT32_MAX;
+
+				for (auto const pBld : BuildingClass::Array)
+				{
+					if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Type->Capturable
+						|| pBld->Type->InvisibleInGame || pBld->Type->CanBeOccupied || pBld->Type->ConstructionYard)
+					{
+						continue;
+					}
+
+					if (pBld->Owner && !pBld->Owner->IsNeutral())
+						continue;
+
+					const bool isTechLandmark = (pBld->Type->ProduceCashAmount > 0
+						|| pBld->Type->Hospital
+						|| pBld->Type->Armory
+						|| pBld->Type->TechLevel < 0);
+
+					if (!isTechLandmark)
+						continue;
+
+					if (std::find(sweepClaimedCapUids.begin(), sweepClaimedCapUids.end(), pBld->UniqueID) != sweepClaimedCapUids.end())
+						continue;
+
+					const int capZone = BuildingGroundZoneV2(pBld);
+
+					if (engZone > 1 && capZone > 1 && engZone != capZone)
+						continue;
+
+					const int dist = ManhattanDist(here, pBld->GetMapCoords());
+
+					if (dist < bestDist || (dist == bestDist && pBld->UniqueID < bestUid))
+					{
+						bestDist = dist;
+						bestUid = pBld->UniqueID;
+						pBestNeutralTech = pBld;
+					}
+				}
+
+				if (pBestNeutralTech)
+				{
+					const CellStruct techCell = pBestNeutralTech->GetMapCoords();
+					CellStruct techWall = CellStruct::Empty;
+					NeuralAIv1Muscles::TryBreachWallAroundBuildingForV2(pHouse, pBestNeutralTech, techWall);
+
+					const bool dispatched = (engZone > 1 && bestDist >= 12
+						&& NeuralAIv1Muscles::TryBookCommanderLandTaxi(pHouse, pInf, techCell, engZone, true))
+						|| NeuralAIv1Muscles::OrderFootToEnter(pInf, pBestNeutralTech);
+
+					if (dispatched)
+					{
+						sweepClaimedCapUids.push_back(pBestNeutralTech->UniqueID);
+						continue;
+					}
+				}
+			}
+
 			int bridgeSpan = -1;
 
 			if (BuildingClass* const pBridgeHut = NeuralAIv1Muscles::PickBridgeRepairHut(pHouse, bridgeSpan))
 			{
 				const CellStruct hutCell = pBridgeHut->GetMapCoords();
-				const int engZone = MapClass::Instance.GetMovementZoneType(here, MovementZone::Normal, pInf->OnBridge);
 				const int hutZone = MapClass::Instance.GetMovementZoneType(hutCell, MovementZone::Normal, false);
 
 				if (engZone <= 1 || hutZone <= 1 || engZone == hutZone)
