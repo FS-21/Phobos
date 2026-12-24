@@ -6072,10 +6072,11 @@ namespace NeuralAIv2
 				}
 			}
 
-			// Idle unassigned Engineer neutral-tech sweep (v1 parity for S07 & FULL oil derricks):
+			// Idle unassigned Engineer capture & enemy-tech recapture sweep (v1 parity for S07 & FULL):
 			// if an Engineer has NO active V2 task lease and is idling in Guard/Area_Guard, dispatch
-			// it (via LandTaxi if >= 12 cells) to the nearest unclaimed neutral Capturable tech landmark
-			// on the same landmass instead of letting it sit idle while waiting for a SpecOps roll.
+			// it (via LandTaxi on land if >= 12 cells, or transport op across water) to the best
+			// unclaimed neutral tech landmark (tier 0) or known enemy-captured tech landmark /
+			// undefended strategic building (tier 1, fog-fair & truce-safe).
 			const auto* const pEngLease = FindUnitLease(*pState, pInf->UniqueID);
 			const bool hasActiveTaskLease = pEngLease && pEngLease->TaskId != 0u;
 			const bool isIdleEngineer = pInf->CurrentMission == Mission::Guard
@@ -6083,60 +6084,175 @@ namespace NeuralAIv2
 
 			if (!hasActiveTaskLease && isIdleEngineer)
 			{
-				BuildingClass* pBestNeutralTech = nullptr;
+				auto countVisibleHostileDefendersNear = [&](CellStruct center, int radius) -> int
+				{
+					int threat = 0;
+
+					for (auto const pUnit : UnitClass::Array)
+					{
+						if (!pUnit || !pUnit->IsAlive || pUnit->InLimbo || !pUnit->Type || !pUnit->Owner
+							|| !IsHostileHouse(pHouse, pUnit->Owner))
+						{
+							continue;
+						}
+
+						if (pUnit->Type->Harvester || pUnit->Type->ResourceGatherer || pUnit->Type->DeploysInto)
+							continue;
+
+						if (ManhattanDist(pUnit->GetMapCoords(), center) <= radius
+							&& IsCellInSightOfV2(pHouse, pUnit->GetMapCoords()))
+						{
+							threat++;
+						}
+					}
+
+					for (auto const pEnemyInf : InfantryClass::Array)
+					{
+						if (!pEnemyInf || !pEnemyInf->IsAlive || pEnemyInf->InLimbo || !pEnemyInf->Type
+							|| !pEnemyInf->Owner || !IsHostileHouse(pHouse, pEnemyInf->Owner)
+							|| pEnemyInf->Type->Engineer)
+						{
+							continue;
+						}
+
+						if (ManhattanDist(pEnemyInf->GetMapCoords(), center) <= radius
+							&& IsCellInSightOfV2(pHouse, pEnemyInf->GetMapCoords()))
+						{
+							threat++;
+						}
+					}
+
+					for (auto const pDef : BuildingClass::Array)
+					{
+						if (!pDef || !pDef->IsAlive || pDef->InLimbo || !pDef->Type || !pDef->Owner
+							|| !IsHostileHouse(pHouse, pDef->Owner) || !pDef->Type->IsBaseDefense)
+						{
+							continue;
+						}
+
+						if (ManhattanDist(pDef->GetMapCoords(), center) <= radius
+							&& IsEnemyBuildingKnownToV2(pHouse, pDef))
+						{
+							threat += 2;
+						}
+					}
+
+					return threat;
+				};
+
+				BuildingClass* pBestCapTarget = nullptr;
+				int bestTier = INT32_MAX;
 				int bestDist = INT32_MAX;
 				DWORD bestUid = UINT32_MAX;
+				bool bestCrossIsland = false;
 
 				for (auto const pBld : BuildingClass::Array)
 				{
 					if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Type->Capturable
-						|| pBld->Type->InvisibleInGame || pBld->Type->CanBeOccupied || pBld->Type->ConstructionYard)
+						|| pBld->Type->InvisibleInGame || pBld->Type->CanBeOccupied)
 					{
 						continue;
 					}
 
-					if (pBld->Owner && !pBld->Owner->IsNeutral())
+					const bool isNeutral = !pBld->Owner || pBld->Owner->IsNeutral();
+					const bool isHostile = !isNeutral && IsHostileHouse(pHouse, pBld->Owner);
+
+					if (!isNeutral && !isHostile)
 						continue;
 
-					const bool isTechLandmark = (pBld->Type->ProduceCashAmount > 0
-						|| pBld->Type->Hospital
-						|| pBld->Type->Armory
-						|| pBld->Type->TechLevel < 0);
+					if (isHostile)
+					{
+						if (NeuralAIv1Muscles::IsTacitTrucePartnerForV2(pHouse, pBld->Owner))
+							continue;
 
-					if (!isTechLandmark)
+						if (!IsEnemyBuildingKnownToV2(pHouse, pBld))
+							continue;
+					}
+
+					const bool isTechLandmark = !pBld->Type->ConstructionYard
+						&& (pBld->Type->ProduceCashAmount > 0
+							|| pBld->Type->Hospital
+							|| pBld->Type->Armory
+							|| pBld->Type->TechLevel < 0);
+					const bool isStrategicAsset = pBld->Type->ConstructionYard
+						|| pBld->Type->Refinery
+						|| pBld->Type->ResourceDestination
+						|| pBld->Type->Factory != AbstractType::None
+						|| pBld->Type->TechLevel >= 6;
+
+					if (isNeutral && !isTechLandmark)
+						continue;
+
+					if (isHostile && !isTechLandmark && !isStrategicAsset)
 						continue;
 
 					if (std::find(sweepClaimedCapUids.begin(), sweepClaimedCapUids.end(), pBld->UniqueID) != sweepClaimedCapUids.end())
 						continue;
 
+					const CellStruct capCell = pBld->GetMapCoords();
+					const int dist = ManhattanDist(here, capCell);
 					const int capZone = BuildingGroundZoneV2(pBld);
+					const bool crossIsland = engZone > 1 && capZone > 1 && engZone != capZone;
 
-					if (engZone > 1 && capZone > 1 && engZone != capZone)
-						continue;
-
-					const int dist = ManhattanDist(here, pBld->GetMapCoords());
-
-					if (dist < bestDist || (dist == bestDist && pBld->UniqueID < bestUid))
+					if (crossIsland)
 					{
+						if (!isTechLandmark
+							|| !NeuralAIv1Muscles::CanHouseCarryWithOwnedTransport(pHouse, pInf->Type, here, capCell))
+						{
+							continue;
+						}
+					}
+
+					if (isHostile)
+					{
+						if (!isTechLandmark && dist > 32)
+							continue;
+
+						const int danger = countVisibleHostileDefendersNear(capCell, 8);
+						const int maxDanger = isTechLandmark ? (crossIsland ? 1 : 2) : 0;
+
+						if (danger > maxDanger)
+							continue;
+					}
+
+					// Priority tiers: 0 = same-land neutral tech, 1 = same-land enemy tech/strategic theft,
+					// 2 = cross-island neutral tech, 3 = cross-island enemy tech recapture.
+					const int tier = (crossIsland ? 2 : 0) + (isNeutral ? 0 : 1);
+
+					if (tier < bestTier
+						|| (tier == bestTier && (dist < bestDist || (dist == bestDist && pBld->UniqueID < bestUid))))
+					{
+						bestTier = tier;
 						bestDist = dist;
 						bestUid = pBld->UniqueID;
-						pBestNeutralTech = pBld;
+						pBestCapTarget = pBld;
+						bestCrossIsland = crossIsland;
 					}
 				}
 
-				if (pBestNeutralTech)
+				if (pBestCapTarget)
 				{
-					const CellStruct techCell = pBestNeutralTech->GetMapCoords();
+					const CellStruct techCell = pBestCapTarget->GetMapCoords();
 					CellStruct techWall = CellStruct::Empty;
-					NeuralAIv1Muscles::TryBreachWallAroundBuildingForV2(pHouse, pBestNeutralTech, techWall);
+					NeuralAIv1Muscles::TryBreachWallAroundBuildingForV2(pHouse, pBestCapTarget, techWall);
 
-					const bool dispatched = (engZone > 1 && bestDist >= 12
-						&& NeuralAIv1Muscles::TryBookCommanderLandTaxi(pHouse, pInf, techCell, engZone, true))
-						|| NeuralAIv1Muscles::OrderFootToEnter(pInf, pBestNeutralTech);
+					bool dispatched = false;
+
+					if (bestCrossIsland)
+					{
+						dispatched = NeuralAIv1Muscles::RequestCommanderTransport(pHouse, pInf, techCell,
+							0u, 255u, static_cast<uint8_t>(V2Posture::Standard), pBestCapTarget->UniqueID);
+					}
+					else
+					{
+						dispatched = (engZone > 1 && bestDist >= 12
+							&& NeuralAIv1Muscles::TryBookCommanderLandTaxi(pHouse, pInf, techCell, engZone, true))
+							|| NeuralAIv1Muscles::OrderFootToEnter(pInf, pBestCapTarget);
+					}
 
 					if (dispatched)
 					{
-						sweepClaimedCapUids.push_back(pBestNeutralTech->UniqueID);
+						sweepClaimedCapUids.push_back(pBestCapTarget->UniqueID);
 						continue;
 					}
 				}

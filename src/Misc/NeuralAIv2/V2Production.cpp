@@ -113,6 +113,22 @@ namespace NeuralAIv2
 			return hasAA && !hasAG;
 		}
 
+		bool CanDefenseShootAirV2(const BuildingTypeClass* pBld) noexcept
+		{
+			if (!pBld || (!pBld->IsBaseDefense && pBld->BuildCat != BuildCat::Combat))
+				return false;
+
+			for (int i = 0; i < 2; ++i)
+			{
+				auto const* const pWep = pBld->GetWeapon(i, false).WeaponType;
+
+				if (pWep && pWep->Damage > 0 && pWep->Projectile && pWep->Projectile->AA)
+					return true;
+			}
+
+			return false;
+		}
+
 		bool IsBaseDefenseStructV2(const BuildingTypeClass* pBld) noexcept
 		{
 			if (!pBld)
@@ -763,7 +779,9 @@ namespace NeuralAIv2
 		int ownedCashProduces = 0;
 		int ownedPowerPlants = 0;
 		int ownedBaseDefenses = 0;
+		int ownedGroundDefenses = 0;
 		int ownedAADefenses = 0;
+		int ownedAntiAirCapableDefs = 0;
 		int ownedBunkers = 0;
 		int ownedAirpads = 0;
 		int ownedHarvesters = 0;
@@ -819,6 +837,11 @@ namespace NeuralAIv2
 
 				if (IsAAOnlyDefenseV2(pBld->Type))
 					ownedAADefenses++;
+				else
+					ownedGroundDefenses++;
+
+				if (CanDefenseShootAirV2(pBld->Type))
+					ownedAntiAirCapableDefs++;
 			}
 
 			if (IsCombatBunkerStructV2(pBld->Type))
@@ -835,6 +858,8 @@ namespace NeuralAIv2
 
 		// Fog-fair enemy air presence and water-crossing topology checks
 		bool enemyAirPresent = graph.Intel.EnemyAirThreatVal > 0 || graph.Intel.AirCombatActive != 0u;
+		int knownEnemyAirVal = std::max<int>(0, graph.Intel.EnemyAirThreatVal);
+		int knownEnemyAirBases = 0;
 		bool mapNeedsWaterTransport = pHouse->NumShipyards > 0;
 		bool mapHasUsefulWater = pHouse->NumShipyards > 0;
 		const uint8_t graphNodes = std::min<uint8_t>(graph.NodeCount, MAX_SPATIAL_NODES);
@@ -846,7 +871,10 @@ namespace NeuralAIv2
 		for (uint8_t ni = 0u; ni < graphNodes; ++ni)
 		{
 			if (graph.NodeStats[ni].EnemyAirVal > 0)
+			{
 				enemyAirPresent = true;
+				knownEnemyAirVal += graph.NodeStats[ni].EnemyAirVal;
+			}
 
 			if (graph.NodeMeta[ni].WaterZone > 0)
 				mapHasUsefulWater = true;
@@ -855,24 +883,21 @@ namespace NeuralAIv2
 				mapNeedsWaterTransport = true;
 		}
 
-		if (!enemyAirPresent)
+		for (auto const pBld : BuildingClass::Array)
 		{
-			for (auto const pBld : BuildingClass::Array)
+			if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Owner
+				|| pBld->Owner == pHouse || pBld->Owner->IsNeutral() || pHouse->IsAlliedWith(pBld->Owner))
 			{
-				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Owner
-					|| pBld->Owner == pHouse || pBld->Owner->IsNeutral() || pHouse->IsAlliedWith(pBld->Owner))
-				{
-					continue;
-				}
+				continue;
+			}
 
-				if (pBld->Type->Factory != AbstractType::AircraftType && !pBld->Type->Helipad)
-					continue;
+			if (pBld->Type->Factory != AbstractType::AircraftType && !pBld->Type->Helipad)
+				continue;
 
-				if (IsEnemyBuildingKnownToV2(pHouse, pBld))
-				{
-					enemyAirPresent = true;
-					break;
-				}
+			if (IsEnemyBuildingKnownToV2(pHouse, pBld))
+			{
+				enemyAirPresent = true;
+				knownEnemyAirBases++;
 			}
 		}
 
@@ -1447,8 +1472,14 @@ namespace NeuralAIv2
 						if (cat == 2 && !mapNeedsWaterTransport)
 							continue;
 
-						if (IsBaseDefenseStructV2(pBld) && ownedBaseDefenses >= 1)
-							continue;
+						if (IsBaseDefenseStructV2(pBld))
+						{
+							const bool allowEarlyAirRushAA = enemyAirPresent && CanDefenseShootAirV2(pBld)
+								&& ownedAntiAirCapableDefs < 2;
+
+							if (!allowEarlyAirRushAA && ownedGroundDefenses >= 1)
+								continue;
+						}
 
 						if (!isRefineryBld && !isPurePowerPlant && !isCashBld && pBld->Factory == AbstractType::None
 							&& (IsPassiveTechBuildingV2(pBld) || IsUniqueUtilityBuildingV2(pBld) || pBld->HasSuperWeapon()))
@@ -1476,25 +1507,57 @@ namespace NeuralAIv2
 							continue;
 					}
 
-					// Base Defense and AA-Only Turret Shield: tie defense cap to factories/refineries so early/mid-game
-					// cash builds War Factories & Tank Mass instead of 10-35 static turrets on 1 factory.
+					// Base Defense and AA Turret Shield (v1 parity): separate Ground and AA caps so outposts,
+					// base-turtling directives, and heavy air-swarm counters (8+ enemy aircraft) are never
+					// starved by a single cramped global turret ceiling, while keeping early-opening macro sharp.
 					if (!isInProg && IsBaseDefenseStructV2(pBld))
 					{
-						if (pHouse->NumBarracks == 0 && pHouse->NumWarFactories == 0 && ownedBaseDefenses >= 1)
-							continue;
-
-						if (IsAAOnlyDefenseV2(pBld) && ownedAADefenses >= 2 && !enemyAirPresent)
-							continue;
-
+						const bool isAAOnly = IsAAOnlyDefenseV2(pBld);
+						const bool canShootAir = CanDefenseShootAirV2(pBld);
 						const int extraOutposts = std::max(0, pHouse->ConYards.Count - 1);
-						const int defCeiling = ((ownedRefineries < 3 || pHouse->NumWarFactories < 2) && money < 6000)
-							? std::min(4, 2 + pHouse->NumWarFactories)
-							: std::clamp(12 + extraOutposts * 4 + (money >= 15000 ? 4 : 0), 12, 24);
-						const int maxBaseDefs = std::clamp(
-							2 + pHouse->NumWarFactories * 2 + ownedRefineries + extraOutposts * 2, 2, defCeiling);
+						const int airThreatGuns = std::max(knownEnemyAirBases * 2, (knownEnemyAirVal + 799) / 800);
+						const int wantedAA = enemyAirPresent
+							? std::max(4 + ownedRefineries / 2 + extraOutposts * 2,
+								4 + airThreatGuns + (graph.Intel.AirCombatActive ? 4 : 0))
+							: std::clamp(2 + ownedRefineries / 2 + extraOutposts, 2, 6);
 
-						if (ownedBaseDefenses >= maxBaseDefs)
+						CellStruct dirAnchor = CellStruct::Empty;
+						int dirZone = -1;
+						uint8_t dirKind = 0u;
+						const bool wantedByFortifyDirective = QueryZoneBuildDirective(
+							pHouse, pBld, dirAnchor, dirZone, dirKind);
+
+						if (pHouse->NumBarracks == 0 && pHouse->NumWarFactories == 0 && ownedBaseDefenses >= 1
+							&& !(enemyAirPresent && canShootAir && ownedAntiAirCapableDefs < 2))
+						{
 							continue;
+						}
+
+						if (isAAOnly)
+						{
+							if (!wantedByFortifyDirective && ownedAADefenses >= wantedAA)
+								continue;
+						}
+						else
+						{
+							const bool neededForAirSwarm = enemyAirPresent && canShootAir
+								&& ownedAntiAirCapableDefs < wantedAA;
+
+							if (!wantedByFortifyDirective && !neededForAirSwarm)
+							{
+								const bool earlyEcoGuard = (ownedRefineries < 3 || pHouse->NumWarFactories < 2)
+									&& money < 6000;
+								const int maxGroundDefs = earlyEcoGuard
+									? std::min(4, 2 + pHouse->NumWarFactories)
+									: (6 + pHouse->NumWarFactories * 2 + ownedRefineries * 2
+										+ extraOutposts * 10
+										+ (money >= 15000 ? 10 : 0)
+										+ (money >= 40000 ? 16 : 0));
+
+								if (ownedGroundDefenses >= maxGroundDefs)
+									continue;
+							}
+						}
 					}
 
 					// Zero-Income Credit Reserve Shield: never spend below minimum recovery reserve
