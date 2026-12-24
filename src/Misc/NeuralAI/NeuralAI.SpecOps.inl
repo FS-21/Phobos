@@ -4062,8 +4062,10 @@ namespace
 			seen.insert(id);
 			auto it = strikes.find(id);
 
-			// A plan's member and a unit of a transport operation take their orders from them alone.
-			if (IsPlanMember(pHouse, id) || IsInTransportOp(pHouse, id) || IsLeavingItsFactory(pFoot))
+			// A plan's member, a unit of a transport operation, or a v2 unit held by an active non-reflex lease
+			// takes its orders from them alone.
+			if (IsPlanMember(pHouse, id) || IsInTransportOp(pHouse, id) || IsLeavingItsFactory(pFoot)
+				|| (NeuralAIv2::UseV2Commander(pHouse) && !NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pFoot)))
 			{
 				if (it != strikes.end())
 					strikes.erase(it);

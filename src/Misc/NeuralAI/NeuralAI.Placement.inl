@@ -6442,7 +6442,9 @@ namespace NeuralAIv1Muscles
 		if (!pHouse || pHouse->Defeated)
 			return;
 
+		::UpdateAirLossMemory(pHouse);
 		::UpdatePurposefulScouting(pHouse);
+		::UpdateResourceClaim(pHouse);
 		::UpdateSpecOps(pHouse);
 		::UpdateUrban(pHouse);
 		::UpdateBridgePlanner(pHouse);
@@ -6457,6 +6459,7 @@ namespace NeuralAIv1Muscles
 
 		::UpdateRepairTrips(pHouse);
 		::UpdatePassengerFill(pHouse);
+		::NotePathReachedSquares(pHouse);
 		// Enable verified unit-level combat/survival micro reflexes (respecting V2LeaseMode via MayApplyLocalCombatReflex)
 		// while keeping macro/strategic slots (0..56, 75, 81) at 0 so the v2 neural policy owns strategy.
 		std::array<int16_t, NeuralAI::OutputVectorSize> v2MicroScores {};
@@ -6475,6 +6478,7 @@ namespace NeuralAIv1Muscles
 
 		if (::V2MicroThunk)
 			::V2MicroThunk(pHouse, v2MicroScores);
+		::UpdateSneakStrikes(pHouse);
 		::UpdateStuckUnits(pHouse);
 		::FreeSoldiersShutInBuildings(pHouse);
 		::UpdateIdleHarvesters(pHouse);
@@ -6563,7 +6567,8 @@ namespace NeuralAIv1Muscles
 					if (recentOrder)
 						keptRetreats.emplace(pHarv->UniqueID, lastIt->second);
 
-					if (recentOrder || pHarv->GetHealthPercentage() >= 0.90
+					if (recentOrder || pHarv->Type->Strength <= 0
+						|| static_cast<int64_t>(pHarv->Health) * 10LL >= static_cast<int64_t>(pHarv->Type->Strength) * 9LL
 						|| pHarv->CurrentMission == Mission::Enter || pHarv->CurrentMission == Mission::Unload
 						|| pHarv->QueuedMission == Mission::Enter || pHarv->HasAnyLink())
 					{
