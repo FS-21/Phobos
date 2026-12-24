@@ -2388,7 +2388,16 @@ namespace NeuralAIv2
 					}
 				}
 
+				const int coalTarget = NeuralAIv1Muscles::GetCoalitionTargetHouseForV2(const_cast<HouseClass*>(pHouse));
 				int32_t score = 4000 - distToFoot * 120;
+
+				if (coalTarget >= 0 && pBld->Owner)
+				{
+					if (pBld->Owner->ArrayIndex == coalTarget)
+						score += 1800;
+					else if (NeuralAIv1Muscles::IsTacitTrucePartnerForV2(const_cast<HouseClass*>(pHouse), pBld->Owner))
+						score -= 2500;
+				}
 
 				if (pBld->Type->ToProtect)
 					score += 1200;
@@ -3251,7 +3260,17 @@ namespace NeuralAIv2
 			if (targetCell == CellStruct::Empty || !MapClass::Instance.CoordinatesLegal(targetCell))
 				return false;
 
-			if (pChosen->Type->Type == SuperWeaponType::ChronoSphere && pChronoWarp)
+			const SuperWeaponType chosenSwt = pChosen->Type->Type;
+			const bool isFriendlyOrIntelSw = (chosenSwt == SuperWeaponType::IronCurtain
+				|| chosenSwt == SuperWeaponType::ForceShield
+				|| chosenSwt == SuperWeaponType::ChronoSphere
+				|| chosenSwt == SuperWeaponType::PsychicReveal
+				|| chosenSwt == SuperWeaponType::SpyPlane);
+
+			if (!isFriendlyOrIntelSw && !NeuralAIv1Muscles::MaySuperweaponHitForV2(pHouse, targetCell))
+				return false;
+
+			if (chosenSwt == SuperWeaponType::ChronoSphere && pChronoWarp)
 			{
 				const CellStruct homeAnchor = SafeNodeCell(graph, 0u);
 				CellStruct srcCell = FindBestArmoredClusterCellV2(pHouse, homeAnchor, 28, true, true);
@@ -4733,6 +4752,9 @@ namespace NeuralAIv2
 				|| graph.NodeStats[task.TargetNodeId].FogFairOreVal > 0;
 			dir.Priority = isOreTarget ? 3u : 2u;
 
+			if (isOreTarget && anchorCell != CellStruct::Empty)
+				NeuralAIv1Muscles::PublishTeamExpansionSiteForV2(pHouse, anchorCell);
+
 			if (task.Posture == static_cast<uint8_t>(V2Posture::Standard))
 			{
 				dir.Kind = V2BuildDirectiveKind::ExpandBase;
@@ -6206,6 +6228,90 @@ namespace NeuralAIv2
 						MarkSwFailedLaunchCooldown(pHouse, pForceShield);
 					else
 						pState->IncomingHostileSwFrame = -100000;
+				}
+			}
+		}
+
+		// Multiplayer Team Board Sync & Autonomous Ally SOS Rescue (v1 Team.inl parity; O(1) no-op in 1v1):
+		// Publishes V2's army/SOS report to the shared alliance board (works with both human and v1/v2 AI allies)
+		// and sends idle unassigned reflex-eligible combat units when an ally's base calls for emergency rescue.
+		{
+			CellStruct allyHelpCell = CellStruct::Empty;
+			CellStruct teamTargetCell = CellStruct::Empty;
+			NeuralAIv1Muscles::SyncTeamBoardForV2(pHouse, allyHelpCell, teamTargetCell);
+
+			if (allyHelpCell != CellStruct::Empty && !IsUrgentOwnThreatNodeV2(graph, 0u))
+			{
+				const int helpZone = MapClass::Instance.GetMovementZoneType(allyHelpCell, MovementZone::Normal, false);
+				std::vector<FootClass*> helpers;
+
+				for (auto const pFoot : FootClass::Array)
+				{
+					if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->InLimbo
+						|| pFoot->Transporter || pFoot->IsMindControlled() || pFoot->Deactivated
+						|| pFoot->IsUnderEMP() || pFoot->WhatAmI() == AbstractType::Aircraft)
+					{
+						continue;
+					}
+
+					auto const pType = pFoot->GetTechnoType();
+
+					if (!pType || pType->Insignificant || pType->Naval || IsHarvesterUnit(pFoot)
+						|| IsDeployerVehicle(pFoot) || IsLoadedAssaultTransportV2(pHouse, pFoot))
+					{
+						continue;
+					}
+
+					if (pFoot->WhatAmI() == AbstractType::Infantry)
+					{
+						auto const pInf = static_cast<const InfantryClass*>(pFoot);
+
+						if (!pInf->Type || pInf->Type->Engineer || pInf->Type->Infiltrate || pInf->Type->VehicleThief)
+							continue;
+					}
+
+					if (!MayApplyLocalCombatReflex(pHouse, pFoot))
+						continue;
+
+					const bool idleNow = (pFoot->CurrentMission == Mission::Guard
+						|| pFoot->CurrentMission == Mission::Area_Guard) && pFoot->Target == nullptr;
+
+					if (!idleNow)
+						continue;
+
+					const auto* const pW0 = pFoot->GetWeapon(0) ? pFoot->GetWeapon(0)->WeaponType : nullptr;
+					const auto* const pW1 = pFoot->GetWeapon(1) ? pFoot->GetWeapon(1)->WeaponType : nullptr;
+
+					if ((!pW0 || pW0->Damage <= 0 || pW0->NeverUse) && (!pW1 || pW1->Damage <= 0 || pW1->NeverUse))
+						continue;
+
+					if (!IsSelfWaterCrosser(pType))
+					{
+						const int unitZone = MapClass::Instance.GetMovementZoneType(pFoot->GetMapCoords(), MovementZone::Normal, pFoot->OnBridge);
+
+						if (unitZone > 1 && helpZone > 1 && unitZone != helpZone)
+							continue;
+					}
+
+					helpers.push_back(pFoot);
+				}
+
+				if (helpers.size() >= 2u)
+				{
+					std::stable_sort(helpers.begin(), helpers.end(), [&](const FootClass* a, const FootClass* b)
+					{
+						const int da = ManhattanDist(a->GetMapCoords(), allyHelpCell);
+						const int db = ManhattanDist(b->GetMapCoords(), allyHelpCell);
+						return da < db || (da == db && a->UniqueID < b->UniqueID);
+					});
+
+					const size_t sendCount = std::min<size_t>(12u, std::max<size_t>(2u, helpers.size() / 2u));
+
+					if (CellClass* const pHelpCell = MapClass::Instance.TryGetCellAt(allyHelpCell))
+					{
+						for (size_t i = 0u; i < sendCount; ++i)
+							NeuralAIv1Muscles::OrderFootToAttackMove(helpers[i], pHelpCell);
+					}
 				}
 			}
 		}
