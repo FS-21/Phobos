@@ -126,6 +126,11 @@ namespace NeuralAIv1Muscles
 	bool OrderWallBreach(FootClass* pFoot, CellStruct wallCell) noexcept;
 	bool TryBreachWallAroundBuildingForV2(HouseClass* pHouse, const BuildingClass* pTarget, CellStruct& outWallCell) noexcept;
 	bool AdvanceSpyInfiltration(HouseClass* pHouse, InfantryClass* pSpy, BuildingClass* pTarget) noexcept;
+	bool IsTacitTrucePartnerForV2(HouseClass* pHouse, const HouseClass* pOther) noexcept;
+	int GetCoalitionTargetHouseForV2(HouseClass* pHouse) noexcept;
+	bool MaySuperweaponHitForV2(HouseClass* pHouse, CellStruct cell) noexcept;
+	void SyncTeamBoardForV2(HouseClass* pHouse, CellStruct& outAllyHelpCell, CellStruct& outTeamTargetCell) noexcept;
+	void PublishTeamExpansionSiteForV2(HouseClass* pHouse, CellStruct site) noexcept;
 	BuildingClass* PickBridgeRepairHut(HouseClass* pHouse, int& outSpan) noexcept;
 	void NoteBridgeRepairWorker(HouseClass* pHouse, int spanIndex, TechnoClass* pWorker, bool dispatched) noexcept;
 	CellStruct PickBridgeDemolitionCell(HouseClass* pHouse, CellStruct nearCell, int maxDistCells) noexcept;

@@ -6447,6 +6447,7 @@ namespace NeuralAIv1Muscles
 		::UpdateUrban(pHouse);
 		::UpdateBridgePlanner(pHouse);
 		::UpdateAirWings(pHouse);
+		::UpdateTacitCoalition(pHouse);
 	}
 
 	void RunSurvivalMicroAndWatchdogs(HouseClass* pHouse) noexcept
@@ -6483,6 +6484,7 @@ namespace NeuralAIv1Muscles
 		::UpdateSubmarineStealth(pHouse);
 		::UpdateMapObstacles(pHouse);
 		::UpdateStuckUnloads(pHouse);
+		::UpdateOffensiveStones(pHouse);
 
 		if (Unsorted::CurrentFrame > 1800
 			&& (Unsorted::CurrentFrame + pHouse->ArrayIndex * 17) % 150 == 0)
@@ -7018,6 +7020,122 @@ namespace NeuralAIv1Muscles
 	{
 		const ::NeuralOrderPriorityScope orderPriority { ::NeuralOrderPriority::Operation };
 		return ::AdvancePlanSpyInfiltration(pHouse, pSpy, pTarget);
+	}
+
+	bool IsTacitTrucePartnerForV2(HouseClass* pHouse, const HouseClass* pOther) noexcept
+	{
+		if (!pHouse || !pOther || pOther == pHouse || pOther->IsNeutral() || pOther->ArrayIndex < 0)
+			return false;
+
+		return ::IsTacitTrucePartner(pHouse, pOther->ArrayIndex);
+	}
+
+	int GetCoalitionTargetHouseForV2(HouseClass* pHouse) noexcept
+	{
+		return pHouse ? ::CoalitionTargetOf(pHouse) : -1;
+	}
+
+	bool MaySuperweaponHitForV2(HouseClass* pHouse, CellStruct cell) noexcept
+	{
+		return !pHouse || ::MaySuperweaponHit(pHouse, cell);
+	}
+
+	void PublishTeamExpansionSiteForV2(HouseClass* pHouse, CellStruct site) noexcept
+	{
+		if (!pHouse || site == CellStruct::Empty || pHouse->ArrayIndex < 0 || pHouse->ArrayIndex >= 32)
+			return;
+
+		if (::CountBits(::TeamMaskOf(pHouse)) < 2)
+			return;
+
+		auto& report = ::TeamReports[pHouse->ArrayIndex];
+		report.ExpansionSite = site;
+		report.ExpansionFrame = Unsorted::CurrentFrame;
+	}
+
+	void SyncTeamBoardForV2(HouseClass* pHouse, CellStruct& outAllyHelpCell, CellStruct& outTeamTargetCell) noexcept
+	{
+		outAllyHelpCell = CellStruct::Empty;
+		outTeamTargetCell = CellStruct::Empty;
+
+		if (!pHouse || pHouse->Defeated || pHouse->ArrayIndex < 0 || pHouse->ArrayIndex >= 32)
+			return;
+
+		auto* const pBoard = ::GetTeamBoard(pHouse);
+
+		if (!pBoard)
+			return;
+
+		auto& board = *pBoard;
+		const int self = pHouse->ArrayIndex;
+		const int now = Unsorted::CurrentFrame;
+		auto& report = ::TeamReports[self];
+
+		int idleVeh = 0;
+		int idleInf = 0;
+		int idleVal = 0;
+		int sumX = 0;
+		int sumY = 0;
+
+		for (auto const pUnit : UnitClass::Array)
+		{
+			if (!pUnit || pUnit->Owner != pHouse || !pUnit->IsAlive || pUnit->InLimbo || !pUnit->Type
+				|| pUnit->Type->Naval || pUnit->Type->Harvester || pUnit->Type->ResourceGatherer
+				|| pUnit->Type->DeploysInto || !NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pUnit))
+			{
+				continue;
+			}
+
+			const int val = ::GetCombatValueOfType(pUnit->Type, false);
+
+			if (val <= 0)
+				continue;
+
+			idleVeh++;
+			idleVal += val;
+			const CellStruct uc = pUnit->GetMapCoords();
+			sumX += uc.X;
+			sumY += uc.Y;
+		}
+
+		for (auto const pInf : InfantryClass::Array)
+		{
+			if (!pInf || pInf->Owner != pHouse || !pInf->IsAlive || pInf->InLimbo || !pInf->Type
+				|| pInf->Type->Engineer || pInf->Type->Infiltrate || pInf->Type->VehicleThief
+				|| !NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pInf))
+			{
+				continue;
+			}
+
+			const int val = ::GetCombatValueOfType(pInf->Type, false);
+
+			if (val <= 0)
+				continue;
+
+			idleInf++;
+			idleVal += val / 2;
+		}
+
+		const CellStruct homeCell = ::GetHouseHomeCell(pHouse);
+		report.Frame = now;
+		report.IdleUnits = idleVeh;
+		report.IdleInfantry = idleInf;
+		report.MinWave = 4;
+		report.IdleValue = idleVal;
+		report.ArmyCell = idleVeh > 0
+			? CellStruct { static_cast<short>(sumX / idleVeh), static_cast<short>(sumY / idleVeh) }
+			: homeCell;
+
+		::RefreshHelpRequest(pHouse, pHouse);
+		::AdvanceTeamBoard(pHouse, board, now);
+
+		const int requester = board.HelpAnswer[self];
+
+		if (requester >= 0 && ::IsHelpActive(requester, now))
+			outAllyHelpCell = ::TeamReports[requester].HelpCell;
+
+		if (auto const pTarget = ::ResolveTeamTarget(pHouse, board.MemberTargetID[self] ? board.MemberTargetID[self] : board.TargetID))
+			outTeamTargetCell = pTarget->GetMapCoords();
 	}
 
 	CellStruct ScoutStandoffCell(HouseClass* pHouse, CellStruct target, CellStruct home) noexcept
