@@ -1807,9 +1807,18 @@ namespace NeuralAIv2
 					auto const pInf = static_cast<const InfantryClass*>(pFoot);
 					auto const pInfType = pInf->Type;
 
-					if ((primitive == V2PrimitiveId::ScoutZone || primitive == V2PrimitiveId::AttackZone
-							|| primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone)
-						&& pInfType && (pInfType->Engineer || (pInfType->Infiltrate && pInfType->Agent)))
+					const bool isSpyInf = pInfType && pInfType->Infiltrate && pInfType->Agent;
+					const bool isEngInf = pInfType && pInfType->Engineer;
+					const bool nodeHasKnownEnemyBlds = targetNodeId < graph.NodeCount
+						&& graph.NodeStats[targetNodeId].EnemyBuildingCost > 0;
+					const bool allowEmbeddedWaveEng = isEngInf && nodeHasKnownEnemyBlds
+						&& (primitive == V2PrimitiveId::AttackZone
+							|| primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone);
+
+					if ((primitive == V2PrimitiveId::ScoutZone && (isEngInf || isSpyInf))
+						|| ((primitive == V2PrimitiveId::AttackZone
+								|| primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone)
+							&& (isSpyInf || (isEngInf && !allowEmbeddedWaveEng))))
 					{
 						continue;
 					}
@@ -2132,6 +2141,64 @@ namespace NeuralAIv2
 
 					if (!already)
 						kept.push_back(c);
+				}
+
+				return kept;
+			}
+
+			// Assault wave embedded Engineers (AttackZone / AmphibAir): allow 1-2 free Engineers to
+			// advance alongside a real escorted combat wave (>= 4 armed units) so they can capture
+			// high-value enemy base buildings on the fly without replacing combat mass.
+			if (primitive == V2PrimitiveId::AttackZone
+				|| primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone)
+			{
+				auto isRawEngineerCand = [&](const RecruitCandidate& c) -> bool
+				{
+					return !IsLoadedAssaultTransportV2(pHouse, c.Foot)
+						&& c.Foot->WhatAmI() == AbstractType::Infantry
+						&& static_cast<const InfantryClass*>(c.Foot)->Type
+						&& static_cast<const InfantryClass*>(c.Foot)->Type->Engineer;
+				};
+
+				size_t armedEscorts = 0u;
+
+				for (auto const& c : pool)
+				{
+					if (!isRawEngineerCand(c))
+						++armedEscorts;
+				}
+
+				const size_t maxWaveEng = armedEscorts >= 8u ? 2u : (armedEscorts >= 4u ? 1u : 0u);
+				std::vector<RecruitCandidate> kept;
+				kept.reserve(std::min(pool.size(), keepCount + maxWaveEng));
+				size_t keptCombat = 0u;
+				size_t keptEng = 0u;
+
+				for (auto const& c : pool)
+				{
+					if (isRawEngineerCand(c))
+						continue;
+
+					if (keptCombat < keepCount)
+					{
+						kept.push_back(c);
+						++keptCombat;
+					}
+				}
+
+				if (maxWaveEng > 0u)
+				{
+					for (auto const& c : pool)
+					{
+						if (!isRawEngineerCand(c))
+							continue;
+
+						if (keptEng < maxWaveEng)
+						{
+							kept.push_back(c);
+							++keptEng;
+						}
+					}
 				}
 
 				return kept;
@@ -4145,8 +4212,35 @@ namespace NeuralAIv2
 
 			const CellStruct firstGoal = !task.RouteWaypoints.empty() ? task.RouteWaypoints[0] : anchorCell;
 
+			std::vector<DWORD> waveCapUids = CollectClaimedCapturableUidsV2(pHouse, pState, 0u);
+
 			for (auto const& r : recruits)
 			{
+				if (r.Foot->WhatAmI() == AbstractType::Infantry)
+				{
+					auto const pInf = static_cast<InfantryClass*>(r.Foot);
+
+					if (pInf->Type && pInf->Type->Engineer)
+					{
+						if (ManhattanDist(pInf->GetMapCoords(), anchorCell) <= 24)
+						{
+							if (BuildingClass* const pCap = FindSpecOpsBuildingInNode(pHouse, anchorCell,
+								static_cast<uint8_t>(V2Posture::Standard), &waveCapUids))
+							{
+								if (DispatchSpecOpsInfantryByCapability(pHouse, task, pInf, pCap->GetMapCoords(),
+									pCap, false, &waveCapUids))
+								{
+									waveCapUids.push_back(pCap->UniqueID);
+									continue;
+								}
+							}
+						}
+
+						IssueMemberGroundOrTransportOrder(pHouse, task, pInf, firstGoal, true, false);
+						continue;
+					}
+				}
+
 				if (task.RouteWaypoints.empty()
 					&& ManhattanDist(r.Foot->GetMapCoords(), anchorCell) <= 16)
 				{
@@ -5352,6 +5446,49 @@ namespace NeuralAIv2
 					|| task.Primitive == V2PrimitiveId::DefendOrInterceptZone
 					|| task.Primitive == V2PrimitiveId::NavalStrikeZone;
 
+				if ((task.Primitive == V2PrimitiveId::AttackZone
+						|| task.Primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone)
+					&& pFoot->WhatAmI() == AbstractType::Infantry)
+				{
+					auto const pWaveInf = static_cast<InfantryClass*>(pFoot);
+
+					if (pWaveInf->Type && pWaveInf->Type->Engineer)
+					{
+						if (pWaveInf->CurrentMission == Mission::Enter)
+						{
+							anyActiveProgress = true;
+							continue;
+						}
+
+						BuildingClass* pWaveCap = FindSpecOpsBuildingInNode(pHouse, pWaveInf->GetMapCoords(),
+							static_cast<uint8_t>(V2Posture::Standard), &tickAssignedCapUids);
+
+						if (!pWaveCap && distToAnchor <= 24)
+						{
+							pWaveCap = FindSpecOpsBuildingInNode(pHouse, task.AnchorCell,
+								static_cast<uint8_t>(V2Posture::Standard), &tickAssignedCapUids);
+						}
+
+						if (pWaveCap
+							&& DispatchSpecOpsInfantryByCapability(pHouse, task, pWaveInf,
+								pWaveCap->GetMapCoords(), pWaveCap, false, &tickAssignedCapUids))
+						{
+							tickAssignedCapUids.push_back(pWaveCap->UniqueID);
+							anyActiveProgress = true;
+							continue;
+						}
+
+						if (distToAnchor > 10
+							&& (pWaveInf->CurrentMission == Mission::Guard || pWaveInf->CurrentMission == Mission::Area_Guard))
+						{
+							IssueMemberGroundOrTransportOrder(pHouse, task, pWaveInf, task.AnchorCell, true, false);
+							anyActiveProgress = true;
+						}
+
+						continue;
+					}
+				}
+
 				if (isCombatTask && !pFoot->Target
 					&& (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard))
 				{
@@ -5510,8 +5647,13 @@ namespace NeuralAIv2
 						|| (pCandInf->Type->Infiltrate && pCandInf->Type->Agent)
 						|| pCandInf->Type->C4 || pCandInf->Type->VehicleThief;
 
-					if (pCandInf->Type->Engineer && task.Primitive != V2PrimitiveId::SpecOpsZone)
+					if (pCandInf->Type->Engineer
+						&& task.Primitive != V2PrimitiveId::SpecOpsZone
+						&& task.Primitive != V2PrimitiveId::AttackZone
+						&& task.Primitive != V2PrimitiveId::AmphibiousOrAirborneAssaultZone)
+					{
 						continue;
+					}
 
 					if (!AttachUnitToTask(pHouse, task, pCandInf, V2TaskPriority::RoutineTask,
 						isSpecInf ? V2LeaseMode::EnterOrDeploy : V2LeaseMode::Transit,
@@ -5760,7 +5902,108 @@ namespace NeuralAIv2
 			}
 
 			if (mcvZone == homeZone)
+			{
+				// Backup (Plan B) & Expansion home-zone auto-deploy: if a free, unleased ConYard MCV is
+				// sitting idle on homeZone while the house already has >= 1 ConYard, send it to a safe
+				// uncolonized ore/expansion node on the same landmass (or a safe anti-snipe offset spot
+				// >= 12 cells away from existing ConYards) and unpack it so Q0 build speed scales up.
+				auto const* const pHomeMcvLease = FindUnitLease(*pState, pUnit->UniqueID);
+				const bool unleasedIdleConYardMcv = (!pHomeMcvLease || pHomeMcvLease->TaskId == V2TaskNone)
+					&& pUnit->Type && pUnit->Type->DeploysInto && pUnit->Type->DeploysInto->ConstructionYard
+					&& !pUnit->IsDeploying
+					&& (pUnit->CurrentMission == Mission::Guard || pUnit->CurrentMission == Mission::Area_Guard)
+					&& pUnit->QueuedMission != Mission::Move;
+
+				if (unleasedIdleConYardMcv && !HasHostileThreatNearCellV2(pHouse, here, 10))
+				{
+					CellStruct expandGoal = CellStruct::Empty;
+					int bestScore = INT32_MIN;
+
+					for (uint8_t ni = 1u; ni < graph.NodeCount && ni < MAX_SPATIAL_NODES; ++ni)
+					{
+						if (graph.NodeMeta[ni].GroundZone != mcvZone)
+							continue;
+
+						auto const& ns = graph.NodeStats[ni];
+
+						if (ns.OwnBuildingCost > 0 || ns.EnemyBuildingCost > 0 || ns.EnemyGroundArmyVal > 0)
+							continue;
+
+						const CellStruct nc = SafeNodeCell(graph, ni);
+
+						if (nc == CellStruct::Empty || HasHostileThreatNearCellV2(pHouse, nc, 14))
+							continue;
+
+						int minCyDist = INT32_MAX;
+
+						for (auto const pCy : pHouse->ConYards)
+						{
+							if (pCy && pCy->IsAlive && !pCy->InLimbo)
+								minCyDist = std::min(minCyDist, ManhattanDist(nc, pCy->GetMapCoords()));
+						}
+
+						if (minCyDist < 14)
+							continue;
+
+						const int oreBonus = (ns.FogFairOreVal > 0 || (graph.NodeMeta[ni].AnchorFlags & AnchorOreField) != 0u) ? 500 : 0;
+						const int sc = oreBonus - ManhattanDist(here, nc) * 4;
+
+						if (sc > bestScore)
+						{
+							bestScore = sc;
+							expandGoal = nc;
+						}
+					}
+
+					if (expandGoal == CellStruct::Empty)
+					{
+						// Safe anti-snipe backup offset around home base (12..20 cells from existing ConYards)
+						const CellStruct refCell = (pHouse->ConYards.Count > 0 && pHouse->ConYards[0])
+							? pHouse->ConYards[0]->GetMapCoords()
+							: here;
+						static constexpr int Offsets[8][2] = {
+							{ 14, 0 }, { -14, 0 }, { 0, 14 }, { 0, -14 },
+							{ 12, 12 }, { -12, 12 }, { 12, -12 }, { -12, -12 }
+						};
+						int bestOffDist = INT32_MAX;
+
+						for (int oi = 0; oi < 8; ++oi)
+						{
+							const CellStruct cand {
+								static_cast<short>(refCell.X + Offsets[oi][0]),
+								static_cast<short>(refCell.Y + Offsets[oi][1])
+							};
+
+							if (!MapClass::Instance.IsWithinUsableArea(cand, true))
+								continue;
+
+							if (MapClass::Instance.GetMovementZoneType(cand, MovementZone::Normal, false) != mcvZone)
+								continue;
+
+							if (HasHostileThreatNearCellV2(pHouse, cand, 12))
+								continue;
+
+							const CellStruct spot = FindValidMcvDeployCellNearV2(pHouse, pUnit, cand);
+
+							if (spot == CellStruct::Empty)
+								continue;
+
+							const int d = ManhattanDist(here, spot);
+
+							if (d < bestOffDist)
+							{
+								bestOffDist = d;
+								expandGoal = spot;
+							}
+						}
+					}
+
+					GuideAndDeployMcvOnSameLandmassV2(pHouse, pUnit,
+						expandGoal != CellStruct::Empty ? expandGoal : here, 0u, 0u);
+				}
+
 				continue;
+			}
 
 			const bool underHostileThreat = HealthBelowPercent(pUnit, 65)
 				|| HasHostileThreatNearCellV2(pHouse, here, 12);
@@ -6875,7 +7118,12 @@ namespace NeuralAIv2
 		SetUnitLeaseMode(pHouse, pFoot->UniqueID, postLandMode, V2TaskPriority::RoutineTask, goalCell);
 		V2SyncArchiveTarget(pFoot, pTask->AnchorCell);
 
-		if (pTask->Primitive == V2PrimitiveId::SpecOpsZone)
+		if (pTask->Primitive == V2PrimitiveId::SpecOpsZone
+			|| (pFoot->WhatAmI() == AbstractType::Infantry
+				&& static_cast<const InfantryClass*>(pFoot)->Type
+				&& static_cast<const InfantryClass*>(pFoot)->Type->Engineer
+				&& (pTask->Primitive == V2PrimitiveId::AttackZone
+					|| pTask->Primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone)))
 		{
 			BuildingClass* pTargetBld = nullptr;
 
