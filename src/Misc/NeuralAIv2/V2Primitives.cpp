@@ -345,7 +345,8 @@ namespace NeuralAIv2
 			return false;
 		}
 
-		bool HasHostileThreatNearCellV2(const HouseClass* pHouse, CellStruct cell, int radiusCells) noexcept
+		bool HasHostileThreatNearCellV2(const HouseClass* pHouse, CellStruct cell, int radiusCells,
+			bool includeAir = false) noexcept
 		{
 			if (!pHouse || cell == CellStruct::Empty)
 				return false;
@@ -365,7 +366,8 @@ namespace NeuralAIv2
 
 			for (auto const pEF : FootClass::Array)
 			{
-				if (!pEF || !pEF->IsAlive || pEF->InLimbo || pEF->WhatAmI() == AbstractType::Aircraft
+				if (!pEF || !pEF->IsAlive || pEF->InLimbo
+					|| (!includeAir && pEF->WhatAmI() == AbstractType::Aircraft)
 					|| !IsHostileHouse(pHouse, pEF->Owner))
 				{
 					continue;
@@ -1681,7 +1683,8 @@ namespace NeuralAIv2
 
 			const int32_t now = Unsorted::CurrentFrame;
 			const bool defendHasThreat = primitive == V2PrimitiveId::DefendOrInterceptZone
-				&& NodeHasActiveThreatV2(graph, targetNodeId);
+				&& (HasHostileThreatNearCellV2(pHouse, targetCell, 24, true)
+					|| (targetNodeId < graph.NodeCount && graph.NodeStats[targetNodeId].OwnUnderAttackUrgency > 0));
 
 			for (auto const pFoot : FootClass::Array)
 			{
@@ -5985,13 +5988,12 @@ namespace NeuralAIv2
 			}
 
 			if (task.Primitive == V2PrimitiveId::DefendOrInterceptZone
-				&& ((elapsed >= 300 && inTransitCount == 0) || elapsed >= 600)
+				&& ((elapsed >= 240 && inTransitCount == 0) || elapsed >= 480)
 				&& task.TargetNodeId < graph.NodeCount)
 			{
 				auto const& st = graph.NodeStats[task.TargetNodeId];
 
-				if (st.EnemyGroundArmyVal == 0 && st.EnemyAirVal == 0
-					&& st.EnemyNavalVal == 0 && st.OwnUnderAttackUrgency == 0)
+				if (st.OwnUnderAttackUrgency == 0 && !HasHostileThreatNearCellV2(pHouse, task.AnchorCell, 24, true))
 				{
 					task.OutcomeFlags |= OutcomeSuccess;
 					task.State = V2TaskState::Completed;
