@@ -2413,8 +2413,9 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 	// the site's tech, as near the tech as the ground allows, and never crawls or steps forward. A
 	// building an ally site plan ordered keeps its site.
 	auto const& captureSpecOps = GetSpecOpsState(pHouse);
-	const bool placingCaptureBarracks = !useV2Placement && CaptureBarracksWants(pHouse, pBuildingType)
-		&& (GetMacroState(pHouse).AllySiteUntilFrame <= Unsorted::CurrentFrame
+	const bool placingCaptureBarracks = CaptureBarracksWants(pHouse, pBuildingType)
+		&& (useV2Placement
+			|| GetMacroState(pHouse).AllySiteUntilFrame <= Unsorted::CurrentFrame
 			|| GetMacroState(pHouse).AllySiteBuildType != pBuildingType->ArrayIndex);
 	const CellStruct captureSiteCell = placingCaptureBarracks ? captureSpecOps.CaptureSiteCell : CellStruct::Empty;
 	const int captureSiteZone = placingCaptureBarracks ? captureSpecOps.CaptureSiteZone : -1;
@@ -5711,8 +5712,9 @@ int NeuralAI::PlaceCompletedBuilding(BuildingClass* pFactory, BuildingClass* pBu
 	const bool wantedByV2Directive = useV2Place
 		&& NeuralAIv2::QueryZoneBuildDirective(pHouse, pBuildingType, v2DirAnchor, v2DirZone, v2DirKind);
 	const bool wantedByIslandHold = !useV2Place && IslandHoldWants(pHouse, pBuildingType);
-	const bool wantedByCaptureSite = !useV2Place && CaptureBarracksWants(pHouse, pBuildingType)
-		&& (GetMacroState(pHouse).AllySiteUntilFrame <= Unsorted::CurrentFrame
+	const bool wantedByCaptureSite = CaptureBarracksWants(pHouse, pBuildingType)
+		&& (useV2Place
+			|| GetMacroState(pHouse).AllySiteUntilFrame <= Unsorted::CurrentFrame
 			|| GetMacroState(pHouse).AllySiteBuildType != pBuildingType->ArrayIndex);
 	CellStruct bestCell = NeuralAI::FindSpatialTetrisBuildCell(pHouse, pBuildingType);
 
@@ -6794,6 +6796,14 @@ namespace NeuralAIv1Muscles
 		return ::PlanSafeGroundRoute(pHouse, pLead, goal, outWaypoints, outDanger, outStraightDanger);
 	}
 
+	CellClass* GetGroundRouteHopForV2(FootClass* pFoot, CellStruct goal, int hopSteps) noexcept
+	{
+		if (!pFoot || goal == CellStruct::Empty || hopSteps <= 0)
+			return nullptr;
+
+		return ::GroundRouteHop(pFoot, goal, hopSteps);
+	}
+
 	bool RequestCommanderTransport(HouseClass* pHouse, FootClass* pFoot, CellStruct target,
 		uint16_t taskId, uint8_t targetNode, uint8_t posture, DWORD targetUid) noexcept
 	{
@@ -7552,6 +7562,11 @@ namespace NeuralAIv1Muscles
 			return CellStruct::Empty;
 
 		return ::CachedTetrisBuildCell(pHouse, pBld);
+	}
+
+	bool IsCaptureSiteWaitingForV2(HouseClass* pHouse) noexcept
+	{
+		return pHouse && ::IsCaptureSiteWaiting(pHouse);
 	}
 
 	bool IsProductionBanned(HouseClass* pHouse, int banQueue, int typeIdx) noexcept

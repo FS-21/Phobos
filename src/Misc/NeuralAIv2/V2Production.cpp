@@ -1255,6 +1255,7 @@ namespace NeuralAIv2
 		}
 
 		const V2HouseRuntimeState* const pTaskState = GetHouseTaskStateConst(pHouse);
+		const bool captureSiteWaiting = NeuralAIv1Muscles::IsCaptureSiteWaitingForV2(pHouse);
 		bool hasActiveExpandTask = false;
 
 		if (pTaskState)
@@ -1717,11 +1718,13 @@ namespace NeuralAIv2
 						{
 							// v1-parity Barracks scaling: scales with refineries, outposts, and surplus cash,
 							// while staying proportional to War Factories so opening bank builds tank mass instead of 5 Barracks / 1 WF.
+							// When an island capture site is waiting for its local Barracks (CaptureBarracks), allow +1 slot.
+							const int capBarBonus = captureSiteWaiting ? 1 : 0;
 							const int bankBarBonus = (money >= 15000 ? 4 : (money >= 6000 ? 2 : (money >= 2500 ? 1 : 0)));
-							int ecoBarCap = std::max(2, 1 + ownedRefineries / 2 + extraOutposts + bankBarBonus);
+							int ecoBarCap = std::max(2, 1 + ownedRefineries / 2 + extraOutposts + bankBarBonus) + capBarBonus;
 
 							if (pHouse->NumWarFactories > 0)
-								ecoBarCap = std::min(ecoBarCap, std::max(2, pHouse->NumWarFactories + 1));
+								ecoBarCap = std::min(ecoBarCap, std::max(2, pHouse->NumWarFactories + 1 + capBarBonus));
 
 							effCatCap = std::min(effCatCap, ecoBarCap);
 						}
