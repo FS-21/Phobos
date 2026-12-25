@@ -6886,9 +6886,158 @@ namespace NeuralAIv1Muscles
 		return ::CanHouseCarryWithOwnedTransport(pHouse, pType, from, to);
 	}
 
+	bool CanHouseReachGroundByTransportForV2(HouseClass* pHouse, CellStruct from, CellStruct to) noexcept
+	{
+		return pHouse && ::CanHouseReachGroundByTransport(pHouse, from, to);
+	}
+
+	bool IsWaterOrAirPassengerTransportTypeForV2(const TechnoTypeClass* pType) noexcept
+	{
+		if (!pType || pType->OpenTopped || pType->Passengers < 3
+			|| ::HasNoManualUnload(pType) || ::HasNoManualEnter(pType))
+		{
+			return false;
+		}
+
+		if (pType->WhatAmI() == AbstractType::AircraftType)
+			return !static_cast<const AircraftTypeClass*>(pType)->Carryall;
+
+		return pType->SpeedType == SpeedType::Hover
+			|| pType->SpeedType == SpeedType::Amphibious
+			|| pType->SpeedType == SpeedType::Float
+			|| pType->SpeedType == SpeedType::FloatBeach
+			|| pType->SpeedType == SpeedType::Winged
+			|| pType->MovementZone == MovementZone::Amphibious
+			|| pType->MovementZone == MovementZone::AmphibiousDestroyer
+			|| pType->MovementZone == MovementZone::AmphibiousCrusher
+			|| pType->MovementZone == MovementZone::Water
+			|| pType->MovementZone == MovementZone::WaterBeach
+			|| pType->MovementZone == MovementZone::Fly
+			|| pType->MovementZone == MovementZone::Subterrannean
+			|| pType->JumpJet
+			|| pType->ConsideredAircraft
+			|| pType->Naval;
+	}
+
 	void NoteCommanderCrossingNeed(HouseClass* pHouse, CellStruct from, CellStruct to, int passSize) noexcept
 	{
 		::NoteCrossingNeed(pHouse, from, to, passSize);
+	}
+
+	void NoteCommanderWaterDemandForV2(HouseClass* pHouse, CellStruct from, CellStruct to, int passSize, int addWaitingSize) noexcept
+	{
+		if (!pHouse)
+			return;
+
+		const int clampedSize = std::clamp(passSize, 1, 15);
+		::NoteCrossingNeed(pHouse, from, to, clampedSize);
+
+		auto& macro = ::GetMacroState(pHouse);
+		const int now = Unsorted::CurrentFrame;
+
+		if (macro.FerryDemandFrame != now)
+		{
+			macro.FerryDemandSizeBySize.fill(0);
+			macro.FerryDemandFrame = now;
+		}
+
+		const int curVal = macro.FerryDemandSizeBySize[clampedSize];
+		const int nextVal = curVal + std::max(1, addWaitingSize);
+		macro.FerryDemandSizeBySize[clampedSize] = std::min(240, nextVal);
+	}
+
+	void QueryWaterCrossingDemandForV2(HouseClass* pHouse, int& outWaitingTotalSize, int& outMaxWaitingUnitSize,
+		int& outSurfaceDanger, int& outAirDanger, std::vector<const TechnoTypeClass*>& outNeedTypes,
+		std::vector<int>& outMissingPrereqBldIndices) noexcept
+	{
+		outWaitingTotalSize = 0;
+		outMaxWaitingUnitSize = 0;
+		outSurfaceDanger = 0;
+		outAirDanger = 0;
+		outNeedTypes.clear();
+		outMissingPrereqBldIndices.clear();
+
+		if (!pHouse)
+			return;
+
+		auto const& macro = ::GetMacroState(pHouse);
+		const int now = Unsorted::CurrentFrame;
+		const bool opWaitFresh = macro.OpWaitingFrame >= 0 && now >= macro.OpWaitingFrame && (now - macro.OpWaitingFrame) <= 600;
+		const bool ferryFresh = macro.FerryDemandFrame >= 0 && now >= macro.FerryDemandFrame && (now - macro.FerryDemandFrame) <= 600;
+
+		for (int s = 1; s <= 15; ++s)
+		{
+			const int opVal = opWaitFresh ? macro.OpWaitingSizeBySize[s] : 0;
+			const int ferryVal = ferryFresh ? macro.FerryDemandSizeBySize[s] : 0;
+			const int merged = std::max(opVal, ferryVal);
+
+			if (merged > 0)
+			{
+				outWaitingTotalSize += merged;
+				outMaxWaitingUnitSize = s;
+			}
+		}
+
+		if (macro.OpKindDangerFrame >= 0 && now >= macro.OpKindDangerFrame && (now - macro.OpKindDangerFrame) <= 4 * ::OpKindDangerFrames)
+		{
+			outSurfaceDanger = macro.OpKindDanger[0];
+			outAirDanger = macro.OpKindDanger[1];
+		}
+
+		if (macro.CrossingNeedFrame >= 0 && now >= macro.CrossingNeedFrame && (now - macro.CrossingNeedFrame) <= ::CrossingNeedFrames)
+		{
+			outNeedTypes = macro.CrossingNeedTypes;
+			bool crossingBuildable = false;
+			size_t fewestMissing = SIZE_MAX;
+
+			for (size_t ti = 0; ti < macro.CrossingNeedTypes.size(); ++ti)
+			{
+				auto const pType = const_cast<TechnoTypeClass*>(macro.CrossingNeedTypes[ti]);
+
+				if (!pType)
+					continue;
+
+				if (::CanBuildUnderHumanRules(pHouse, pType))
+				{
+					crossingBuildable = true;
+					break;
+				}
+
+				if (!::CanEverMeetPrerequisites(pHouse, pType))
+					continue;
+
+				std::vector<int> missing = ::MissingTypePrerequisites(pHouse, pType);
+				const size_t direct = missing.size();
+
+				for (size_t mi = 0; mi < direct; ++mi)
+				{
+					const int mIdx = missing[mi];
+					auto const pMissing = (mIdx >= 0 && mIdx < BuildingTypeClass::Array.Count)
+						? BuildingTypeClass::Array.GetItem(mIdx)
+						: nullptr;
+
+					if (pMissing && !::CanBuildUnderHumanRules(pHouse, pMissing))
+					{
+						const std::vector<int> deeper = ::MissingTypePrerequisites(pHouse, pMissing);
+						missing.insert(missing.end(), deeper.begin(), deeper.end());
+					}
+				}
+
+				if (!missing.empty() && missing.size() < fewestMissing)
+				{
+					fewestMissing = missing.size();
+					outMissingPrereqBldIndices = std::move(missing);
+				}
+			}
+
+			if (crossingBuildable)
+				outMissingPrereqBldIndices.clear();
+		}
+	}
+
+	int GetOpCrossingDangerPenaltyForV2(HouseClass* pHouse, const TechnoTypeClass* pType) noexcept
+	{
+		return (pHouse && pType) ? ::OpCrossingDangerPenalty(pHouse, pType) : 0;
 	}
 
 	bool TryBookCommanderLandTaxi(HouseClass* pHouse, InfantryClass* pInf, CellStruct goalCell, int landZone, bool specialistEnter) noexcept

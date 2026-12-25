@@ -106,7 +106,14 @@ namespace NeuralAIv1Muscles
 	CellStruct FindSafeLandingCell(HouseClass* pHouse, CellStruct nearCell, int targetZone, bool airborne) noexcept;
 	bool CanHouseCarryNow(HouseClass* pHouse, const TechnoTypeClass* pType, CellStruct from, CellStruct to) noexcept;
 	bool CanHouseCarryWithOwnedTransport(HouseClass* pHouse, const TechnoTypeClass* pType, CellStruct from, CellStruct to) noexcept;
+	bool CanHouseReachGroundByTransportForV2(HouseClass* pHouse, CellStruct from, CellStruct to) noexcept;
+	bool IsWaterOrAirPassengerTransportTypeForV2(const TechnoTypeClass* pType) noexcept;
 	void NoteCommanderCrossingNeed(HouseClass* pHouse, CellStruct from, CellStruct to, int passSize) noexcept;
+	void NoteCommanderWaterDemandForV2(HouseClass* pHouse, CellStruct from, CellStruct to, int passSize, int addWaitingSize) noexcept;
+	void QueryWaterCrossingDemandForV2(HouseClass* pHouse, int& outWaitingTotalSize, int& outMaxWaitingUnitSize,
+		int& outSurfaceDanger, int& outAirDanger, std::vector<const TechnoTypeClass*>& outNeedTypes,
+		std::vector<int>& outMissingPrereqBldIndices) noexcept;
+	int GetOpCrossingDangerPenaltyForV2(HouseClass* pHouse, const TechnoTypeClass* pType) noexcept;
 	bool TryBookCommanderLandTaxi(HouseClass* pHouse, InfantryClass* pInf, CellStruct goalCell, int landZone, bool specialistEnter) noexcept;
 	bool IsFootInLandTaxi(const HouseClass* pHouse, DWORD uid) noexcept;
 	bool IsFootInTransportOp(const HouseClass* pHouse, DWORD uid) noexcept;
