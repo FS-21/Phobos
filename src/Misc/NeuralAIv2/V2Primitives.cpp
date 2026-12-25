@@ -1811,9 +1811,46 @@ namespace NeuralAIv2
 					const bool isEngInf = pInfType && pInfType->Engineer;
 					const bool nodeHasKnownEnemyBlds = targetNodeId < graph.NodeCount
 						&& graph.NodeStats[targetNodeId].EnemyBuildingCost > 0;
-					const bool allowEmbeddedWaveEng = isEngInf && nodeHasKnownEnemyBlds
+					bool allowEmbeddedWaveEng = isEngInf && nodeHasKnownEnemyBlds
 						&& (primitive == V2PrimitiveId::AttackZone
 							|| primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone);
+
+					// Never hijack an Engineer for enemy-base assault waves while free neutral tech landmarks
+					// (Oil Derricks, Hospitals, etc.) remain uncaptured on the Engineer's own landmass (critical for S07 & early FULL).
+					if (allowEmbeddedWaveEng)
+					{
+						const int engLandZone = MapClass::Instance.GetMovementZoneType(
+							pInf->GetMapCoords(), MovementZone::Normal, pInf->OnBridge);
+
+						for (auto const pBld : BuildingClass::Array)
+						{
+							if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type
+								|| !pBld->Type->Capturable || pBld->Type->InvisibleInGame || pBld->Type->CanBeOccupied)
+							{
+								continue;
+							}
+
+							if (pBld->Owner && !pBld->Owner->IsNeutral())
+								continue;
+
+							const bool isNeutralTech = !pBld->Type->ConstructionYard
+								&& (pBld->Type->ProduceCashAmount > 0
+									|| pBld->Type->Hospital
+									|| pBld->Type->Armory
+									|| pBld->Type->TechLevel < 0);
+
+							if (!isNeutralTech)
+								continue;
+
+							const int techZone = BuildingGroundZoneV2(pBld);
+
+							if (engLandZone <= 1 || techZone <= 1 || engLandZone == techZone)
+							{
+								allowEmbeddedWaveEng = false;
+								break;
+							}
+						}
+					}
 
 					if ((primitive == V2PrimitiveId::ScoutZone && (isEngInf || isSpyInf))
 						|| ((primitive == V2PrimitiveId::AttackZone
@@ -1823,12 +1860,15 @@ namespace NeuralAIv2
 						continue;
 					}
 
-					// Never pull an Engineer away from a capture already in progress or right next to it
-					// on the same ground landmass (prevents re-ferrying landed Engineers off a tech island).
+					// Never pull an Engineer away from a capture already in progress, booked in a LandTaxi,
+					// or right next to a capturable on the same ground landmass.
 					if (pInfType && pInfType->Engineer)
 					{
-						if (pInf->CurrentMission == Mission::Enter)
+						if (pInf->CurrentMission == Mission::Enter
+							|| NeuralAIv1Muscles::IsFootInLandTaxi(pHouse, pInf->UniqueID))
+						{
 							continue;
+						}
 
 						const CellStruct engCell = pInf->GetMapCoords();
 						const int engZone = MapClass::Instance.GetMovementZoneType(engCell, MovementZone::Normal, pInf->OnBridge);
