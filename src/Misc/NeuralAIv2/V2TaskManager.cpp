@@ -62,6 +62,9 @@ namespace NeuralAIv2
 					|| pBldType->ConstructionYard;
 			case V2BuildDirectiveKind::FortifyGround:
 			{
+				if (pBldType->BaseNormal && !pBldType->Explodes && pBldType->PowerBonus > pBldType->PowerDrain)
+					return true;
+
 				if (!pBldType->IsBaseDefense)
 					return false;
 
@@ -1128,6 +1131,21 @@ namespace NeuralAIv2
 
 				if (d.BuildingsPlaced >= d.BuildingsWanted)
 					d = ZoneBuildDirective {};
+
+				return;
+			}
+
+			// Stepping-stone or turret-creep placed mid-crawl toward a remote ExpandBase/ForwardFactory/FortifyGround anchor:
+			// keep the directive & task alive so the base-crawl / offensive turret-creep chain finishes reaching d.AnchorCell!
+			if (d.Kind == V2BuildDirectiveKind::ExpandBase
+				|| d.Kind == V2BuildDirectiveKind::ForwardFactory
+				|| d.Kind == V2BuildDirectiveKind::FortifyGround)
+			{
+				if (d.UntilFrame < now + 1800)
+					d.UntilFrame = now + 1800;
+
+				if (auto* const pTask = FindActiveTask(*pState, d.TaskId))
+					pTask->LastProgressFrame = now;
 
 				return;
 			}

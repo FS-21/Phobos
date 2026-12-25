@@ -3165,6 +3165,7 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 		: -1;
 
 	bool v2PlacingAtAllyHub = false;
+	CellStruct v2CrawlGoal = CellStruct::Empty;
 
 	// Strategic plan anchors (UpdateStrategicPlans): defenses of a new island ConYard go next to
 	// it (Island Hold), a second repair station next to our structure closest to the front
@@ -3192,7 +3193,6 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 
 		if (hasV2Directive)
 		{
-			center = v2DirectiveAnchor;
 			targetExpansionZone = (v2DirectiveZone >= 0) ? v2DirectiveZone : -1;
 			creepFrontGoal = CellStruct::Empty;
 
@@ -3227,6 +3227,61 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 					v2PlacingAtAllyHub = true;
 					break;
 				}
+			}
+
+			CellStruct bestV2OwnAnchor = CellStruct::Empty;
+			int bestV2OwnDist = INT_MAX;
+
+			if (!v2PlacingAtAllyHub && !isNavalBld)
+			{
+				for (auto const pOwnBld : pHouse->Buildings)
+				{
+					if (!pOwnBld || pOwnBld->InLimbo || !pOwnBld->IsAlive || !pOwnBld->Type
+						|| pOwnBld->Type->Insignificant || pOwnBld->Type->InvisibleInGame
+						|| pOwnBld->CurrentMission == Mission::Selling || pOwnBld->QueuedMission == Mission::Selling)
+					{
+						continue;
+					}
+
+					if (!pOwnBld->Type->BaseNormal && !pOwnBld->Type->ConstructionYard
+						&& !BuildingTypeExt::IsAIBaseNormal(pOwnBld->Type))
+					{
+						continue;
+					}
+
+					const CellStruct bc = pOwnBld->GetMapCoords();
+
+					if (v2DirectiveZone > 1
+						&& MapClass::Instance.GetMovementZoneType(bc, MovementZone::Normal, pOwnBld->OnBridge) != v2DirectiveZone)
+					{
+						continue;
+					}
+
+					const int d = std::abs(bc.X - v2DirectiveAnchor.X) + std::abs(bc.Y - v2DirectiveAnchor.Y);
+
+					if (d < bestV2OwnDist)
+					{
+						bestV2OwnDist = d;
+						bestV2OwnAnchor = bc;
+					}
+				}
+			}
+
+			// Remote same-landmass ExpandFortify target (> 14 cells from nearest own BaseNormal building):
+			// anchor stepping stones (Power Plants, Factories, Defenses) at our most forward owned structure
+			// toward v2DirectiveAnchor and base-crawl step-by-step. Refineries wait for the crawl to reach
+			// <= 14 cells so they place on reachable ore without killing the directive mid-crawl.
+			if (!v2PlacingAtAllyHub && !isNavalBld && bestV2OwnAnchor != CellStruct::Empty && bestV2OwnDist > 14)
+			{
+				if (!pBuildingType->Refinery)
+				{
+					center = bestV2OwnAnchor;
+					v2CrawlGoal = v2DirectiveAnchor;
+				}
+			}
+			else
+			{
+				center = v2DirectiveAnchor;
 			}
 
 			if (directionalAttackedBld != CellStruct::Empty && directionalAttackedBld.DistanceFrom(center) > 16.0)
@@ -4697,9 +4752,11 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 					}
 				}
 
-				const CellStruct pullGoal = (isSteppingStoneExpander && !isResourceBld && stoneGoal != CellStruct::Empty)
-					? stoneGoal
-					: (oreTreeCell != CellStruct::Empty ? oreTreeCell : nearestOreCell);
+				const CellStruct pullGoal = (v2CrawlGoal != CellStruct::Empty && !pBuildingType->Refinery)
+					? v2CrawlGoal
+					: ((isSteppingStoneExpander && !isResourceBld && stoneGoal != CellStruct::Empty)
+						? stoneGoal
+						: (oreTreeCell != CellStruct::Empty ? oreTreeCell : nearestOreCell));
 
 				// The refinery of a remote yard without one stands where that yard counts it: within
 				// RefineryHubCells of it, on its land, and within RefineryHubFieldCells of its field.
@@ -4748,7 +4805,11 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 					// Ore/Gem patch (or toward the enemy base: offensive crawl).
 					const int distToOre
 						= std::abs(candidate.X - pullGoal.X) + std::abs(candidate.Y - pullGoal.Y);
-					const int orePull = std::clamp(52 + (crawlBias / 8), 32, 95);
+					int orePull = std::clamp(52 + (crawlBias / 8), 32, 95);
+
+					if (v2CrawlGoal != CellStruct::Empty && pullGoal == v2CrawlGoal)
+						orePull = std::max(orePull, 85);
+
 					spatialScore -= distToOre * orePull;
 
 					// Next to its tree, never hugging it: the cells around a tree are where it grows
@@ -5035,16 +5096,30 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 					// Enemy frontline!)
 					const bool stepFactoryToOre = !frontFactory && (nearestOreCell != CellStruct::Empty && bestOreDist > 10
 						&& (pHouse->CountResourceDestinations < 3 || Unsorted::CurrentFrame > 2400));
-					const CellStruct facGoal = stepFactoryToOre
-						? nearestOreCell
-						: (enemyTargetCell != CellStruct::Empty ? enemyTargetCell : nearestOreCell);
+					const CellStruct facGoal = (v2CrawlGoal != CellStruct::Empty)
+						? v2CrawlGoal
+						: (stepFactoryToOre
+							? nearestOreCell
+							: (enemyTargetCell != CellStruct::Empty ? enemyTargetCell : nearestOreCell));
 					const int distToGoal = std::abs(candidate.X - facGoal.X) + std::abs(candidate.Y - facGoal.Y);
-					const int fwdPull = stepFactoryToOre ? std::clamp(38 + (crawlBias / 10), 24, 75)
-														: std::clamp(22 + (crawlBias / 12), 12, 55);
+					int fwdPull = stepFactoryToOre ? std::clamp(38 + (crawlBias / 10), 24, 75)
+												: std::clamp(22 + (crawlBias / 12), 12, 55);
+
+					if (v2CrawlGoal != CellStruct::Empty)
+						fwdPull = std::max(fwdPull, 75);
+
 					spatialScore -= distToGoal * fwdPull;
 
-					if (enableBaseCrawl && radius >= 2 && radius <= 12)
+					if ((enableBaseCrawl || v2CrawlGoal != CellStruct::Empty) && radius >= 2 && radius <= 12)
 						spatialScore += 180;
+				}
+				else if (v2CrawlGoal != CellStruct::Empty && !pBuildingType->Refinery)
+				{
+					const int distToV2Crawl = std::abs(candidate.X - v2CrawlGoal.X) + std::abs(candidate.Y - v2CrawlGoal.Y);
+					spatialScore -= distToV2Crawl * 80;
+
+					if (radius >= 2 && radius <= 12)
+						spatialScore += 240;
 				}
 
 				if (creepFrontGoal != CellStruct::Empty && isGroundDefense)
