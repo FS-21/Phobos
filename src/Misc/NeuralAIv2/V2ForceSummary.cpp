@@ -12,6 +12,7 @@
 #include <InfantryClass.h>
 #include <InfantryTypeClass.h>
 #include <MapClass.h>
+#include <RulesClass.h>
 #include <SuperClass.h>
 #include <SuperWeaponTypeClass.h>
 #include <TechnoClass.h>
@@ -90,6 +91,54 @@ namespace NeuralAIv2
 			return pWeapon->Damage * burst * 60 / rof;
 		}
 
+		inline int32_t ComputeEffectiveWeaponRate(const TechnoTypeClass* pType, const WeaponTypeClass* pWeapon) noexcept
+		{
+			if (!pWeapon)
+				return 0;
+
+			int32_t baseRate = ComputeWeaponRate(pWeapon);
+
+			if (!pType || !pWeapon->Spawner || !pType->Spawns)
+				return baseRate;
+
+			const auto* pSpawn = pType->Spawns;
+			const int32_t nSpawns = std::max(1, pType->SpawnsNumber);
+			int32_t spawnRate = 0;
+
+			if (pSpawn->MissileSpawn)
+			{
+				int32_t mDmg = 0;
+
+				if (auto const pRules = RulesClass::Instance)
+				{
+					if (pRules->DMisl.Type == pSpawn)
+						mDmg = pRules->DMisl.Damage;
+					else if (pRules->V3Rocket.Type == pSpawn)
+						mDmg = pRules->V3Rocket.Damage;
+					else if (pRules->CMisl.Type == pSpawn)
+						mDmg = pRules->CMisl.Damage;
+				}
+
+				if (mDmg <= 0)
+				{
+					if (auto const* pSW = pSpawn->GetWeapon(0, false).WeaponType; pSW && pSW->Damage > 0)
+						mDmg = pSW->Damage;
+					else
+						mDmg = std::max(pWeapon->Damage, 150);
+				}
+
+				const int32_t effRof = std::max<int32_t>(30, std::max(pWeapon->ROF, pType->SpawnRegenRate / nSpawns));
+				spawnRate = static_cast<int32_t>(static_cast<int64_t>(mDmg) * nSpawns * 60 / effRof);
+			}
+			else if (auto const* pSW = pSpawn->GetWeapon(0, false).WeaponType; pSW && pSW->Damage > 0)
+			{
+				// Scale aircraft spawner fire rate conservatively (/2) for sortie flight turnaround
+				spawnRate = (ComputeWeaponRate(pSW) * nSpawns) / 2;
+			}
+
+			return std::max(baseRate, spawnRate);
+		}
+
 		int32_t ComputeCombatValueInt(const TechnoTypeClass* pType, bool requireAntiAir) noexcept
 		{
 			if (!pType)
@@ -108,7 +157,7 @@ namespace NeuralAIv2
 				if (requireAntiAir && (!pW->Projectile || !pW->Projectile->AA))
 					continue;
 
-				rate = std::max(rate, ComputeWeaponRate(pW));
+				rate = std::max(rate, ComputeEffectiveWeaponRate(pType, pW));
 			}
 
 			if (requireAntiAir && rate <= 0)
@@ -272,12 +321,28 @@ namespace NeuralAIv2
 			{
 				const auto* pW0 = pType->GetWeapon(0, false).WeaponType;
 				const auto* pW1 = pType->GetWeapon(1, false).WeaponType;
-				const int32_t maxRange = std::max(pW0 ? pW0->Range : 0, pW1 ? pW1->Range : 0);
+				auto surfaceWeaponRange = [](const WeaponTypeClass* pW) noexcept -> int32_t
+				{
+					if (!pW || pW->Damage <= 0)
+						return 0;
+
+					// Exclude AA-only weapons (AA=yes, AG=no) such as FlakWeapon / Medusa from NavalSiege range
+					if (pW->Projectile && pW->Projectile->AA && !pW->Projectile->AG)
+						return 0;
+
+					return pW->Range;
+				};
+				const int32_t maxSurfaceRange = std::max(surfaceWeaponRange(pW0), surfaceWeaponRange(pW1));
+				const bool isLongRangeNavalSpawner = pType->Spawns != nullptr
+					&& maxSurfaceRange >= 12 * Unsorted::LeptonsPerCell;
+
+				if (isLongRangeNavalSpawner)
+					return V2RoleId::NavalSiege;
 
 				if (pType->Underwater || pType->Cloakable || (pType->Sensors && pType->Cost < 1200))
 					return V2RoleId::SubASW;
 
-				if (pType->Spawns != nullptr || maxRange >= 8 * Unsorted::LeptonsPerCell || pType->Cost >= 1500)
+				if (maxSurfaceRange >= 10 * Unsorted::LeptonsPerCell || pType->Cost >= 1500)
 					return V2RoleId::NavalSiege;
 
 				return V2RoleId::NavalSurface;

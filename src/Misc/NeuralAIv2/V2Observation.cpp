@@ -255,6 +255,80 @@ namespace NeuralAIv2
 			return static_cast<int32_t>(RoundDivide64(static_cast<int64_t>(pWeapon->Damage) * burst * 15, rof));
 		}
 
+		void ResolveSpawnerWeaponStats(const TechnoTypeClass* pOwnerType, const WeaponTypeClass* pWeapon, bool isElite,
+			int32_t& outDamage, int32_t& outBurst, int32_t& outRof, int32_t& outDps,
+			const WarheadTypeClass*& outWarhead) noexcept
+		{
+			outDamage = pWeapon ? pWeapon->Damage : 0;
+			outBurst = pWeapon ? std::max(1, pWeapon->Burst) : 1;
+			outRof = pWeapon ? std::max(1, pWeapon->ROF) : 1;
+			outDps = WeaponDpsScaled(pWeapon);
+			outWarhead = pWeapon ? pWeapon->Warhead : nullptr;
+
+			if (!pOwnerType || !pWeapon || !pWeapon->Spawner || !pOwnerType->Spawns)
+				return;
+
+			const auto* pSpawn = pOwnerType->Spawns;
+			const int32_t nSpawns = std::max(1, pOwnerType->SpawnsNumber);
+
+			if (pSpawn->MissileSpawn)
+			{
+				int32_t mDmg = 0;
+				const WarheadTypeClass* mWh = nullptr;
+
+				if (auto const pRules = RulesClass::Instance)
+				{
+					if (pRules->DMisl.Type == pSpawn)
+					{
+						mDmg = isElite ? std::max(pRules->DMisl.Damage, pRules->DMisl.EliteDamage) : pRules->DMisl.Damage;
+						mWh = (isElite && pRules->DMislEliteWarhead) ? pRules->DMislEliteWarhead : pRules->DMislWarhead;
+					}
+					else if (pRules->V3Rocket.Type == pSpawn)
+					{
+						mDmg = isElite ? std::max(pRules->V3Rocket.Damage, pRules->V3Rocket.EliteDamage) : pRules->V3Rocket.Damage;
+						mWh = (isElite && pRules->V3EliteWarhead) ? pRules->V3EliteWarhead : pRules->V3Warhead;
+					}
+					else if (pRules->CMisl.Type == pSpawn)
+					{
+						mDmg = isElite ? std::max(pRules->CMisl.Damage, pRules->CMisl.EliteDamage) : pRules->CMisl.Damage;
+						mWh = (isElite && pRules->CMislEliteWarhead) ? pRules->CMislEliteWarhead : pRules->CMislWarhead;
+					}
+				}
+
+				if (mDmg <= 0)
+				{
+					if (auto const* pSW = pSpawn->GetWeapon(0, isElite).WeaponType; pSW && pSW->Damage > 0)
+					{
+						mDmg = pSW->Damage;
+						mWh = pSW->Warhead;
+					}
+					else
+					{
+						mDmg = std::max(pWeapon->Damage, 150);
+					}
+				}
+
+				outDamage = std::max(std::abs(outDamage), mDmg);
+				outBurst = std::max(outBurst, nSpawns);
+				outRof = std::max<int32_t>(30, std::max(pWeapon->ROF, pOwnerType->SpawnRegenRate / nSpawns));
+				outDps = std::max(outDps, static_cast<int32_t>(RoundDivide64(static_cast<int64_t>(outDamage) * nSpawns * 15, outRof)));
+
+				if (mWh)
+					outWarhead = mWh;
+			}
+			else if (auto const* pSW = pSpawn->GetWeapon(0, isElite).WeaponType; pSW && pSW->Damage > 0)
+			{
+				const int32_t swBurst = std::max(1, pSW->Burst);
+				const int32_t swDps = (WeaponDpsScaled(pSW) * nSpawns) / 2;
+				outDamage = std::max(std::abs(outDamage), std::abs(pSW->Damage) * swBurst);
+				outBurst = std::max(outBurst, nSpawns);
+				outDps = std::max(outDps, swDps);
+
+				if (pSW->Warhead)
+					outWarhead = pSW->Warhead;
+			}
+		}
+
 		bool DefaultEnemyBuildingKnown(const HouseClass* pHouse, const BuildingClass* pBld, const void*) noexcept
 		{
 			return IsEnemyBuildingKnownToV2(pHouse, pBld);
@@ -874,18 +948,25 @@ namespace NeuralAIv2
 			}
 		}
 
-		void EncodeWeaponBlockQ10(const WeaponTypeClass* pWeapon, int16_t* dst) noexcept
+		void EncodeWeaponBlockQ10(const TechnoTypeClass* pOwnerType, const WeaponTypeClass* pWeapon, int16_t* dst) noexcept
 		{
 			if (!pWeapon)
 				return;
 
+			int32_t effDamage = 0;
+			int32_t effBurst = 1;
+			int32_t effRof = 1;
+			int32_t effDps = 0;
+			const WarheadTypeClass* pEffWh = nullptr;
+			ResolveSpawnerWeaponStats(pOwnerType, pWeapon, false, effDamage, effBurst, effRof, effDps, pEffWh);
+
 			dst[0] = ACT_ONE;
-			dst[1] = Log1pScaledQ10(std::abs(pWeapon->Damage), 100);
+			dst[1] = Log1pScaledQ10(std::abs(effDamage), 100);
 			dst[2] = pWeapon->Damage < 0 ? ACT_ONE : 0;
 			dst[3] = Log1pScaledQ10(std::max(0, pWeapon->AmbientDamage), 50);
-			dst[4] = ScaleLinearQ10(std::max(1, pWeapon->Burst), 4, 2048);
-			dst[5] = Log1pScaledQ10(std::max(1, pWeapon->ROF), 60);
-			dst[6] = Log1pScaledQ10(WeaponDpsScaled(pWeapon), 100);
+			dst[4] = ScaleLinearQ10(std::max(1, effBurst), 4, 2048);
+			dst[5] = Log1pScaledQ10(std::max(1, effRof), 60);
+			dst[6] = Log1pScaledQ10(effDps, 100);
 			dst[7] = ScaleLinearQ10(std::max(0, pWeapon->Range), 256 * 12, 4096);
 			dst[8] = ScaleLinearQ10(std::max(0, pWeapon->MinimumRange), 256 * 6, 4096);
 			dst[9] = ScaleLinearQ10(std::max(0, pWeapon->Speed), 100, 2048);
@@ -905,24 +986,24 @@ namespace NeuralAIv2
 				dst[20] = ScaleLinearQ10(std::max(0, pProj->ROT), 40, 2048);
 			}
 
-			if (auto const pWh = pWeapon->Warhead)
+			if (pEffWh)
 			{
 				for (int a = 0; a < 11; ++a)
 				{
-					const int32_t vQ10 = DoubleToScaledInt(pWh->Verses[a], ACT_ONE);
+					const int32_t vQ10 = DoubleToScaledInt(pEffWh->Verses[a], ACT_ONE);
 					dst[21 + a] = ClampRangeQ10(vQ10, 0, 4096);
 				}
 
-				dst[32] = ClampRangeQ10(FloatToScaledInt(pWh->CellSpread, 256), 0, 4096);
-				dst[33] = ClampRangeQ10(FloatToScaledInt(pWh->PercentAtMax, ACT_ONE), 0, 2048);
-				dst[34] = pWh->Wall ? ACT_ONE : 0;
-				dst[35] = pWh->MindControl ? ACT_ONE : 0;
-				dst[36] = pWh->Temporal ? ACT_ONE : 0;
-				dst[37] = pWh->Parasite ? ACT_ONE : 0;
-				dst[38] = pWh->EMEffect ? ACT_ONE : 0;
-				dst[39] = pWh->Radiation ? ACT_ONE : 0;
-				dst[40] = pWh->Sonic ? ACT_ONE : 0;
-				dst[41] = pWh->AffectsAllies ? ACT_ONE : 0;
+				dst[32] = ClampRangeQ10(FloatToScaledInt(pEffWh->CellSpread, 256), 0, 4096);
+				dst[33] = ClampRangeQ10(FloatToScaledInt(pEffWh->PercentAtMax, ACT_ONE), 0, 2048);
+				dst[34] = pEffWh->Wall ? ACT_ONE : 0;
+				dst[35] = pEffWh->MindControl ? ACT_ONE : 0;
+				dst[36] = pEffWh->Temporal ? ACT_ONE : 0;
+				dst[37] = pEffWh->Parasite ? ACT_ONE : 0;
+				dst[38] = pEffWh->EMEffect ? ACT_ONE : 0;
+				dst[39] = pEffWh->Radiation ? ACT_ONE : 0;
+				dst[40] = pEffWh->Sonic ? ACT_ONE : 0;
+				dst[41] = pEffWh->AffectsAllies ? ACT_ONE : 0;
 			}
 		}
 
@@ -1979,24 +2060,36 @@ namespace NeuralAIv2
 		}
 
 		// Primary weapon [136..177] (42 dims) and Secondary weapon [178..219] (42 dims)
-		EncodeWeaponBlockQ10(pType->GetWeapon(0, false).WeaponType, &outTraits[136]);
-		EncodeWeaponBlockQ10(pType->GetWeapon(1, false).WeaponType, &outTraits[178]);
+		EncodeWeaponBlockQ10(pType, pType->GetWeapon(0, false).WeaponType, &outTraits[136]);
+		EncodeWeaponBlockQ10(pType, pType->GetWeapon(1, false).WeaponType, &outTraits[178]);
 
 		// Elite weapon upgrade summary & compact tactical signature [220..226] (7 dims)
 		auto const pElite0 = pType->GetWeapon(0, true).WeaponType;
 		auto const pElite1 = pType->GetWeapon(1, true).WeaponType;
-		const int32_t eliteDps = WeaponDpsScaled(pElite0) + WeaponDpsScaled(pElite1);
-		const int32_t baseDps = WeaponDpsScaled(pType->GetWeapon(0, false).WeaponType)
-			+ WeaponDpsScaled(pType->GetWeapon(1, false).WeaponType);
+		auto resolveDps = [pType](const WeaponTypeClass* pW, bool isElite) noexcept -> int32_t
+		{
+			int32_t d = 0, b = 1, r = 1, dps = 0;
+			const WarheadTypeClass* wh = nullptr;
+			ResolveSpawnerWeaponStats(pType, pW, isElite, d, b, r, dps, wh);
+			return dps;
+		};
+		const int32_t eliteDps = resolveDps(pElite0, true) + resolveDps(pElite1, true);
+		const int32_t baseDps = resolveDps(pType->GetWeapon(0, false).WeaponType, false)
+			+ resolveDps(pType->GetWeapon(1, false).WeaponType, false);
 
 		outTraits[220] = Log1pScaledQ10(eliteDps, 100);
 		outTraits[221] = baseDps > 0
 			? ClampRangeQ10(RoundDivide64(static_cast<int64_t>(eliteDps) * ACT_ONE, baseDps), 0, 4096)
 			: 0;
 		outTraits[222] = (pElite0 && pElite0->Projectile && pElite0->Projectile->AA) ? ACT_ONE : 0;
-		outTraits[223] = (pElite0 && pElite0->Warhead)
-			? ClampRangeQ10(FloatToScaledInt(pElite0->Warhead->CellSpread, 256), 0, 4096)
-			: 0;
+		{
+			int32_t ed = 0, eb = 1, er = 1, edps = 0;
+			const WarheadTypeClass* pEliteWh = nullptr;
+			ResolveSpawnerWeaponStats(pType, pElite0, true, ed, eb, er, edps, pEliteWh);
+			outTraits[223] = pEliteWh
+				? ClampRangeQ10(FloatToScaledInt(pEliteWh->CellSpread, 256), 0, 4096)
+				: 0;
+		}
 
 		// Deployer/FreeUnit bonus summary
 		if (pType->DeploysInto)

@@ -2176,15 +2176,22 @@ namespace NeuralAIv2
 				else if (!shipLegal.empty())
 				{
 					int minShipCost = INT32_MAX;
+					int maxShipCost = 0;
 
 					for (auto const& e : shipLegal)
 					{
 						if (e.Cost < minShipCost)
 							minShipCost = e.Cost;
+
+						if (e.Cost > maxShipCost)
+							maxShipCost = e.Cost;
 					}
 
+					// Let Q3 save for legal capital bombardment ships (e.g. $2000 Dreadnought/Carrier/Boomer)
+					// instead of blocking WAIT at $1600 and crowding out capital ships with cheap gunboats.
+					const int q3NoWaitFloor = std::max(2400, maxShipCost + 400);
 					const bool floatingCashNoWait = hasActiveIncome && !outPool.InBlackout && !savingForSoleMcv
-						&& money >= 1600 && minShipCost <= money;
+						&& money >= q3NoWaitFloor && minShipCost <= money;
 
 					if (floatingCashNoWait)
 						outPool.LayerAMask |= (1u << 3);
