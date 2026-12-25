@@ -2076,12 +2076,22 @@ namespace NeuralAIv2
 				RecruitCandidate cand {};
 				cand.Foot = pFoot;
 				cand.RoleId = static_cast<uint8_t>(role);
-				cand.Tier = (primitive == V2PrimitiveId::ScoutZone && (pType->Sensors || pType->SensorsSight > 0))
-					? (tier - 2)
-					: tier;
 				cand.Dist = ManhattanDist(pFoot->GetMapCoords(), targetCell);
 				cand.Uid = pFoot->UniqueID;
 				cand.Value = UnitValueEstimate(pType);
+				const bool fortifiedAttack = primitive == V2PrimitiveId::AttackZone
+					&& targetNodeId < graph.NodeCount
+					&& graph.NodeStats[targetNodeId].EnemyGroundDefVal > 0;
+				int32_t effTier = tier;
+
+				if (primitive == V2PrimitiveId::ScoutZone && (pType->Sensors || pType->SensorsSight > 0))
+					effTier -= 2;
+				else if (fortifiedAttack && role == V2RoleId::ArtillerySiege)
+					effTier -= 2;
+				else if (fortifiedAttack && role == V2RoleId::MBT && cand.Value >= 1000)
+					effTier -= 1;
+
+				cand.Tier = effTier;
 				pool.push_back(cand);
 			}
 
@@ -2521,7 +2531,7 @@ namespace NeuralAIv2
 		}
 
 		BuildingClass* FindNearestDamageableEnemyBuildingV2(const HouseClass* pHouse, FootClass* pFoot,
-			CellStruct center, int maxRadiusCells) noexcept
+			CellStruct center, int maxRadiusCells, bool preferBaseDefenses = false) noexcept
 		{
 			if (!pHouse || !pFoot || !pFoot->IsAlive || pFoot->InLimbo)
 				return nullptr;
@@ -2599,7 +2609,11 @@ namespace NeuralAIv2
 						score -= 2500;
 				}
 
-				if (pBld->Type->ToProtect)
+				if (preferBaseDefenses && pBld->Type->IsBaseDefense)
+				{
+					score += inRangeNow ? 2200 : 1800;
+				}
+				else if (pBld->Type->ToProtect)
 					score += 1200;
 				else if (pBld->Type->ConstructionYard)
 					score += 600;
@@ -4427,10 +4441,29 @@ namespace NeuralAIv2
 					}
 				}
 
+				const bool isArtySiege = r.RoleId == static_cast<uint8_t>(V2RoleId::ArtillerySiege);
+
+				if (isArtySiege)
+				{
+					if (auto* const pArtyLease = FindUnitLease(*pState, r.Foot->UniqueID))
+						pArtyLease->Flags |= V2LeaseFlag_StandoffArtillery;
+
+					if (task.RouteWaypoints.empty()
+						&& ManhattanDist(r.Foot->GetMapCoords(), anchorCell) <= 28)
+					{
+						if (BuildingClass* const pSiegeBld = FindNearestDamageableEnemyBuildingV2(pHouse, r.Foot, anchorCell, 22, true))
+						{
+							V2SyncArchiveTarget(r.Foot, pSiegeBld->GetMapCoords());
+							OrderFootAttackBuildingV2(r.Foot, pSiegeBld);
+							continue;
+						}
+					}
+				}
+
 				if (task.RouteWaypoints.empty()
 					&& ManhattanDist(r.Foot->GetMapCoords(), anchorCell) <= 16)
 				{
-					if (BuildingClass* const pNearBld = FindNearestDamageableEnemyBuildingV2(pHouse, r.Foot, anchorCell, 16))
+					if (BuildingClass* const pNearBld = FindNearestDamageableEnemyBuildingV2(pHouse, r.Foot, anchorCell, 16, isArtySiege))
 					{
 						V2SyncArchiveTarget(r.Foot, pNearBld->GetMapCoords());
 						OrderFootAttackBuildingV2(r.Foot, pNearBld);
@@ -5678,15 +5711,40 @@ namespace NeuralAIv2
 					}
 				}
 
+				const bool isStandoffArty = ((pLease->Flags & V2LeaseFlag_StandoffArtillery) != 0u)
+					|| (GetCachedRoleId(pFoot->GetTechnoType()) == V2RoleId::ArtillerySiege);
+
+				if (isStandoffArty
+					&& (task.Primitive == V2PrimitiveId::AttackZone
+						|| task.Primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone)
+					&& !pFoot->Target
+					&& distToAnchor <= 26
+					&& (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard
+						|| pFoot->CurrentMission == Mission::AttackMove || pFoot->CurrentMission == Mission::Move))
+				{
+					BuildingClass* pSiegeBld = FindNearestDamageableEnemyBuildingV2(pHouse, pFoot, task.AnchorCell, 22, true);
+
+					if (!pSiegeBld)
+						pSiegeBld = FindNearestDamageableEnemyBuildingV2(pHouse, pFoot, pFoot->GetMapCoords(), 18, true);
+
+					if (pSiegeBld)
+					{
+						V2SyncArchiveTarget(pFoot, pSiegeBld->GetMapCoords());
+						OrderFootAttackBuildingV2(pFoot, pSiegeBld);
+						anyActiveProgress = true;
+						continue;
+					}
+				}
+
 				if (isCombatTask && !pFoot->Target
 					&& (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard))
 				{
 					BuildingClass* pTargetBld = (distToAnchor <= 20)
-						? FindNearestDamageableEnemyBuildingV2(pHouse, pFoot, task.AnchorCell, 18)
+						? FindNearestDamageableEnemyBuildingV2(pHouse, pFoot, task.AnchorCell, 18, isStandoffArty)
 						: nullptr;
 
 					if (!pTargetBld)
-						pTargetBld = FindNearestDamageableEnemyBuildingV2(pHouse, pFoot, pFoot->GetMapCoords(), 12);
+						pTargetBld = FindNearestDamageableEnemyBuildingV2(pHouse, pFoot, pFoot->GetMapCoords(), 12, isStandoffArty);
 
 					if (pTargetBld)
 					{

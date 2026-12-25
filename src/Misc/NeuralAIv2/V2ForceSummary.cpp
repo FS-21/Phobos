@@ -690,6 +690,8 @@ namespace NeuralAIv2
 					sum.OwnTechTier = 100;
 				else if (pBT->Radar || pBT->Factory == AbstractType::AircraftType || pBT->TechLevel >= 4)
 					sum.OwnTechTier = std::max<int32_t>(sum.OwnTechTier, 55);
+				else if (pBT->Factory != AbstractType::None || pBT->TechLevel >= 2)
+					sum.OwnTechTier = std::max<int32_t>(sum.OwnTechTier, 25);
 
 				if (pBT->Bunker || pBT->Grinding)
 					sum.OwnBunkerOrGrinderCount++;
