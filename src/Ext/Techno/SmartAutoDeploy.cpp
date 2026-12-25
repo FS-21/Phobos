@@ -90,6 +90,11 @@ namespace
 		return false;
 	}
 
+	bool IsAirborneMoverType(const TechnoTypeClass* pT)
+	{
+		return pT && (pT->MovementZone == MovementZone::Fly || pT->JumpJet || pT->SpeedType == SpeedType::Winged);
+	}
+
 	double DistanceXY(const CoordStruct& a, const CoordStruct& b)
 	{
 		const double dx = static_cast<double>(a.X - b.X);
@@ -314,8 +319,10 @@ namespace
 		if (GeneralUtils::GetWarheadVersusArmor(pWeapon->Warhead, pFormType->Armor) <= 0.0)
 			return false;
 
-		const bool formIsAir = !(deployedForm && pFormType->DeployToLand)
-			&& (pFormType->SpeedType == SpeedType::Winged || pFormType->MovementZone == MovementZone::Fly);
+		const auto pFormTypeExt = TechnoTypeExt::Fetch(pFormType);
+		const bool landsInSameType = deployedForm && pFormType->DeployToLand
+			&& !pFormTypeExt->Convert_Deploy && !pFormTypeExt->Convert_Undeploy;
+		const bool formIsAir = !landsInSameType && IsAirborneMoverType(pFormType);
 		const bool formIsUnderwater = pFormType->Underwater;
 		const bool formIsNavalSurface = !formIsAir && !formIsUnderwater
 			&& (pFormType->Naval || pFormType->SpeedType == SpeedType::Float);
@@ -362,6 +369,41 @@ namespace
 				if (CanEnemyWeaponHitForm(pWeaponStruct->WeaponType, pEnemyType, pFormType, deployedForm))
 					return true;
 			}
+		}
+
+		return false;
+	}
+
+	bool HasNearbyHostileThreatToAirForm(TechnoClass* pSelf, TechnoTypeClass* pAirForm, int radiusLeptons)
+	{
+		if (!pSelf || !pAirForm || !pSelf->Owner)
+			return false;
+
+		for (auto const pEnemy : TechnoClass::Array)
+		{
+			if (!pEnemy || pEnemy == pSelf || !pEnemy->IsAlive || pEnemy->InLimbo)
+				continue;
+
+			if (pEnemy->TemporalTargetingMe || pEnemy->BeingWarpedOut || pEnemy->IsUnderEMP() || pEnemy->IsParalyzed())
+				continue;
+
+			if (!pEnemy->Owner || pSelf->Owner->IsAlliedWith(pEnemy->Owner) || pEnemy->Owner->IsNeutral())
+				continue;
+
+			if (auto const pBld = abstract_cast<BuildingClass*>(pEnemy))
+			{
+				if (pBld->CurrentMission == Mission::Construction || pBld->CurrentMission == Mission::Selling
+					|| (pBld->Type->Powered && !pBld->IsPowerOnline()))
+				{
+					continue;
+				}
+			}
+
+			if (pSelf->DistanceFrom(pEnemy) > radiusLeptons)
+				continue;
+
+			if (CanTargetDamageForm(pEnemy, pAirForm, false))
+				return true;
 		}
 
 		return false;
@@ -760,15 +802,24 @@ namespace SmartAutoDeploy
 			{
 				if (auto const pFoot = abstract_cast<FootClass*>(pThis))
 				{
+					if (!IsAirborneMoverType(pTypeExt->Convert_Deploy)
+						&& !TechnoExt::CanTechnoExistOnCell(pFoot, pTypeExt->Convert_Deploy))
+					{
+						return false;
+					}
+
 					if (auto const pUnit = abstract_cast<UnitClass*>(pFoot))
 					{
 						if (pUnit->Deploying || pUnit->Undeploying)
 							return false;
+
 						if (!UnitExt::HasAmmoToDeploy(pUnit))
 							return false;
 					}
+
 					return true;
 				}
+
 				return false;
 			}
 
@@ -841,13 +892,21 @@ namespace SmartAutoDeploy
 			{
 				if (auto const pFoot = abstract_cast<FootClass*>(pThis))
 				{
+					if (!IsAirborneMoverType(pTypeExt->Convert_Undeploy)
+						&& !TechnoExt::CanTechnoExistOnCell(pFoot, pTypeExt->Convert_Undeploy))
+					{
+						return false;
+					}
+
 					if (auto const pUnit = abstract_cast<UnitClass*>(pFoot))
 					{
 						if (pUnit->Deploying || pUnit->Undeploying)
 							return false;
 					}
+
 					return true;
 				}
+
 				return false;
 			}
 			else if (auto const pUnit = abstract_cast<UnitClass*>(pThis))
@@ -978,6 +1037,9 @@ namespace SmartAutoDeploy
 		AbstractClass* const pSavedDest = pFoot ? pFoot->Destination : nullptr;
 		AbstractClass* const pSavedArchive = pFoot ? pFoot->ArchiveTarget : nullptr;
 		const Mission savedMission = pThis->CurrentMission;
+		const Mission savedMegaMission = pFoot ? pFoot->MegaMission : Mission::None;
+		AbstractClass* const pSavedMegaDest = pFoot ? pFoot->MegaDestination : nullptr;
+		AbstractClass* const pSavedMegaTarget = pFoot ? pFoot->MegaTarget : nullptr;
 
 		const auto pType = pThis->GetTechnoType();
 		const auto pTypeExt = TechnoTypeExt::Fetch(pType);
@@ -1002,20 +1064,44 @@ namespace SmartAutoDeploy
 				if (pKeepTarget)
 					pThis->LastTarget = pKeepTarget;
 
-				if (pSavedDest && pFoot->Destination != pSavedDest)
-					pFoot->SetDestination(pSavedDest, true);
+				if (savedMegaMission != Mission::None)
+				{
+					pFoot->MegaMission = savedMegaMission;
+					pFoot->MegaDestination = pSavedMegaDest;
+					pFoot->MegaTarget = pSavedMegaTarget;
+
+					if (savedMegaMission == Mission::AttackMove && !pKeepTarget)
+						pFoot->HaveAttackMoveTarget = false;
+				}
+
+				AbstractClass* const pEffectiveDest = pSavedDest
+					? pSavedDest
+					: ((savedMegaMission == Mission::AttackMove)
+						? (pSavedMegaDest ? pSavedMegaDest : pSavedMegaTarget)
+						: nullptr);
+
+				if (pEffectiveDest)
+					pFoot->SetDestination(pEffectiveDest, true);
 
 				if (pSavedArchive && pFoot->ArchiveTarget != pSavedArchive)
 					pFoot->SetArchiveTarget(pSavedArchive);
 
-				if (savedMission != Mission::None && pThis->CurrentMission != savedMission)
+				Mission resumeMission = savedMission;
+				if (savedMission == Mission::Guard && savedMegaMission == Mission::AttackMove
+					&& pEffectiveDest && !pKeepTarget)
 				{
-					pThis->QueueMission(savedMission, false);
+					resumeMission = Mission::Move;
+				}
+
+				if (resumeMission != Mission::None && pThis->CurrentMission != resumeMission)
+				{
+					pThis->QueueMission(resumeMission, false);
 					pThis->NextMission();
 				}
 
 				return true;
 			}
+
 			return false;
 		}
 
@@ -1082,18 +1168,30 @@ namespace SmartAutoDeploy
 			return false;
 
 		const bool isAI = !pOwner->IsControlledByHuman();
-
-		// The Neural AI deploys and packs up its siege units itself (Micro.inl, slot 57); both at once
-		// made a Tick Tank deploy and pack up in a loop when an enemy stayed just out of its range.
-		if (isAI && NeuralAI::IsEnabledForHouse(pOwner))
-			return false;
-
-		const auto pTypeExt = TechnoTypeExt::Fetch(pThis->GetTechnoType());
-		const bool enabledOnCurrent = isAI ? pTypeExt->SmartAutoDeploy_AI.Get() : pTypeExt->SmartAutoDeploy_Player.Get();
-
+		const auto pType = pThis->GetTechnoType();
+		const auto pTypeExt = TechnoTypeExt::Fetch(pType);
 		const auto pAltType = GetAlternateType(pThis);
 		if (!pAltType)
 			return false;
+
+		// The Neural AI deploys and packs up its siege units, dug-in infantry, and deployable bunkers
+		// itself (Micro.inl, slot 57); allow SmartAutoDeploy only for mobile Convert.Deploy / Convert.Undeploy
+		// mode-switching units so Tick Tanks and Artillery never fight slot 57 in a loop.
+		if (isAI && NeuralAI::IsEnabledForHouse(pOwner))
+		{
+			const bool isMobileConvert = (pTypeExt->Convert_Deploy != nullptr || pTypeExt->Convert_Undeploy != nullptr)
+				&& pAltType != pType
+				&& pAltType->WhatAmI() != AbstractType::BuildingType
+				&& pType->WhatAmI() != AbstractType::BuildingType
+				&& pType->DeploysInto == nullptr
+				&& !(pAltType->OpenTopped && pAltType->Passengers > 0)
+				&& !(pType->OpenTopped && pType->Passengers > 0);
+
+			if (!isMobileConvert)
+				return false;
+		}
+
+		const bool enabledOnCurrent = isAI ? pTypeExt->SmartAutoDeploy_AI.Get() : pTypeExt->SmartAutoDeploy_Player.Get();
 
 		if (!enabledOnCurrent)
 		{
@@ -1144,6 +1242,14 @@ namespace SmartAutoDeploy
 				return SaveAndTransform(pThis, pTarget, SmartAutoDeployAction::Undeploy, false);
 		}
 
+		// ── Airborne safety takeoff: return to airborne form when no nearby anti-air threat exists ──
+		if (!IsAirborneMoverType(pType) && IsAirborneMoverType(pAltType)
+			&& pAltWeapon && CanFormDamageTarget(pAltType, pAltWeapon, pTarget)
+			&& !HasNearbyHostileThreatToAirForm(pThis, pAltType, 2560))
+		{
+			return SaveAndTransform(pThis, pTarget, SmartAutoDeployAction::Undeploy, false);
+		}
+
 		// ── Target Chase: undeploy to pursue fleeing target ──────────────
 		if (pTypeExt->SmartAutoDeploy_TargetChase || pAltTypeExt->SmartAutoDeploy_TargetChase)
 		{
@@ -1153,10 +1259,13 @@ namespace SmartAutoDeploy
 			{
 				const int currentWeaponIdx = GetFormWeaponIndex(pThis, pType, true, pTarget);
 				const bool canAttackCurrent = pThis->IsCloseEnough(pTarget, currentWeaponIdx);
+				const bool airStayingSafe = IsAirborneMoverType(pType) && !IsAirborneMoverType(pAltType)
+					&& CanFormDamageTarget(pType, pCurrentWeapon, pTarget)
+					&& !HasNearbyHostileThreatToAirForm(pThis, pType, 2560);
 
 				// Pursue target when it moves outside maximum weapon range.
 				// (Targets inside MinimumRange are handled exclusively by MinimumRange reposition above).
-				if (!canAttackCurrent && currentDist >= pCurrentWeapon->Range)
+				if (!canAttackCurrent && currentDist >= pCurrentWeapon->Range && !airStayingSafe)
 				{
 					shouldUndeploy = true;
 				}
@@ -1549,9 +1658,26 @@ namespace SmartAutoDeploy
 			&& ((pAltType->Underwater && !pType->Underwater)
 				|| (pAltType->Cloakable && !pType->Cloakable && pAltWeapon && !pAltWeapon->DecloakToFire));
 
+		const bool currentIsAirOnly = IsAirborneMoverType(pType) && !IsAirborneMoverType(pAltType);
+		const bool altIsAirOnly = !IsAirborneMoverType(pType) && IsAirborneMoverType(pAltType);
+
 		bool currentHasImmunityAdvantage = false;
 
 		if (!wantsToDeploy)
+		{
+			if (altIsAirOnly && altCanHit && !HasNearbyHostileThreatToAirForm(pThis, pAltType, 2560))
+			{
+				wantsToDeploy = true;
+				defensiveDeploy = true;
+			}
+			else if (currentIsAirOnly && currentCanHit && !insideCurrentMinRange
+				&& !HasNearbyHostileThreatToAirForm(pThis, pType, 2560))
+			{
+				currentHasImmunityAdvantage = true;
+			}
+		}
+
+		if (!wantsToDeploy && !currentHasImmunityAdvantage)
 		{
 			auto const pTargetTechno = abstract_cast<TechnoClass*>(pTarget);
 			if (pTargetTechno)
@@ -1855,8 +1981,11 @@ namespace SmartAutoDeploy
 			}
 		}
 
-		// Determine travel destination (movement Destination or distant Attack Target)
+		// Determine travel destination (movement Destination, AttackMove MegaDestination, or distant Attack Target)
 		AbstractClass* pTravelDest = pFoot->Destination;
+		if (!pTravelDest && pFoot->MegaMission == Mission::AttackMove && IsAliveAndValid(pFoot->MegaDestination))
+			pTravelDest = pFoot->MegaDestination;
+
 		if (IsAliveAndValid(pThis->Target))
 		{
 			if (!pTravelDest || pThis->DistanceFrom(pThis->Target) > pThis->DistanceFrom(pTravelDest))
@@ -1905,21 +2034,51 @@ namespace SmartAutoDeploy
 				chasingDistantTarget = true;
 		}
 
-		if (distToTravelDest < minTravelDistLeptons && !resumingAfterOpportunityFire && !chasingDistantTarget)
+		bool crossesImpassableTerrain = false;
+		if (pType != pAltType && !IsAirborneMoverType(pType)
+			&& (IsAirborneMoverType(pAltType)
+				|| pAltType->SpeedType == SpeedType::Hover
+				|| pAltType->MovementZone == MovementZone::Amphibious
+				|| pAltType->MovementZone == MovementZone::AmphibiousDestroyer
+				|| pAltType->MovementZone == MovementZone::AmphibiousCrusher))
+		{
+			const CellStruct currCell = pFoot->GetMapCoords();
+			const CellStruct destCell = CellClass::Coord2Cell(pTravelDest->GetCoords());
+			const int currZone = MapClass::Instance.GetMovementZoneType(currCell, pType->MovementZone, pFoot->OnBridge);
+			const int destZone = MapClass::Instance.GetMovementZoneType(destCell, pType->MovementZone, false);
+			if (currZone != destZone)
+			{
+				if (IsAirborneMoverType(pAltType))
+				{
+					crossesImpassableTerrain = true;
+				}
+				else
+				{
+					const int altCurrZone = MapClass::Instance.GetMovementZoneType(currCell, pAltType->MovementZone, pFoot->OnBridge);
+					const int altDestZone = MapClass::Instance.GetMovementZoneType(destCell, pAltType->MovementZone, false);
+					crossesImpassableTerrain = (altCurrZone > 1 && altCurrZone == altDestZone);
+				}
+			}
+		}
+
+		if (distToTravelDest < minTravelDistLeptons && !resumingAfterOpportunityFire && !chasingDistantTarget && !crossesImpassableTerrain)
 			return false;
 
-		bool shouldTransformForTravel = false;
-		if (pType != pAltType && pTypeExt->SmartAutoDeploy_Travel != pAltTypeExt->SmartAutoDeploy_Travel)
+		bool shouldTransformForTravel = crossesImpassableTerrain;
+		if (!shouldTransformForTravel)
 		{
-			shouldTransformForTravel = pAltTypeExt->SmartAutoDeploy_Travel.Get();
-		}
-		else
-		{
-			shouldTransformForTravel = (pType == pAltType)
-				? (currentlyDeployed && (currentSpeed > 0 || pType->MovementZone == MovementZone::Fly))
-				: ((altSpeed > currentSpeed) ||
-					(pAltType->MovementZone == MovementZone::Fly && pType->MovementZone != MovementZone::Fly) ||
-					(pAltType->SpeedType == SpeedType::Hover && pType->SpeedType != SpeedType::Hover && pType->SpeedType != SpeedType::Winged));
+			if (pType != pAltType && pTypeExt->SmartAutoDeploy_Travel != pAltTypeExt->SmartAutoDeploy_Travel)
+			{
+				shouldTransformForTravel = pAltTypeExt->SmartAutoDeploy_Travel.Get();
+			}
+			else
+			{
+				shouldTransformForTravel = (pType == pAltType)
+					? (currentlyDeployed && (currentSpeed > 0 || pType->MovementZone == MovementZone::Fly))
+					: ((altSpeed > currentSpeed) ||
+						(IsAirborneMoverType(pAltType) && !IsAirborneMoverType(pType)) ||
+						(pAltType->SpeedType == SpeedType::Hover && pType->SpeedType != SpeedType::Hover && pType->SpeedType != SpeedType::Winged));
+			}
 		}
 
 		if (shouldTransformForTravel)
@@ -1970,16 +2129,18 @@ namespace SmartAutoDeploy
 			}
 		}
 
+		const bool groundWithAirAlt = !IsAirborneMoverType(pType) && IsAirborneMoverType(pAltType);
+
 		if (pThis->Target || pThis->CurrentMission == Mission::Attack || pThis->CurrentMission == Mission::Move)
 			return false;
 
 		auto const pFoot = abstract_cast<FootClass*>(pThis);
 		if (pFoot)
 		{
-			if (pFoot->Destination)
+			if (pFoot->Locomotor && pFoot->Locomotor->Is_Moving_Now())
 				return false;
 
-			if (pFoot->Locomotor && pFoot->Locomotor->Is_Moving_Now())
+			if (pFoot->Destination && !groundWithAirAlt)
 				return false;
 		}
 
@@ -1998,6 +2159,9 @@ namespace SmartAutoDeploy
 		{
 			pExt->SmartAutoDeploy_IdleTimer.Stop();
 			ResetSmartAutoDeployState(pExt);
+			if (groundWithAirAlt && pFoot && (pFoot->Destination || (pFoot->MegaMission == Mission::AttackMove && pFoot->MegaDestination)))
+				return ExecuteTravelTransformation(pThis, !currentlyDeployed, nullptr);
+
 			return ExecuteTransformation(pThis, !currentlyDeployed);
 		}
 
