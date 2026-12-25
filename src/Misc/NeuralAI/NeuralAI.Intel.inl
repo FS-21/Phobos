@@ -1222,6 +1222,54 @@ namespace
 				if (type == AbstractType::UnitType && !isNaval && !HasFactoryRoadOut(pHouse, pBld))
 					distSq += ClosedInFactoryDistanceSq;
 
+				// For V2 shipyards, strongly prefer a yard whose water zone actually reaches enemy navy or
+				// coastal bombardment range around goalCoords (e.g. an offensive outpost yard over a dead canal).
+				if (type == AbstractType::UnitType && isNaval && NeuralAIv2::UseV2Commander(pHouse))
+				{
+					int yardWz = MapClass::Instance.GetMovementZoneType(pBld->GetMapCoords(), MovementZone::Water, false);
+
+					if (yardWz <= 1)
+					{
+						const CellStruct yc = pBld->GetMapCoords();
+
+						for (int dy = -2; dy <= 2 && yardWz <= 1; ++dy)
+						{
+							for (int dx = -2; dx <= 2 && yardWz <= 1; ++dx)
+							{
+								const CellStruct nc { static_cast<short>(yc.X + dx), static_cast<short>(yc.Y + dy) };
+
+								if (MapClass::Instance.CoordinatesLegal(nc))
+									yardWz = MapClass::Instance.GetMovementZoneType(nc, MovementZone::Water, false);
+							}
+						}
+					}
+
+					bool reachesGoalWater = false;
+
+					if (yardWz > 1)
+					{
+						for (int dy = -24; dy <= 24 && !reachesGoalWater; dy += 3)
+						{
+							for (int dx = -24; dx <= 24 && !reachesGoalWater; dx += 3)
+							{
+								if (dx * dx + dy * dy > 24 * 24)
+									continue;
+
+								const CellStruct gc { static_cast<short>(goalCoords.X + dx), static_cast<short>(goalCoords.Y + dy) };
+
+								if (MapClass::Instance.CoordinatesLegal(gc)
+									&& MapClass::Instance.GetMovementZoneType(gc, MovementZone::Water, false) == yardWz)
+								{
+									reachesGoalWater = true;
+								}
+							}
+						}
+					}
+
+					if (!reachesGoalWater)
+						distSq += ClosedInFactoryDistanceSq;
+				}
+
 				if (distSq < bestDistanceSq)
 				{
 					bestDistanceSq = distSq;

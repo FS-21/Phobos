@@ -448,6 +448,138 @@ namespace NeuralAIv2
 			return static_cast<uint32_t>(owners & (~owners + 1u));
 		}
 
+		bool IsAmphibiousLandCapableNavalV2(const UnitTypeClass* pUnit) noexcept
+		{
+			if (!pUnit || !pUnit->Naval)
+				return false;
+
+			return pUnit->SpeedType == SpeedType::Amphibious
+				|| pUnit->SpeedType == SpeedType::Hover
+				|| pUnit->MovementZone == MovementZone::Amphibious
+				|| pUnit->MovementZone == MovementZone::AmphibiousCrusher
+				|| pUnit->MovementZone == MovementZone::AmphibiousDestroyer;
+		}
+
+		int GetLandBombardRangeCellsV2(const UnitTypeClass* pUnit) noexcept
+		{
+			if (!pUnit)
+				return 0;
+
+			int bestRangeCells = 0;
+
+			for (int slot = 0; slot < 2; ++slot)
+			{
+				const WeaponTypeClass* const pW = pUnit->GetWeapon(slot, false).WeaponType;
+
+				if (!pW)
+					continue;
+
+				if (pW->Spawner)
+				{
+					const int cells = std::max(0, pW->Range / Unsorted::LeptonsPerCell);
+
+					if (cells > bestRangeCells)
+						bestRangeCells = cells;
+
+					continue;
+				}
+
+				if (pW->Damage <= 0)
+					continue;
+
+				if (pW->Projectile && !pW->Projectile->AG && pW->Projectile->AA)
+					continue;
+
+				if (pW->Projectile && pW->Projectile->Level)
+					continue;
+
+				const int cells = std::max(0, pW->Range / Unsorted::LeptonsPerCell);
+
+				if (cells > bestRangeCells)
+					bestRangeCells = cells;
+			}
+
+			return bestRangeCells;
+		}
+
+		bool CanUnitShootAirV2(const UnitTypeClass* pUnit) noexcept
+		{
+			if (!pUnit)
+				return false;
+
+			for (int slot = 0; slot < 2; ++slot)
+			{
+				const WeaponTypeClass* const pW = pUnit->GetWeapon(slot, false).WeaponType;
+
+				if (pW && pW->Damage > 0 && pW->Projectile && pW->Projectile->AA)
+					return true;
+			}
+
+			return false;
+		}
+
+		int IntegerSqrtFloorV2(int n) noexcept
+		{
+			if (n <= 0)
+				return 0;
+
+			int r = 0;
+
+			while ((r + 1) * (r + 1) <= n)
+				++r;
+
+			return r;
+		}
+
+		int GetWaterZoneNearCellV2(CellStruct cell, int radius) noexcept
+		{
+			if (cell == CellStruct::Empty)
+				return -1;
+
+			if (MapClass::Instance.CoordinatesLegal(cell))
+			{
+				const int z0 = MapClass::Instance.GetMovementZoneType(cell, MovementZone::Water, false);
+
+				if (z0 > 1)
+					return z0;
+			}
+
+			for (int r = 1; r <= radius; ++r)
+			{
+				for (int dy = -r; dy <= r; ++dy)
+				{
+					for (int dx = -r; dx <= r; ++dx)
+					{
+						if (std::abs(dx) != r && std::abs(dy) != r)
+							continue;
+
+						const CellStruct cand { static_cast<short>(cell.X + dx), static_cast<short>(cell.Y + dy) };
+
+						if (!MapClass::Instance.CoordinatesLegal(cand))
+							continue;
+
+						const int z = MapClass::Instance.GetMovementZoneType(cand, MovementZone::Water, false);
+
+						if (z > 1)
+							return z;
+					}
+				}
+			}
+
+			return -1;
+		}
+
+		bool IsZoneInListV2(const std::vector<int>& zones, int z) noexcept
+		{
+			return z > 1 && std::find(zones.begin(), zones.end(), z) != zones.end();
+		}
+
+		void AddUniqueZoneV2(std::vector<int>& zones, int z) noexcept
+		{
+			if (z > 1 && std::find(zones.begin(), zones.end(), z) == zones.end())
+				zones.push_back(z);
+		}
+
 		bool IsUnbuiltCrossFactionUnlockOrMissingMcvV2(HouseClass* pHouse, const V2CandEntry& e) noexcept
 		{
 			if (!pHouse || !e.Type)
@@ -899,8 +1031,8 @@ namespace NeuralAIv2
 		bool enemyAirPresent = graph.Intel.EnemyAirThreatVal > 0 || graph.Intel.AirCombatActive != 0u;
 		int knownEnemyAirVal = std::max<int>(0, graph.Intel.EnemyAirThreatVal);
 		int knownEnemyAirBases = 0;
-		bool mapNeedsWaterTransport = pHouse->NumShipyards > 0;
-		bool mapHasUsefulWater = pHouse->NumShipyards > 0;
+		bool mapNeedsWaterTransport = false;
+		bool mapHasUsefulWater = false;
 		const uint8_t graphNodes = std::min<uint8_t>(graph.NodeCount, MAX_SPATIAL_NODES);
 		const int homeGroundZone = graphNodes > 0u ? graph.NodeMeta[0].GroundZone : -1;
 		int uncolonizedExpandNodes = 0;
@@ -923,6 +1055,12 @@ namespace NeuralAIv2
 			if (ni > 0u && (graph.EdgeMatrix[0][ni] & (EdgeBit::UsefulWaterCrossing | EdgeBit::BrokenBridge)) != 0u)
 				mapNeedsWaterTransport = true;
 
+			if (ni > 0u && homeGroundZone > 1 && graph.NodeMeta[ni].GroundZone > 1
+				&& graph.NodeMeta[ni].GroundZone != homeGroundZone)
+			{
+				mapNeedsWaterTransport = true;
+			}
+
 			if (ni > 0u && graph.NodeStats[ni].OwnBuildingCost == 0 && graph.NodeStats[ni].EnemyBuildingCost == 0)
 			{
 				const bool hasOre = graph.NodeStats[ni].FogFairOreVal > 0
@@ -933,6 +1071,187 @@ namespace NeuralAIv2
 				if (hasOre || otherIsland)
 					uncolonizedExpandNodes++;
 			}
+		}
+
+		// Per-water-zone enemy naval & exact coastal bombardment distance (fog-fair, mod-agnostic):
+		// prevents building Shipyards or trapped combat fleets inside enclosed canals/ponds while
+		// supporting forward offensive-outpost Shipyards, amphibious land-capable ships (e.g. ADVDEST),
+		// destroyable low-bridge breakouts (SeaLaneSpan), and exact per-unit INI weapon range checks.
+		std::vector<int> enemyNavalWaterZones;
+		std::vector<std::pair<int, int>> minEnemyBldDistByWaterZone;
+		int knownHostileBuildings = 0;
+		int scannedBombardBlds = 0;
+
+		auto recordMinDistForWaterZone = [&](int wz, int distCells) noexcept
+		{
+			if (wz <= 1)
+				return;
+
+			for (auto& kv : minEnemyBldDistByWaterZone)
+			{
+				if (kv.first == wz)
+				{
+					if (distCells < kv.second)
+						kv.second = distCells;
+
+					return;
+				}
+			}
+
+			minEnemyBldDistByWaterZone.emplace_back(wz, distCells);
+		};
+
+		auto lookupMinDistForWaterZone = [&](int wz) noexcept -> int
+		{
+			if (wz <= 1)
+				return INT32_MAX;
+
+			for (auto const& kv : minEnemyBldDistByWaterZone)
+			{
+				if (kv.first == wz)
+					return kv.second;
+			}
+
+			return INT32_MAX;
+		};
+
+		for (auto const pBld : BuildingClass::Array)
+		{
+			if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Owner
+				|| pBld->Owner == pHouse || pBld->Owner->IsNeutral() || pHouse->IsAlliedWith(pBld->Owner))
+			{
+				continue;
+			}
+
+			if (!IsEnemyBuildingKnownToV2(pHouse, pBld))
+				continue;
+
+			if (pBld->Type->Factory == AbstractType::AircraftType || pBld->Type->Helipad)
+			{
+				enemyAirPresent = true;
+				knownEnemyAirBases++;
+			}
+
+			if (pBld->Type->Wall || pBld->Type->Insignificant)
+				continue;
+
+			++knownHostileBuildings;
+
+			if (pBld->Type->Naval)
+			{
+				AddUniqueZoneV2(enemyNavalWaterZones, GetWaterZoneNearCellV2(pBld->GetMapCoords(), 3));
+			}
+			else if (scannedBombardBlds < 40)
+			{
+				++scannedBombardBlds;
+				const CellStruct bc = pBld->GetMapCoords();
+
+				for (int dy = -24; dy <= 24; dy += 3)
+				{
+					for (int dx = -24; dx <= 24; dx += 3)
+					{
+						const int d2 = dx * dx + dy * dy;
+
+						if (d2 > 24 * 24)
+							continue;
+
+						const CellStruct wc { static_cast<short>(bc.X + dx), static_cast<short>(bc.Y + dy) };
+
+						if (!MapClass::Instance.CoordinatesLegal(wc))
+							continue;
+
+						const int wz = MapClass::Instance.GetMovementZoneType(wc, MovementZone::Water, false);
+
+						if (wz > 1 && NeuralAIv1Muscles::IsUsefulWaterCellForV2(wc))
+							recordMinDistForWaterZone(wz, IntegerSqrtFloorV2(d2));
+					}
+				}
+			}
+		}
+
+		for (auto const pEU : UnitClass::Array)
+		{
+			if (!pEU || !pEU->IsAlive || pEU->InLimbo || !pEU->Type || !pEU->Type->Naval
+				|| !pEU->Owner || pEU->Owner == pHouse || pEU->Owner->IsNeutral() || pHouse->IsAlliedWith(pEU->Owner))
+			{
+				continue;
+			}
+
+			if (IsCellKnownToV2(pHouse, pEU->GetMapCoords()))
+				AddUniqueZoneV2(enemyNavalWaterZones, GetWaterZoneNearCellV2(pEU->GetMapCoords(), 2));
+		}
+
+		// Propagate naval reachability across destroyable low bridges (a fleet can blow a low bridge to pass through)
+		NeuralAIv1Muscles::ExpandDestroyableLowBridgeZonesForV2(pHouse, enemyNavalWaterZones, minEnemyBldDistByWaterZone);
+
+		// Compute longest real ground-bombardment range among naval units our house can build (or owns)
+		int maxHouseShipLandRange = 0;
+
+		for (auto const pUT : UnitTypeClass::Array)
+		{
+			if (!pUT || !pUT->Naval || IsTransportUnitV2(pUT) || pUT->DeploysInto)
+				continue;
+
+			if ((ownHouseBit != 0u && pUT->InOwners(ownHouseBit)) || NeuralAIv1Muscles::CanBuildUnderHumanRules(pHouse, pUT))
+			{
+				const int r = GetLandBombardRangeCellsV2(pUT);
+
+				if (r > maxHouseShipLandRange)
+					maxHouseShipLandRange = r;
+			}
+		}
+
+		if (maxHouseShipLandRange == 0)
+			maxHouseShipLandRange = 8;
+
+		bool anyShipyardReachesEnemyNavy = false;
+		bool anyShipyardReachesEnemyShore = false;
+		bool anyShipyardUseful = false;
+		int bestShipyardMinEnemyBldDist = INT32_MAX;
+		int ownedNavalCombatShips = 0;
+		int ownedNavalAABoats = 0;
+
+		for (auto const pOwnB : pHouse->Buildings)
+		{
+			if (!pOwnB || !pOwnB->IsAlive || pOwnB->InLimbo || !pOwnB->Type
+				|| pOwnB->Type->Factory != AbstractType::UnitType || !pOwnB->Type->Naval)
+			{
+				continue;
+			}
+
+			const int sz = GetWaterZoneNearCellV2(pOwnB->GetMapCoords(), 3);
+			const bool hitsNavy = IsZoneInListV2(enemyNavalWaterZones, sz);
+			const int minDist = lookupMinDistForWaterZone(sz);
+			const bool hitsShore = minDist <= maxHouseShipLandRange + 1;
+			const bool unscoutedUseful = (knownHostileBuildings == 0)
+				&& NeuralAIv1Muscles::IsUsefulWaterCellForV2(pOwnB->GetMapCoords());
+
+			if (hitsNavy)
+				anyShipyardReachesEnemyNavy = true;
+
+			if (minDist < bestShipyardMinEnemyBldDist)
+				bestShipyardMinEnemyBldDist = minDist;
+
+			if (hitsShore)
+				anyShipyardReachesEnemyShore = true;
+
+			if (hitsNavy || hitsShore || unscoutedUseful)
+				anyShipyardUseful = true;
+		}
+
+		for (auto const pOwnU : UnitClass::Array)
+		{
+			if (!pOwnU || pOwnU->Owner != pHouse || !pOwnU->IsAlive || pOwnU->InLimbo || !pOwnU->Type
+				|| !pOwnU->Type->Naval || IsTransportUnitV2(pOwnU->Type) || pOwnU->Type->DeploysInto
+				|| IsAmphibiousLandCapableNavalV2(pOwnU->Type))
+			{
+				continue;
+			}
+
+			++ownedNavalCombatShips;
+
+			if (CanUnitShootAirV2(pOwnU->Type))
+				++ownedNavalAABoats;
 		}
 
 		const V2HouseRuntimeState* const pTaskState = GetHouseTaskStateConst(pHouse);
@@ -947,24 +1266,6 @@ namespace NeuralAIv2
 					hasActiveExpandTask = true;
 					break;
 				}
-			}
-		}
-
-		for (auto const pBld : BuildingClass::Array)
-		{
-			if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Owner
-				|| pBld->Owner == pHouse || pBld->Owner->IsNeutral() || pHouse->IsAlliedWith(pBld->Owner))
-			{
-				continue;
-			}
-
-			if (pBld->Type->Factory != AbstractType::AircraftType && !pBld->Type->Helipad)
-				continue;
-
-			if (IsEnemyBuildingKnownToV2(pHouse, pBld))
-			{
-				enemyAirPresent = true;
-				knownEnemyAirBases++;
 			}
 		}
 
@@ -1366,10 +1667,32 @@ namespace NeuralAIv2
 					const bool isInProg = pBld->ArrayIndex == inProg[0] || pBld->ArrayIndex == inProgDef;
 					const bool isNavalBld = pBld->Naval || pBld->SpeedType == SpeedType::Float;
 
-					if (!isInProg && isNavalBld
-						&& (!hasBuildableWater || !NeuralAIv1Muscles::CanPlaceNavalBuildingNow(pHouse, pBld)))
+					if (!isInProg && isNavalBld)
 					{
-						continue;
+						if (!hasBuildableWater)
+							continue;
+
+						const CellStruct plannedNavalCell = NeuralAIv1Muscles::GetPlannedNavalBuildCellForV2(pHouse, pBld);
+
+						if (plannedNavalCell == CellStruct::Empty)
+							continue;
+
+						if (pBld->Factory == AbstractType::UnitType)
+						{
+							const int pz = GetWaterZoneNearCellV2(plannedNavalCell, 3);
+							const bool plannedCombatUseful = IsZoneInListV2(enemyNavalWaterZones, pz)
+								|| (lookupMinDistForWaterZone(pz) <= maxHouseShipLandRange + 1)
+								|| (knownHostileBuildings == 0 && NeuralAIv1Muscles::IsUsefulWaterCellForV2(plannedNavalCell));
+
+							if (!plannedCombatUseful)
+							{
+								// In an enclosed canal/pond that reaches neither enemy navy nor enemy coast
+								// within our ships' real bombardment range, allow at most 1 Shipyard only if
+								// the map genuinely needs amphibious ferries.
+								if (!mapNeedsWaterTransport || pHouse->NumShipyards >= 1)
+									continue;
+							}
+						}
 					}
 
 					if (!isInProg && NeuralAIv1Muscles::IsProductionBanned(pHouse, 0, pBld->ArrayIndex))
@@ -2058,6 +2381,30 @@ namespace NeuralAIv2
 								continue;
 						}
 
+						if (isNaval && !IsTransportUnitV2(pUnit) && !pUnit->DeploysInto
+							&& !IsAmphibiousLandCapableNavalV2(pUnit))
+						{
+							// Never spam trapped water-only combat ships inside an enclosed pond/canal that
+							// reaches neither enemy ships nor enemy coast within weapon range (amphibious
+							// land-capable ships such as ADVDEST are exempt because they can walk onto land).
+							if (!anyShipyardUseful)
+								continue;
+
+							// When there is zero enemy navy in our Shipyards' reachable water zone(s), compare
+							// each ship's real INI land-bombardment range directly against min water->enemy distance
+							// (bestShipyardMinEnemyBldDist <= landRange + 1). Pure anti-ship ships (landRange == 0)
+							// are excluded unless providing limited AA defense against active enemy air.
+							if (!anyShipyardReachesEnemyNavy && knownHostileBuildings > 0)
+							{
+								const int landRange = GetLandBombardRangeCellsV2(pUnit);
+								const bool canShellEnemy = landRange > 0 && bestShipyardMinEnemyBldDist <= landRange + 1;
+								const bool allowDefensiveAA = enemyAirPresent && CanUnitShootAirV2(pUnit) && ownedNavalAABoats < 3;
+
+								if (!canShellEnemy && !allowDefensiveAA)
+									continue;
+							}
+						}
+
 						if (!enemyAirPresent && IsAAOnlyTechnoTypeV2(pUnit) && ownedAAOnlyUnits >= 1)
 							continue;
 					}
@@ -2189,9 +2536,13 @@ namespace NeuralAIv2
 
 					// Let Q3 save for legal capital bombardment ships (e.g. $2000 Dreadnought/Carrier/Boomer)
 					// instead of blocking WAIT at $1600 and crowding out capital ships with cheap gunboats.
+					// Keep WAIT available whenever our shipyards have no active naval enemy or already hold >= 6 ships
+					// so Q3 never forces endless fleet spam on land-dominant or enclosed-water maps.
 					const int q3NoWaitFloor = std::max(2400, maxShipCost + 400);
-					const bool floatingCashNoWait = hasActiveIncome && !outPool.InBlackout && !savingForSoleMcv
-						&& money >= q3NoWaitFloor && minShipCost <= money;
+					const bool q3NeedsActiveBuild = anyShipyardUseful
+						&& (anyShipyardReachesEnemyNavy || (anyShipyardReachesEnemyShore && ownedNavalCombatShips < 6));
+					const bool floatingCashNoWait = q3NeedsActiveBuild && hasActiveIncome && !outPool.InBlackout
+						&& !savingForSoleMcv && money >= q3NoWaitFloor && minShipCost <= money;
 
 					if (floatingCashNoWait)
 						outPool.LayerAMask |= (1u << 3);

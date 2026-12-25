@@ -136,6 +136,9 @@ namespace NeuralAIv1Muscles
 	BuildingClass* PickBridgeRepairHut(HouseClass* pHouse, int& outSpan) noexcept;
 	void NoteBridgeRepairWorker(HouseClass* pHouse, int spanIndex, TechnoClass* pWorker, bool dispatched) noexcept;
 	CellStruct PickBridgeDemolitionCell(HouseClass* pHouse, CellStruct nearCell, int maxDistCells) noexcept;
+	bool PickBridgeDemolitionForUnitV2(HouseClass* pHouse, TechnoClass* pUnit, CellStruct& outCell, bool& outIsSeaLane) noexcept;
+	void ExpandDestroyableLowBridgeZonesForV2(HouseClass* pHouse,
+		std::vector<int>& inOutEnemyNavalZones, std::vector<std::pair<int, int>>& inOutMinBldDistByZone) noexcept;
 	CellStruct ScoutStandoffCell(HouseClass* pHouse, CellStruct target, CellStruct home) noexcept;
 	void SendScoutHome(HouseClass* pHouse, FootClass* pFoot) noexcept;
 	void NoteRemnantLeadsForV2(HouseClass* pHouse) noexcept;
@@ -145,6 +148,7 @@ namespace NeuralAIv1Muscles
 	bool HasBuildableWaterNearBase(HouseClass* pHouse) noexcept;
 	bool IsUsefulWaterCellForV2(CellStruct cell) noexcept;
 	bool CanPlaceNavalBuildingNow(HouseClass* pHouse, BuildingTypeClass* pBld) noexcept;
+	CellStruct GetPlannedNavalBuildCellForV2(HouseClass* pHouse, BuildingTypeClass* pBld) noexcept;
 	bool IsProductionBanned(HouseClass* pHouse, int banQueue, int typeIdx) noexcept;
 	void BanProductionType(HouseClass* pHouse, int banQueue, TechnoTypeClass* pType, int banFrames, const char* reason) noexcept;
 	void WatchUndeliveredPick(HouseClass* pHouse, TechnoTypeClass* pType, int factories) noexcept;

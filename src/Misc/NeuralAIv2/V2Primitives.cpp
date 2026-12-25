@@ -4933,6 +4933,19 @@ namespace NeuralAIv2
 
 			for (auto const& r : recruits)
 			{
+				CellStruct seaLaneBridge = CellStruct::Empty;
+				bool isSeaLane = false;
+
+				if (NeuralAIv1Muscles::PickBridgeDemolitionForUnitV2(pHouse, r.Foot, seaLaneBridge, isSeaLane) && isSeaLane)
+				{
+					if (CellClass* const pBridgeCell = MapClass::Instance.TryGetCellAt(seaLaneBridge))
+					{
+						V2SyncArchiveTarget(r.Foot, seaLaneBridge);
+						NeuralAIv1Muscles::OrderFootAttack(r.Foot, pBridgeCell);
+						continue;
+					}
+				}
+
 				BuildingClass* const pCoastalBld = !isHold
 					? FindNearestDamageableEnemyBuildingV2(pHouse, r.Foot, anchorCell, 18)
 					: nullptr;
@@ -5736,6 +5749,28 @@ namespace NeuralAIv2
 					}
 				}
 
+				if ((task.Primitive == V2PrimitiveId::NavalStrikeZone
+						|| task.Primitive == V2PrimitiveId::AttackZone
+						|| task.Primitive == V2PrimitiveId::DefendOrInterceptZone)
+					&& !pFoot->Target
+					&& pFoot->WhatAmI() != AbstractType::Aircraft
+					&& !IsDeployerVehicle(pFoot) && !IsHarvesterUnit(pFoot))
+				{
+					CellStruct demoBridgeCell = CellStruct::Empty;
+					bool demoSeaLane = false;
+
+					if (NeuralAIv1Muscles::PickBridgeDemolitionForUnitV2(pHouse, pFoot, demoBridgeCell, demoSeaLane))
+					{
+						if (CellClass* const pBridgeCell = MapClass::Instance.TryGetCellAt(demoBridgeCell))
+						{
+							V2SyncArchiveTarget(pFoot, demoBridgeCell);
+							NeuralAIv1Muscles::OrderFootAttack(pFoot, pBridgeCell);
+							anyActiveProgress = true;
+							continue;
+						}
+					}
+				}
+
 				if (isCombatTask && !pFoot->Target
 					&& (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard))
 				{
@@ -5792,24 +5827,6 @@ namespace NeuralAIv2
 							NeuralAIv1Muscles::OrderFootAttack(pFoot, pNavalShip);
 							anyActiveProgress = true;
 							continue;
-						}
-					}
-
-					if ((task.Primitive == V2PrimitiveId::AttackZone || task.Primitive == V2PrimitiveId::DefendOrInterceptZone)
-						&& distToAnchor <= 18
-						&& pFoot->WhatAmI() != AbstractType::Aircraft
-						&& !IsDeployerVehicle(pFoot) && !IsHarvesterUnit(pFoot))
-					{
-						const CellStruct bridgeCell = NeuralAIv1Muscles::PickBridgeDemolitionCell(pHouse, task.AnchorCell, 16);
-
-						if (bridgeCell != CellStruct::Empty)
-						{
-							if (CellClass* const pBridgeCell = MapClass::Instance.TryGetCellAt(bridgeCell))
-							{
-								V2SyncArchiveTarget(pFoot, bridgeCell);
-								NeuralAIv1Muscles::OrderFootAttack(pFoot, pBridgeCell);
-								continue;
-							}
 						}
 					}
 				}

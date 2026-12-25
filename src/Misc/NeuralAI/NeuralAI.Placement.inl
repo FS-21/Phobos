@@ -4180,19 +4180,53 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 	std::vector<int> strategicWaterZones;
 	if (isNavalBld)
 	{
+		const bool isV2NavalPlace = NeuralAIv2::UseV2Commander(pHouse);
+		int scannedLandEnemyBlds = 0;
+
 		for (auto const pEB : BuildingClass::Array)
 		{
-			if (!pEB || pEB->InLimbo || !pEB->IsAlive || !pEB->Owner || !pEB->Type || !pEB->Type->Naval
+			if (!pEB || pEB->InLimbo || !pEB->IsAlive || !pEB->Owner || !pEB->Type
 				|| pEB->Owner == pHouse || pHouse->IsAlliedWith(pEB->Owner) || !IsEnemyBuildingKnown(pHouse, pEB) || pEB->Owner->IsNeutral())
 			{
 				continue;
 			}
 
-			const int ewz = ObjectZone(pEB, MovementZone::Water);
-			if (ewz >= 0
-				&& std::find(strategicWaterZones.begin(), strategicWaterZones.end(), ewz) == strategicWaterZones.end())
+			if (pEB->Type->Naval)
 			{
-				strategicWaterZones.push_back(ewz);
+				const int ewz = ObjectZone(pEB, MovementZone::Water);
+
+				if (ewz >= 0
+					&& std::find(strategicWaterZones.begin(), strategicWaterZones.end(), ewz) == strategicWaterZones.end())
+				{
+					strategicWaterZones.push_back(ewz);
+				}
+			}
+			else if (isV2NavalPlace && scannedLandEnemyBlds < 32 && !pEB->Type->Wall && !pEB->Type->Insignificant)
+			{
+				++scannedLandEnemyBlds;
+				const CellStruct bc = pEB->GetMapCoords();
+
+				for (int dy = -24; dy <= 24; dy += 3)
+				{
+					for (int dx = -24; dx <= 24; dx += 3)
+					{
+						if (dx * dx + dy * dy > 24 * 24)
+							continue;
+
+						const CellStruct wc { static_cast<short>(bc.X + dx), static_cast<short>(bc.Y + dy) };
+
+						if (!MapClass::Instance.CoordinatesLegal(wc))
+							continue;
+
+						const int wz = MapClass::Instance.GetMovementZoneType(wc, MovementZone::Water, false);
+
+						if (wz > 1 && IsUsefulWaterCell(wc)
+							&& std::find(strategicWaterZones.begin(), strategicWaterZones.end(), wz) == strategicWaterZones.end())
+						{
+							strategicWaterZones.push_back(wz);
+						}
+					}
+				}
 			}
 		}
 
@@ -7034,6 +7068,159 @@ namespace NeuralAIv1Muscles
 		return dist <= maxDistCells ? demo.Cell : CellStruct::Empty;
 	}
 
+	bool PickBridgeDemolitionForUnitV2(HouseClass* pHouse, TechnoClass* pUnit, CellStruct& outCell, bool& outIsSeaLane) noexcept
+	{
+		outCell = CellStruct::Empty;
+		outIsSeaLane = false;
+
+		if (!pHouse || !pUnit || !pUnit->IsAlive || pUnit->InLimbo)
+			return false;
+
+		const auto demo = ::PickBridgeToDestroy(pHouse);
+
+		if (demo.Span < 0 || demo.Span >= static_cast<int>(::BridgeSpans.size()) || demo.Cell == CellStruct::Empty)
+			return false;
+
+		auto const& span = ::BridgeSpans[static_cast<size_t>(demo.Span)];
+
+		if (::BridgeDemolitionDamage(pUnit, span.Low) <= 0)
+			return false;
+
+		const bool isSeaLane = (demo.FleetZone > 1);
+		outIsSeaLane = isSeaLane;
+
+		const auto* const pType = pUnit->GetTechnoType();
+
+		if (!pType)
+			return false;
+
+		const CellStruct uc = pUnit->GetMapCoords();
+		const int dist = std::abs(static_cast<int>(demo.Cell.X) - static_cast<int>(uc.X))
+			+ std::abs(static_cast<int>(demo.Cell.Y) - static_cast<int>(uc.Y));
+
+		if (isSeaLane)
+		{
+			if (pType->Naval)
+			{
+				const int uz = ::ObjectZone(pUnit, MovementZone::Water);
+
+				if (uz != demo.FleetZone)
+					return false;
+
+				outCell = demo.Cell;
+				::NoteBridgeAction(pHouse, demo.Span, ::NeuralBridgeAction::Destroy);
+				return true;
+			}
+
+			if (dist <= 28)
+			{
+				outCell = demo.Cell;
+				::NoteBridgeAction(pHouse, demo.Span, ::NeuralBridgeAction::Destroy);
+				return true;
+			}
+
+			return false;
+		}
+
+		// AmbushSpan or MoatSpan: allow nearby ground/air units (or coastal ships in range) to drop the bridge
+		if (dist <= 24)
+		{
+			outCell = demo.Cell;
+			::NoteBridgeAction(pHouse, demo.Span, ::NeuralBridgeAction::Destroy);
+			return true;
+		}
+
+		return false;
+	}
+
+	void ExpandDestroyableLowBridgeZonesForV2(HouseClass* pHouse,
+		std::vector<int>& inOutEnemyNavalZones, std::vector<std::pair<int, int>>& inOutMinBldDistByZone) noexcept
+	{
+		if (!pHouse || !::AreBridgesDestroyable() || ::BridgeSpans.empty())
+			return;
+
+		std::vector<std::pair<int, int>> lowLinks;
+
+		for (auto const& span : ::BridgeSpans)
+		{
+			if (span.Duplicate || !span.Charted || !span.Low)
+				continue;
+
+			const int zA = ::FirstZoneOf(span.WaterSideA, MovementZone::Water);
+			const int zB = ::FirstZoneOf(span.WaterSideB, MovementZone::Water);
+
+			if (zA > 1 && zB > 1 && zA != zB)
+				lowLinks.emplace_back(zA, zB);
+		}
+
+		if (lowLinks.empty())
+			return;
+
+		bool changed = true;
+
+		for (int iter = 0; iter < 6 && changed; ++iter)
+		{
+			changed = false;
+
+			for (auto const& link : lowLinks)
+			{
+				const int a = link.first;
+				const int b = link.second;
+				const bool hasA = std::find(inOutEnemyNavalZones.begin(), inOutEnemyNavalZones.end(), a) != inOutEnemyNavalZones.end();
+				const bool hasB = std::find(inOutEnemyNavalZones.begin(), inOutEnemyNavalZones.end(), b) != inOutEnemyNavalZones.end();
+
+				if (hasA && !hasB)
+				{
+					inOutEnemyNavalZones.push_back(b);
+					changed = true;
+				}
+				else if (hasB && !hasA)
+				{
+					inOutEnemyNavalZones.push_back(a);
+					changed = true;
+				}
+
+				int dA = INT32_MAX;
+				int dB = INT32_MAX;
+				int idxA = -1;
+				int idxB = -1;
+
+				for (int ki = 0; ki < static_cast<int>(inOutMinBldDistByZone.size()); ++ki)
+				{
+					if (inOutMinBldDistByZone[static_cast<size_t>(ki)].first == a)
+					{
+						dA = inOutMinBldDistByZone[static_cast<size_t>(ki)].second;
+						idxA = ki;
+					}
+					else if (inOutMinBldDistByZone[static_cast<size_t>(ki)].first == b)
+					{
+						dB = inOutMinBldDistByZone[static_cast<size_t>(ki)].second;
+						idxB = ki;
+					}
+				}
+
+				if (dA < dB)
+				{
+					if (idxB >= 0)
+						inOutMinBldDistByZone[static_cast<size_t>(idxB)].second = dA;
+					else
+						inOutMinBldDistByZone.emplace_back(b, dA);
+
+					changed = true;
+				}
+				else if (dB < dA)
+				{
+					if (idxA >= 0)
+						inOutMinBldDistByZone[static_cast<size_t>(idxA)].second = dB;
+					else
+						inOutMinBldDistByZone.emplace_back(a, dB);
+
+					changed = true;
+				}
+			}
+		}
+	}
+
 	int AirSortieDamageVs(AircraftClass* pAir, TechnoClass* pTarget) noexcept
 	{
 		return ::AirSortieDamageVs(pAir, pTarget);
@@ -7357,6 +7544,14 @@ namespace NeuralAIv1Muscles
 			return false;
 
 		return ::CachedTetrisBuildCell(pHouse, pBld) != CellStruct::Empty;
+	}
+
+	CellStruct GetPlannedNavalBuildCellForV2(HouseClass* pHouse, BuildingTypeClass* pBld) noexcept
+	{
+		if (!pHouse || !pBld)
+			return CellStruct::Empty;
+
+		return ::CachedTetrisBuildCell(pHouse, pBld);
 	}
 
 	bool IsProductionBanned(HouseClass* pHouse, int banQueue, int typeIdx) noexcept
