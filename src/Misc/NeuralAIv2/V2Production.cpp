@@ -823,6 +823,8 @@ namespace NeuralAIv2
 		int ownedAirpads = 0;
 		int ownedHarvesters = 0;
 		int ownsUndeployedMcv = 0;
+		int ownsIdleUndeployedMcv = 0;
+		int ownsNomadTransitMcv = 0;
 		int nominalPowerOutput = 0;
 		bool houseUsesStorage = false;
 		std::array<int, 3> facCatCounts { 0, 0, 0 };
@@ -900,6 +902,8 @@ namespace NeuralAIv2
 		bool mapNeedsWaterTransport = pHouse->NumShipyards > 0;
 		bool mapHasUsefulWater = pHouse->NumShipyards > 0;
 		const uint8_t graphNodes = std::min<uint8_t>(graph.NodeCount, MAX_SPATIAL_NODES);
+		const int homeGroundZone = graphNodes > 0u ? graph.NodeMeta[0].GroundZone : -1;
+		int uncolonizedExpandNodes = 0;
 		const bool homeUnderThreat = graphNodes > 0u
 			&& (graph.NodeStats[0].OwnUnderAttackUrgency > 0
 				|| graph.NodeStats[0].EnemyGroundArmyVal > 0
@@ -918,6 +922,32 @@ namespace NeuralAIv2
 
 			if (ni > 0u && (graph.EdgeMatrix[0][ni] & (EdgeBit::UsefulWaterCrossing | EdgeBit::BrokenBridge)) != 0u)
 				mapNeedsWaterTransport = true;
+
+			if (ni > 0u && graph.NodeStats[ni].OwnBuildingCost == 0 && graph.NodeStats[ni].EnemyBuildingCost == 0)
+			{
+				const bool hasOre = graph.NodeStats[ni].FogFairOreVal > 0
+					|| (graph.NodeMeta[ni].AnchorFlags & AnchorOreField) != 0u;
+				const bool otherIsland = homeGroundZone > 1 && graph.NodeMeta[ni].GroundZone > 1
+					&& graph.NodeMeta[ni].GroundZone != homeGroundZone;
+
+				if (hasOre || otherIsland)
+					uncolonizedExpandNodes++;
+			}
+		}
+
+		const V2HouseRuntimeState* const pTaskState = GetHouseTaskStateConst(pHouse);
+		bool hasActiveExpandTask = false;
+
+		if (pTaskState)
+		{
+			for (auto const& task : pTaskState->ActiveTasks)
+			{
+				if (task.Primitive == V2PrimitiveId::ExpandOrFortifyZone)
+				{
+					hasActiveExpandTask = true;
+					break;
+				}
+			}
 		}
 
 		for (auto const pBld : BuildingClass::Array)
@@ -1022,7 +1052,21 @@ namespace NeuralAIv2
 				ownedHarvesters++;
 
 			if (isMcv)
+			{
 				ownsUndeployedMcv++;
+				const V2TaskLease* const pMcvLease = pTaskState
+					? FindUnitLeaseConst(*pTaskState, pUnit->UniqueID)
+					: nullptr;
+				const bool isNomadTransit = NeuralAIv1Muscles::IsFootInTransportOp(pHouse, pUnit->UniqueID)
+					|| (pMcvLease && (pMcvLease->Mode == V2LeaseMode::TransportOp
+						|| (pMcvLease->TaskId != V2TaskNone
+							&& pMcvLease->PrimitiveId == static_cast<uint8_t>(V2PrimitiveId::ExpandOrFortifyZone))));
+
+				if (isNomadTransit)
+					ownsNomadTransitMcv++;
+				else
+					ownsIdleUndeployedMcv++;
+			}
 
 			if (IsUnitCarryallV2(pUnit->Type))
 			{
@@ -1874,10 +1918,17 @@ namespace NeuralAIv2
 					if (isMcv && !isInProg)
 					{
 						const int ownedCyOfThisType = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pUnit->DeploysInto, pHouse);
-						const bool rebuildMissingFactionCy = (ownedCyOfThisType == 0) && (pHouse->ConYards.Count < 6);
-						const int maxNativeCy = ownedRefineries >= 6 ? 6 : (ownedRefineries >= 3 ? 4 : 3);
+						const bool rebuildMissingFactionCy = (ownedCyOfThisType == 0) && (pHouse->ConYards.Count < 8);
+						const int baseMaxNativeCy = ownedRefineries >= 6 ? 6 : (ownedRefineries >= 3 ? 4 : 3);
+						// Nomadic expansion MCVs in active ExpandFortify/transport transit stay outside stationary ConYard
+						// limits, and uncolonized ore/island nodes grant up to +3 extra nomadic expansion slots.
+						const int nomadExtraSlots = (uncolonizedExpandNodes > 0 || hasActiveExpandTask)
+							? std::min(3, uncolonizedExpandNodes + (hasActiveExpandTask ? 1 : 0))
+							: 0;
+						const int maxNativeCy = baseMaxNativeCy + nomadExtraSlots;
+						const bool tooManyUndeployed = ownsIdleUndeployedMcv >= 1 || ownsNomadTransitMcv >= 2;
 
-						if (ownsUndeployedMcv >= 1 || (!rebuildMissingFactionCy && (pHouse->ConYards.Count + ownsUndeployedMcv) >= maxNativeCy))
+						if (tooManyUndeployed || (!rebuildMissingFactionCy && (pHouse->ConYards.Count + ownsIdleUndeployedMcv) >= maxNativeCy))
 							continue;
 
 						// Require real eco + combat core before spending $3000 on an extra MCV (never bypass via high starting credits)
