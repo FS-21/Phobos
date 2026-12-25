@@ -1611,10 +1611,11 @@ namespace
 
 		for (auto const pUnit : UnitClass::Array)
 		{
-			// A flying transport of a transport operation hangs over its cell on purpose (it waits to come
-			// down, or for its passengers); the operation has its own watchdogs.
+			// A flying transport of a transport operation or land taxi hangs over its cell on purpose
+			// (it waits to come down, or for its passengers); both systems have their own watchdogs.
 			if (!pUnit || pUnit->Owner != pHouse || !pUnit->IsAlive || pUnit->InLimbo || !pUnit->Type
-				|| !(pUnit->Type->JumpJet || pUnit->Type->MovementZone == MovementZone::Fly) || IsInTransportOp(pHouse, pUnit->UniqueID))
+				|| !(pUnit->Type->JumpJet || pUnit->Type->MovementZone == MovementZone::Fly)
+				|| IsInTransportOp(pHouse, pUnit->UniqueID) || IsInLandTaxi(pHouse, pUnit->UniqueID))
 			{
 				continue;
 			}

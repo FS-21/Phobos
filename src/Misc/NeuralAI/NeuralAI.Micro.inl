@@ -295,6 +295,30 @@ namespace
 		}
 	}
 
+	bool IsClearFlyerLandTaxiPad(const CellClass* pC, const UnitClass* pTaxi, int reqZone)
+	{
+		if (!pC || pC->GetBuilding() || pC->LandType == LandType::Water || pC->LandType == LandType::Beach
+			|| pC->LandType == LandType::Rock || pC->LandType == LandType::Wall
+			|| pC->SlopeIndex != 0 || pC->ContainsBridge() || GetWallOverlayAt(pC->MapCoords))
+		{
+			return false;
+		}
+
+		if (reqZone > 1
+			&& MapClass::Instance.GetMovementZoneType(pC->MapCoords, MovementZone::Normal, false) != reqZone)
+		{
+			return false;
+		}
+
+		for (auto pObj = pC->FirstObject; pObj; pObj = pObj->NextObject)
+		{
+			if (pObj != pTaxi)
+				return false;
+		}
+
+		return true;
+	}
+
 	void UpdateLandTaxis(HouseClass* pHouse)
 	{
 		auto& st = GetLandTaxiState(pHouse);
@@ -325,6 +349,9 @@ namespace
 
 			if (!pTaxi || now - job.StartFrame > 3600 || now < job.StartFrame)
 			{
+				if (pTaxi && pTaxi->CurrentMission == Mission::Sleep)
+					pTaxi->ForceMission(Mission::Guard);
+
 				st.Jobs.erase(st.Jobs.begin() + static_cast<std::ptrdiff_t>(i));
 				continue;
 			}
@@ -371,9 +398,15 @@ namespace
 					}), job.PassengerIDs.end());
 					job.Phase = 1;
 					job.PhaseFrame = now;
+
+					if (pTaxi->CurrentMission == Mission::Sleep)
+						pTaxi->ForceMission(Mission::Guard);
 				}
 				else if (waitingOutside.empty() || now - job.PhaseFrame > 540)
 				{
+					if (pTaxi->CurrentMission == Mission::Sleep)
+						pTaxi->ForceMission(Mission::Guard);
+
 					st.Jobs.erase(st.Jobs.begin() + static_cast<std::ptrdiff_t>(i));
 					continue;
 				}
@@ -393,10 +426,186 @@ namespace
 						}
 					}
 
-					// Drive the fast taxi right next to the slow soldier, then stop so YR accepts Enter!
-					if (nearestDist > 2.6 && pTaxi->Passengers.NumPassengers == 0)
+					auto const pTaxiCell = pTaxi->GetCell();
+					const bool taxiOnWater = pTaxiCell && pTaxiCell->LandType == LandType::Water;
+					const bool isFlyerTaxi = pTaxi->Type->JumpJet || pTaxi->Type->MovementZone == MovementZone::Fly;
+
+					if (isFlyerTaxi && pTaxi->Passengers.NumPassengers == 0)
 					{
-						if (auto const pMeet = pNearest->GetCell())
+						const CellStruct nearC = pNearest->GetMapCoords();
+						const int nearZ = ObjectZone(pNearest, MovementZone::Normal);
+						const bool aloft = IsFerryAloft(pTaxi);
+						const bool onGoodPad = !aloft && pTaxiCell && nearestDist <= 6.5
+							&& pTaxiCell->LandType != LandType::Water && pTaxiCell->LandType != LandType::Beach
+							&& !pTaxi->OnBridge && !pTaxiCell->ContainsBridge();
+
+						if (onGoodPad)
+						{
+							if (pTaxi->Destination)
+								pTaxi->SetDestination(nullptr, true);
+
+							if (pTaxi->CurrentMission != Mission::Sleep)
+								pTaxi->ForceMission(Mission::Sleep);
+
+							if (pTaxi->Locomotor && pTaxi->Locomotor->Is_Moving())
+								pTaxi->Locomotor->Stop_Moving();
+
+							int takenNow = 0;
+
+							for (auto const pW : waitingOutside)
+							{
+								if (TakeAboardNow(pTaxi, pW))
+								{
+									++aboardCount;
+									++takenNow;
+									continue;
+								}
+
+								if (pW->CurrentMission == Mission::Enter || pW->QueuedMission == Mission::Enter)
+								{
+									if (pW->ContainsLink(pTaxi))
+										pW->SendCommand(RadioCommand::NotifyUnlink, pTaxi);
+
+									pW->SetDestination(nullptr, true);
+									pW->ClearNavigationList();
+									pW->ForceMission(Mission::Guard);
+								}
+
+								if (CellClass* const pBoardCell = BoardingCellNextTo(pTaxi, pW))
+									IssueMoveOrder(pW, pBoardCell, 0.5);
+								else if (pTaxiCell)
+									IssueMoveOrder(pW, pTaxiCell, 1.0);
+							}
+
+							if (takenNow > 0 && takenNow == static_cast<int>(waitingOutside.size()))
+							{
+								job.Phase = 1;
+								job.PhaseFrame = now;
+
+								if (pTaxi->CurrentMission == Mission::Sleep)
+									pTaxi->ForceMission(Mission::Guard);
+							}
+						}
+						else
+						{
+							if (pTaxi->CurrentMission == Mission::Sleep)
+								pTaxi->ForceMission(Mission::Guard);
+
+							auto const pDestCell = abstract_cast<CellClass*>(pTaxi->Destination);
+							const bool alreadyDescendingToPad = pDestCell
+								&& pTaxi->CurrentMission == Mission::Move
+								&& pDestCell->MapCoords.DistanceFrom(nearC) <= 6.5
+								&& IsClearFlyerLandTaxiPad(pDestCell, pTaxi, nearZ)
+								&& (now - job.PhaseFrame < 120 || pTaxi->GetMapCoords() != pDestCell->MapCoords);
+
+							CellClass* pTargetPad = alreadyDescendingToPad ? pDestCell : nullptr;
+
+							if (!pTargetPad)
+							{
+								const bool avoidCurrent = aloft && pTaxiCell && (now - job.PhaseFrame >= 90);
+								double bestPadDist = 1e9;
+
+								for (int r = 1; r <= 5 && !pTargetPad; ++r)
+								{
+									for (int dy = -r; dy <= r; ++dy)
+									{
+										for (int dx = -r; dx <= r; ++dx)
+										{
+											if (std::abs(dx) != r && std::abs(dy) != r)
+												continue;
+
+											const CellStruct cand { static_cast<short>(nearC.X + dx), static_cast<short>(nearC.Y + dy) };
+
+											if (avoidCurrent && cand == pTaxiCell->MapCoords)
+												continue;
+
+											auto const pC = MapClass::Instance.CoordinatesLegal(cand)
+												? MapClass::Instance.TryGetCellAt(cand)
+												: nullptr;
+
+											if (!IsClearFlyerLandTaxiPad(pC, pTaxi, nearZ))
+												continue;
+
+											const double d = cand.DistanceFrom(pTaxi->GetMapCoords());
+
+											if (d < bestPadDist)
+											{
+												bestPadDist = d;
+												pTargetPad = pC;
+											}
+										}
+									}
+								}
+
+								if (pTargetPad)
+								{
+									pTaxi->SetArchiveTarget(nullptr);
+									pTaxi->SetDestination(pTargetPad, true);
+									pTaxi->QueueMission(Mission::Move, true);
+									NoteOrderCaller(pTaxi, "move");
+								}
+							}
+
+							if (pTargetPad)
+							{
+								for (auto const pW : waitingOutside)
+								{
+									if (pW->GetMapCoords().DistanceFrom(pTargetPad->MapCoords) > 2.2)
+										IssueMoveOrder(pW, pTargetPad, 1.5);
+								}
+							}
+						}
+					}
+					else if ((nearestDist > 2.6 || taxiOnWater) && pTaxi->Passengers.NumPassengers == 0)
+					{
+						CellClass* pMeet = pNearest->GetCell();
+
+						if (taxiOnWater && pTaxi->Type->Naval)
+						{
+							const CellStruct nearC = pNearest->GetMapCoords();
+							const CellStruct taxiC = pTaxi->GetMapCoords();
+							const int nearZ = ObjectZone(pNearest, MovementZone::Normal);
+							CellClass* pBestBeach = nullptr;
+							double bestBeachScore = 1e9;
+
+							for (int dy = -14; dy <= 14; ++dy)
+							{
+								for (int dx = -14; dx <= 14; ++dx)
+								{
+									const CellStruct cand { static_cast<short>(nearC.X + dx), static_cast<short>(nearC.Y + dy) };
+									auto const pC = MapClass::Instance.CoordinatesLegal(cand)
+										? MapClass::Instance.TryGetCellAt(cand)
+										: nullptr;
+
+									if (!pC || pC->LandType != LandType::Beach || pC->GetBuilding())
+										continue;
+
+									if (nearZ > 1 && MapClass::Instance.GetMovementZoneType(cand, MovementZone::Normal, false) != nearZ)
+										continue;
+
+									const double sc = cand.DistanceFrom(nearC) + cand.DistanceFrom(taxiC) * 0.5;
+
+									if (sc < bestBeachScore)
+									{
+										bestBeachScore = sc;
+										pBestBeach = pC;
+									}
+								}
+							}
+
+							if (pBestBeach)
+							{
+								pMeet = pBestBeach;
+
+								for (auto const pW : waitingOutside)
+								{
+									if (pW->GetMapCoords().DistanceFrom(pBestBeach->MapCoords) > 2.5)
+										IssueMoveOrder(pW, pBestBeach, 1.5);
+								}
+							}
+						}
+
+						if (pMeet)
 							IssueMoveOrder(pTaxi, pMeet, 1.5);
 					}
 					else
@@ -409,6 +618,12 @@ namespace
 
 						for (auto const pW : waitingOutside)
 						{
+							if (TakeAboardNow(pTaxi, pW))
+							{
+								++aboardCount;
+								continue;
+							}
+
 							if (pW->CurrentMission != Mission::Enter || pW->Destination != pTaxi)
 								OrderFootToEnter(pW, pTaxi);
 						}
@@ -456,15 +671,58 @@ namespace
 				}
 
 				auto const pTC = pTaxi->GetCell();
-				const bool canUnloadHere = pTC && pTC->LandType != LandType::Water && !pTaxi->OnBridge;
+				const bool isFlyerDrop = pTaxi->Type->JumpJet || pTaxi->Type->MovementZone == MovementZone::Fly;
+				const bool canUnloadHere = pTC && pTC->LandType != LandType::Water && !pTaxi->OnBridge
+					&& !pTC->ContainsBridge() && !pTC->GetBuilding()
+					&& (!isFlyerDrop
+						|| (pTC->LandType != LandType::Beach && pTC->SlopeIndex == 0
+							&& pTC->LandType != LandType::Rock && pTC->LandType != LandType::Wall
+							&& !GetWallOverlayAt(tc)));
 
 				if (shouldUnloadNow && canUnloadHere)
 				{
 					job.Phase = 2;
 					job.PhaseFrame = now;
-					pTaxi->SetDestination(nullptr, true);
+					pTaxi->SetDestination(isFlyerDrop ? pTC : nullptr, true);
 					pTaxi->QueueMission(Mission::Unload, true);
 					NoteOrderCaller(pTaxi, "unload");
+				}
+				else if (shouldUnloadNow && !canUnloadHere)
+				{
+					CellClass* pSafeCell = nullptr;
+					double bestSafeDist = 1e9;
+
+					for (int dy = -4; dy <= 4; ++dy)
+					{
+						for (int dx = -4; dx <= 4; ++dx)
+						{
+							const CellStruct cand { static_cast<short>(tc.X + dx), static_cast<short>(tc.Y + dy) };
+							auto const pC = MapClass::Instance.CoordinatesLegal(cand)
+								? MapClass::Instance.TryGetCellAt(cand)
+								: nullptr;
+
+							if (!pC || pC->GetBuilding() || pC->LandType == LandType::Water
+								|| (isFlyerDrop && pC->LandType == LandType::Beach)
+								|| pC->LandType == LandType::Rock || pC->LandType == LandType::Wall
+								|| pC->SlopeIndex != 0 || pC->ContainsBridge() || GetWallOverlayAt(cand))
+							{
+								continue;
+							}
+
+							const double d = cand.DistanceFrom(job.DropCell);
+
+							if (d < bestSafeDist)
+							{
+								bestSafeDist = d;
+								pSafeCell = pC;
+							}
+						}
+					}
+
+					if (pSafeCell)
+						IssueMoveOrder(pTaxi, pSafeCell, 1.0);
+					else if (auto const pDropCell = MapClass::Instance.TryGetCellAt(job.DropCell))
+						IssueMoveOrder(pTaxi, pDropCell, 1.0);
 				}
 				else if (auto const pDropCell = MapClass::Instance.TryGetCellAt(job.DropCell))
 				{
@@ -549,7 +807,18 @@ namespace
 
 		for (auto const pU : UnitClass::Array)
 		{
-			if (!pU || pU->Owner != pHouse || pU->InLimbo || !pU->IsAlive || !pU->Type || pU->Type->Naval
+			if (!pU || pU->Owner != pHouse || pU->InLimbo || !pU->IsAlive || !pU->Type)
+				continue;
+
+			const bool navalBlocked = pU->Type->Naval
+				&& !(isSpecialist
+					&& (pU->Type->SpeedType == SpeedType::Hover
+						|| pU->Type->SpeedType == SpeedType::Amphibious
+						|| pU->Type->MovementZone == MovementZone::Amphibious
+						|| pU->Type->MovementZone == MovementZone::AmphibiousCrusher
+						|| pU->Type->MovementZone == MovementZone::AmphibiousDestroyer));
+
+			if (navalBlocked
 				|| pU->Type->OpenTopped || pU->Type->Passengers < 1 || pU->Passengers.NumPassengers > 0
 				|| pU->Type->Harvester || pU->Type->ResourceGatherer || pU->Type->DeploysInto != nullptr
 				|| IsRepairerUnitType(pU->Type) || HasNoManualEnter(pU->Type) || HasNoManualUnload(pU->Type)
@@ -572,12 +841,15 @@ namespace
 				continue;
 
 			const double taxiSpeed = static_cast<double>(pU->Type->Speed);
-			if (taxiSpeed < infSpeed + 3.0)
+
+			if (taxiSpeed < (isSpecialist ? (infSpeed + 1.0) : (infSpeed + 3.0)))
 				continue;
 
 			const CellStruct uc = pU->GetMapCoords();
 			const double pickupDist = uc.DistanceFrom(infCell);
-			if (pickupDist > 22.0 || ObjectZone(pU, MovementZone::Normal) != landZone)
+			const bool zoneOk = ObjectZone(pU, MovementZone::Normal) == landZone || CrossesWaterAlone(pU->Type);
+
+			if (pickupDist > 22.0 || !zoneOk)
 				continue;
 
 			const double totalTime = pickupDist / taxiSpeed + 1.5 + uc.DistanceFrom(goalCell) / taxiSpeed;
