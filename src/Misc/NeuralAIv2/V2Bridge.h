@@ -96,6 +96,7 @@ namespace NeuralAIv1Muscles
 	void OrderAircraftAttack(AircraftClass* pAir, AbstractClass* pTarget) noexcept;
 	bool PlanSafeGroundRoute(HouseClass* pHouse, FootClass* pLead, CellStruct goal,
 		std::vector<CellStruct>& outWaypoints, int& outDanger, int& outStraightDanger) noexcept;
+	CellClass* GetGroundRouteHopForV2(FootClass* pFoot, CellStruct goal, int hopSteps) noexcept;
 
 	// Transport operation dispatch helpers
 	bool RequestCommanderTransport(HouseClass* pHouse, FootClass* pFoot, CellStruct target,
@@ -149,6 +150,7 @@ namespace NeuralAIv1Muscles
 	bool IsUsefulWaterCellForV2(CellStruct cell) noexcept;
 	bool CanPlaceNavalBuildingNow(HouseClass* pHouse, BuildingTypeClass* pBld) noexcept;
 	CellStruct GetPlannedNavalBuildCellForV2(HouseClass* pHouse, BuildingTypeClass* pBld) noexcept;
+	bool IsCaptureSiteWaitingForV2(HouseClass* pHouse) noexcept;
 	bool IsProductionBanned(HouseClass* pHouse, int banQueue, int typeIdx) noexcept;
 	void BanProductionType(HouseClass* pHouse, int banQueue, TechnoTypeClass* pType, int banFrames, const char* reason) noexcept;
 	void WatchUndeliveredPick(HouseClass* pHouse, TechnoTypeClass* pType, int factories) noexcept;
