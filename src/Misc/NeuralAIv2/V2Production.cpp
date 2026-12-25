@@ -1441,14 +1441,20 @@ namespace NeuralAIv2
 							&& pHouse->NumWarFactories == 0 && ownedHarvesters == 0);
 
 					// Power-Plant Overflow Hard Shield: block redundant pure power plants once surplus is ample (+350W),
-					// while preserving stepping-stone power plants during active base-crawling once core eco exists
+					// while allowing cheap non-explosive BaseNormal stepping-stone power plants during active base-crawling
+					// or whenever uncolonized expansion zones exist with healthy cash so V2 never deadlocks at 2 refineries.
 					if (!outPool.InBlackout && isPurePowerPlant && !isInProg)
 					{
-						const bool baseCrawlActive = CountActiveBuildDirectives(pHouse) > 0
+						const bool baseCrawlActive = (CountActiveBuildDirectives(pHouse) > 0
+								|| (uncolonizedExpandNodes > 0 && money >= 4000))
 							&& ownedRefineries >= 2 && pHouse->NumWarFactories >= 1;
-						const int crawlPwrCap = std::clamp(ownedRefineries + pHouse->NumWarFactories + 1, 4, 8);
-						const bool powerOverflow = baseCrawlActive
-							? (ownedPowerPlants >= crawlPwrCap || netPower >= 550)
+						const bool isCheapStepStonePlant = pBld->BaseNormal && !pBld->Explodes
+							&& pBld->PowerBonus > pBld->PowerDrain;
+						const int crawlPwrCap = std::clamp(
+							10 + ownedRefineries + pHouse->ConYards.Count * 2 + (money >= 15000 ? 8 : 0),
+							10, 26);
+						const bool powerOverflow = (baseCrawlActive && isCheapStepStonePlant)
+							? (ownedPowerPlants >= crawlPwrCap || netPower >= 1600)
 							: (ownedPowerPlants >= 1 && netPower >= 350);
 
 						if ((ownedRefineries == 0 && hasLegalRefinery && ownedPowerPlants >= 1 && netPower >= 50)
