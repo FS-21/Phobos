@@ -55,7 +55,7 @@ namespace NeuralAIv2
 				return false;
 
 			return pBld->Bunker
-				|| (pBld->CanBeOccupied && pBld->MaxNumberOccupants > 0 && pBld->BuildCat == BuildCat::Combat);
+				|| (pBld->CanBeOccupied && pBld->MaxNumberOccupants > 0 && pBld->IsBaseDefense);
 		}
 
 		bool IsAirpadStructV2(const BuildingTypeClass* pBld) noexcept
@@ -90,7 +90,7 @@ namespace NeuralAIv2
 
 		bool IsAAOnlyDefenseV2(const BuildingTypeClass* pBld) noexcept
 		{
-			if (!pBld || (!pBld->IsBaseDefense && pBld->BuildCat != BuildCat::Combat))
+			if (!pBld || !pBld->IsBaseDefense)
 				return false;
 
 			bool hasAA = false;
@@ -115,7 +115,7 @@ namespace NeuralAIv2
 
 		bool CanDefenseShootAirV2(const BuildingTypeClass* pBld) noexcept
 		{
-			if (!pBld || (!pBld->IsBaseDefense && pBld->BuildCat != BuildCat::Combat))
+			if (!pBld || !pBld->IsBaseDefense)
 				return false;
 
 			for (int i = 0; i < 2; ++i)
@@ -156,13 +156,7 @@ namespace NeuralAIv2
 
 		bool IsBaseDefenseStructV2(const BuildingTypeClass* pBld) noexcept
 		{
-			if (!pBld)
-				return false;
-
-			if (!pBld->IsBaseDefense && IsEcoBoosterBuildingV2(pBld))
-				return false;
-
-			return pBld->IsBaseDefense || (pBld->BuildCat == BuildCat::Combat && !pBld->HasSuperWeapon());
+			return pBld && pBld->IsBaseDefense;
 		}
 
 		bool IsUniqueUtilityBuildingV2(const BuildingTypeClass* pBld) noexcept
@@ -198,7 +192,8 @@ namespace NeuralAIv2
 
 			return !pBld->ConstructionYard
 				&& !pBld->IsBaseDefense
-				&& pBld->BuildCat != BuildCat::Combat
+				&& !pBld->HasSuperWeapon()
+				&& pBld->Upgrades <= 0
 				&& pBld->Factory == AbstractType::None
 				&& !pBld->Refinery
 				&& !pBld->ResourceDestination
@@ -1438,7 +1433,7 @@ namespace NeuralAIv2
 					{
 						if (ownedRefineries == 0)
 						{
-							if (!isCashBld && (pBld->IsBaseDefense || pBld->BuildCat == BuildCat::Combat || pBld->Bunker))
+							if (!isCashBld && (pBld->IsBaseDefense || pBld->Bunker || pBld->HasSuperWeapon()))
 								continue;
 
 							if (cat >= 0 && facCatCounts[static_cast<size_t>(cat)] >= 1)

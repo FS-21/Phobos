@@ -2132,14 +2132,15 @@ namespace NeuralAIv2
 
 					if (pBld->PowerBonus > pBld->PowerDrain)
 						entry.RoleOrCategory = 0u;
-					else if (pBld->Refinery || pBld->ResourceDestination)
+					else if (pBld->Refinery || pBld->ResourceDestination || pBld->OrePurifier
+						|| pBld->FactoryPlant || pBld->ProduceCashAmount > 0)
 						entry.RoleOrCategory = 1u;
 					else if (pBld->ConstructionYard || pBld->Factory != AbstractType::None || pBld->Helipad)
 						entry.RoleOrCategory = 2u;
-					else if (pBld->IsBaseDefense || pBld->BuildCat == BuildCat::Combat)
-						entry.RoleOrCategory = 4u;
 					else if (pBld->HasSuperWeapon())
 						entry.RoleOrCategory = 5u;
+					else if (pBld->IsBaseDefense)
+						entry.RoleOrCategory = 4u;
 					else
 						entry.RoleOrCategory = 3u;
 				}
