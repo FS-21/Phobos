@@ -20,6 +20,7 @@
 #include <BuildingTypeClass.h>
 #include <Ext/House/Body.h>
 #include <Ext/Rules/Body.h>
+#include <Ext/SWType/Body.h>
 #include <Ext/TechnoType/Body.h>
 #include <Ext/Unit/Body.h>
 #include <FactoryClass.h>
@@ -33,6 +34,7 @@
 #include <ScenarioClass.h>
 #include <SessionClass.h>
 #include <SideClass.h>
+#include <SuperClass.h>
 #include <TechnoClass.h>
 #include <TerrainClass.h>
 #include <TerrainTypeClass.h>
@@ -54,6 +56,9 @@
 
 namespace NeuralAIv2
 {
+	void AppendSuperweaponTelemetryJson(std::string& outJson, bool hasIsoBounds, int mapW, int localX, int localY,
+		int localW, int localH, int minMapX, int minMapY, int spanX, int spanY, size_t maxBufBytes) noexcept;
+
 	namespace
 	{
 		constexpr uint32_t DefaultTacticalCadence = 45u;
@@ -67,6 +72,18 @@ namespace NeuralAIv2
 		constexpr size_t TelemetryVisionCells = static_cast<size_t>(TelemetryVisionSide * TelemetryVisionSide);
 		constexpr int TelemetryProductionSteps = 54;
 		constexpr int RadarNavalFlag = 16;
+		constexpr size_t TelemetrySwStrikeRingCapacity = 16u;
+		constexpr int32_t TelemetrySwStrikeWindowFrames = 9000;
+
+		struct TelemetrySwStrikeEntry
+		{
+			uint32_t Seq { 0u };
+			int32_t Frame { 0 };
+			int32_t HouseIdx { -1 };
+			char Id[32] {};
+			char Name[48] {};
+			CellStruct Cell { CellStruct::Empty };
+		};
 
 		struct TelemetryOreField
 		{
@@ -152,6 +169,8 @@ namespace NeuralAIv2
 			std::array<int, 8> TelemetryViewerHouseIdx {};
 			std::array<uint8_t, TelemetrySightGridBytes> SightBitScratch {};
 			std::array<uint8_t, TelemetrySightGridBytes> ExploredBitScratch {};
+			std::array<TelemetrySwStrikeEntry, TelemetrySwStrikeRingCapacity> TelemetrySwStrikes {};
+			uint32_t TelemetrySwStrikeWriteSeq { 0u };
 			std::string TelemetryJsonScratch;
 		};
 
@@ -831,6 +850,114 @@ namespace NeuralAIv2
 				};
 			}
 		};
+
+		void CopyAsciiSafeText(const char* pSrc, char* pDst, size_t dstCap) noexcept
+		{
+			if (!pDst || dstCap == 0u)
+				return;
+
+			size_t w = 0u;
+
+			if (pSrc)
+			{
+				for (const unsigned char* p = reinterpret_cast<const unsigned char*>(pSrc); *p != 0u && (w + 1u) < dstCap; ++p)
+				{
+					if (*p >= 0x20u && *p < 0x7Fu)
+						pDst[w++] = static_cast<char>(*p);
+				}
+			}
+
+			pDst[w] = '\0';
+		}
+
+		void ExtractSuperweaponDisplayName(const SuperWeaponTypeClass* pType, char* pOut, size_t outCap) noexcept
+		{
+			if (!pOut || outCap == 0u)
+				return;
+
+			pOut[0] = '\0';
+
+			if (!pType)
+				return;
+
+			if (pType->Name[0] != '\0')
+				CopyAsciiSafeText(pType->Name, pOut, outCap);
+
+			if (pOut[0] == '\0' && pType->UIName && pType->UIName[0] != L'\0')
+			{
+				char utf8Buf[96] {};
+				WideCharToMultiByte(CP_UTF8, 0u, pType->UIName, -1, utf8Buf, static_cast<int>(sizeof(utf8Buf)), nullptr, nullptr);
+				utf8Buf[sizeof(utf8Buf) - 1u] = '\0';
+				CopyAsciiSafeText(utf8Buf, pOut, outCap);
+			}
+
+			if (pOut[0] == '\0')
+				CopyAsciiSafeText(pType->ID, pOut, outCap);
+		}
+
+		bool IsInternalHiddenAutoFireSuperweapon(const SuperWeaponTypeClass* pType) noexcept
+		{
+			if (!pType)
+				return true;
+
+			auto const pSWExt = SWTypeExt::TryFetch(pType);
+
+			return pSWExt && !pSWExt->SW_ShowCameo && pSWExt->SW_AutoFire;
+		}
+
+		void ResetTelemetrySwStrikes() noexcept
+		{
+			State.TelemetrySwStrikes.fill(TelemetrySwStrikeEntry {});
+			State.TelemetrySwStrikeWriteSeq = 0u;
+		}
+
+		void RecordTelemetrySwStrike(const SuperClass* pSuper, CellStruct cell) noexcept
+		{
+			if (!pSuper || !pSuper->Type || !pSuper->Owner || !pSuper->Type->ID[0])
+				return;
+
+			if (cell == CellStruct::Empty || cell.X < 0 || cell.Y < 0)
+				return;
+
+			const HouseClass* pOwner = pSuper->Owner;
+
+			if (pOwner->IsNeutral() || NeuralAI::IsSpectatorHouse(pOwner))
+				return;
+
+			if (pOwner->ArrayIndex < 0 || pOwner->ArrayIndex >= static_cast<int>(MAX_HOUSES))
+				return;
+
+			if (IsInternalHiddenAutoFireSuperweapon(pSuper->Type))
+				return;
+
+			const int32_t nowFrame = static_cast<int32_t>(std::max(0, Unsorted::CurrentFrame));
+			const int32_t houseIdx = pOwner->ArrayIndex;
+
+			if (State.TelemetrySwStrikeWriteSeq > 0u)
+			{
+				const TelemetrySwStrikeEntry& prev = State.TelemetrySwStrikes[
+					static_cast<size_t>((State.TelemetrySwStrikeWriteSeq - 1u) % TelemetrySwStrikeRingCapacity)];
+
+				if (prev.Frame == nowFrame && prev.HouseIdx == houseIdx && prev.Cell == cell
+					&& std::strncmp(prev.Id, pSuper->Type->ID, sizeof(prev.Id) - 1u) == 0)
+				{
+					return;
+				}
+			}
+
+			State.TelemetrySwStrikeWriteSeq++;
+			const uint32_t seq = State.TelemetrySwStrikeWriteSeq;
+			TelemetrySwStrikeEntry& dst = State.TelemetrySwStrikes[
+				static_cast<size_t>((seq - 1u) % TelemetrySwStrikeRingCapacity)];
+
+			dst = TelemetrySwStrikeEntry {};
+			dst.Seq = seq;
+			dst.Frame = nowFrame;
+			dst.HouseIdx = houseIdx;
+			CopyAsciiSafeText(pSuper->Type->ID, dst.Id, sizeof(dst.Id));
+			ExtractSuperweaponDisplayName(pSuper->Type, dst.Name, sizeof(dst.Name));
+			dst.Cell = cell;
+		}
 
 		int ComputeTechnoHealthPctInt(const TechnoClass* pTechno) noexcept
 		{
@@ -2222,7 +2349,10 @@ namespace NeuralAIv2
 				}
 			}
 
-			json.append("]}}");
+			json.append("]}");
+			AppendSuperweaponTelemetryJson(json, proj.HasIsoBounds, proj.MapW, proj.LocalX, proj.LocalY,
+				proj.LocalW, proj.LocalH, proj.MinMapX, proj.MinMapY, proj.SpanX, proj.SpanY, TelemetryJsonBufBytes);
+			json.push_back('}');
 		}
 
 		void PublishTelemetryNow(bool finished, V2EndReason endReason, uint8_t winnerPolicySlot,
@@ -2806,6 +2936,8 @@ namespace NeuralAIv2
 
 	void OnScenarioStart() noexcept
 	{
+		ResetTelemetrySwStrikes();
+
 		if (State.ConflictRefused)
 			return;
 
@@ -3116,6 +3248,7 @@ namespace NeuralAIv2
 
 	void OnSavedGameLoaded() noexcept
 	{
+		ResetTelemetrySwStrikes();
 		State.LoadedFromSave = true;
 		OnHumanRecorderSavedGameLoaded();
 		State.MatchSerial++;
@@ -3462,8 +3595,167 @@ namespace NeuralAIv2
 		if (!pSuper)
 			return;
 
+		RecordTelemetrySwStrike(pSuper, cell);
 		OnEventSuperWeaponLaunched(pSuper, cell);
 		NotifyPrimitivesSuperWeaponLaunched(pSuper, cell);
+	}
+
+	void AppendSuperweaponTelemetryJson(std::string& outJson, bool hasIsoBounds, int mapW, int localX, int localY,
+		int localW, int localH, int minMapX, int minMapY, int spanX, int spanY, size_t maxBufBytes) noexcept
+	{
+		// Reserve tail headroom so adding superweapons and swStrikes never truncates or corrupts the JSON payload
+		if (maxBufBytes < 512u || (outJson.size() + 128u) >= maxBufBytes)
+			return;
+
+		RadarProjection proj {};
+		proj.MapW = mapW;
+		proj.LocalX = localX;
+		proj.LocalY = localY;
+		proj.LocalW = localW;
+		proj.LocalH = localH;
+		proj.HasIsoBounds = hasIsoBounds;
+		proj.MinMapX = minMapX;
+		proj.MinMapY = minMapY;
+		proj.SpanX = std::max(1, spanX);
+		proj.SpanY = std::max(1, spanY);
+
+		std::string item;
+		item.reserve(256u);
+		char numBuf[160] {};
+
+		outJson.append(",\"superweapons\":[");
+		bool firstSw = true;
+		bool swBudgetFull = false;
+		const size_t reserveForStrikesAndClose = std::min<size_t>(2048u, ((maxBufBytes - outJson.size()) / 2u) + 64u);
+
+		for (auto const pHouse : HouseClass::Array)
+		{
+			if (swBudgetFull)
+				break;
+
+			if (!pHouse || pHouse->Defeated || pHouse->IsNeutral() || NeuralAI::IsSpectatorHouse(pHouse))
+				continue;
+
+			if (pHouse->ArrayIndex < 0 || pHouse->ArrayIndex >= static_cast<int>(MAX_HOUSES))
+				continue;
+
+			for (auto const pSuper : pHouse->Supers)
+			{
+				if (!pSuper || !pSuper->Type || !pSuper->IsPresent || !pSuper->Type->ID[0])
+					continue;
+
+				if (pSuper->Type->PostClick || IsInternalHiddenAutoFireSuperweapon(pSuper->Type))
+					continue;
+
+				const int totalFrames = std::max(1, pSuper->GetRechargeTime());
+				const bool isCharged = pSuper->Type->UseChargeDrain
+					? (pSuper->ChargeDrainState == ChargeDrainState::Ready || pSuper->IsReady)
+					: pSuper->IsReady;
+				int leftFrames = 0;
+				bool ready = false;
+
+				if (isCharged)
+				{
+					leftFrames = 0;
+					ready = true;
+				}
+				else
+				{
+					leftFrames = std::clamp(pSuper->RechargeTimer.GetTimeLeft(), 0, totalFrames);
+					ready = (leftFrames == 0);
+				}
+
+				const int pct = ready
+					? 100
+					: std::clamp(static_cast<int>((static_cast<int64_t>(totalFrames - leftFrames) * 100LL) / totalFrames), 0, 99);
+				const int leftSec = (leftFrames + 14) / 15;
+				const int totalSec = (totalFrames + 14) / 15;
+				const bool hold = pSuper->IsSuspended;
+
+				char swName[48] {};
+				ExtractSuperweaponDisplayName(pSuper->Type, swName, sizeof(swName));
+
+				item.clear();
+				int n = std::snprintf(numBuf, sizeof(numBuf), "{\"house\":%d,\"id\":", pHouse->ArrayIndex);
+
+				if (n > 0)
+					item.append(numBuf, static_cast<size_t>(n));
+
+				AppendJsonEscaped(item, pSuper->Type->ID);
+				item.append(",\"name\":");
+				AppendJsonEscaped(item, swName);
+
+				n = std::snprintf(numBuf, sizeof(numBuf),
+					",\"pct\":%d,\"leftSec\":%d,\"totalSec\":%d,\"leftFrames\":%d,\"ready\":%s,\"hold\":%s}",
+					pct, leftSec, totalSec, leftFrames, ready ? "true" : "false", hold ? "true" : "false");
+
+				if (n > 0)
+					item.append(numBuf, static_cast<size_t>(n));
+
+				if ((outJson.size() + item.size() + 1u + reserveForStrikesAndClose) >= maxBufBytes)
+				{
+					swBudgetFull = true;
+					break;
+				}
+
+				if (!firstSw)
+					outJson.push_back(',');
+
+				firstSw = false;
+				outJson.append(item);
+			}
+		}
+
+		outJson.append("],\"swStrikes\":[");
+		bool firstStrike = true;
+		const int32_t nowFrame = static_cast<int32_t>(std::max(0, Unsorted::CurrentFrame));
+		const uint32_t totalWritten = State.TelemetrySwStrikeWriteSeq;
+		const uint32_t count = std::min<uint32_t>(totalWritten, static_cast<uint32_t>(TelemetrySwStrikeRingCapacity));
+		const uint32_t startSeq = totalWritten - count + 1u;
+
+		for (uint32_t s = startSeq; s <= totalWritten; ++s)
+		{
+			const TelemetrySwStrikeEntry& entry = State.TelemetrySwStrikes[
+				static_cast<size_t>((s - 1u) % TelemetrySwStrikeRingCapacity)];
+
+			if (entry.Seq == 0u || nowFrame < entry.Frame || (nowFrame - entry.Frame) > TelemetrySwStrikeWindowFrames)
+				continue;
+
+			int rx10 = 0;
+			int ry10 = 0;
+			proj.ProjectTenths(entry.Cell, rx10, ry10);
+
+			item.clear();
+			int n = std::snprintf(numBuf, sizeof(numBuf),
+				"{\"seq\":%u,\"frame\":%d,\"house\":%d,\"id\":",
+				static_cast<unsigned>(entry.Seq), static_cast<int>(entry.Frame), static_cast<int>(entry.HouseIdx));
+
+			if (n > 0)
+				item.append(numBuf, static_cast<size_t>(n));
+
+			AppendJsonEscaped(item, entry.Id);
+			item.append(",\"name\":");
+			AppendJsonEscaped(item, entry.Name);
+
+			n = std::snprintf(numBuf, sizeof(numBuf),
+				",\"cx\":%d,\"cy\":%d,\"x\":%d.%d,\"y\":%d.%d}",
+				static_cast<int>(entry.Cell.X), static_cast<int>(entry.Cell.Y),
+				rx10 / 10, rx10 % 10, ry10 / 10, ry10 % 10);
+
+			if (n > 0)
+				item.append(numBuf, static_cast<size_t>(n));
+
+			if ((outJson.size() + item.size() + 32u) >= maxBufBytes)
+				break;
+
+			if (!firstStrike)
+				outJson.push_back(',');
+
+			firstStrike = false;
+			outJson.append(item);
+		}
+
+		outJson.push_back(']');
 	}
 
 	void OnPathFailure(FootClass* pFoot, CellStruct from, CellStruct to, bool hierarchical) noexcept

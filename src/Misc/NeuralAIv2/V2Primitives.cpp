@@ -28,6 +28,7 @@
 #include <Ext/BuildingType/Body.h>
 #include <Ext/Rules/Body.h>
 #include <Ext/SWType/Body.h>
+#include <Ext/Techno/Body.h>
 #include <Ext/TechnoType/Body.h>
 #include <Ext/Unit/Body.h>
 #include <Utilities/GeneralUtils.h>
@@ -148,6 +149,39 @@ namespace NeuralAIv2
 				|| pType->SpeedType == SpeedType::Winged
 				|| pType->JumpJet
 				|| IsTrueTeleporterTypeV2(pType);
+		}
+
+		inline TechnoTypeClass* GetConvertSelfWaterCrosserTypeV2(const TechnoTypeClass* pType) noexcept
+		{
+			if (!pType)
+				return nullptr;
+
+			auto const pTypeExt = TechnoTypeExt::TryFetch(pType);
+
+			if (!pTypeExt)
+				return nullptr;
+
+			TechnoTypeClass* const candidates[3] = {
+				pTypeExt->Convert_Deploy.Get(),
+				pTypeExt->Convert_Undeploy.Get(),
+				pTypeExt->Convert_UniversalDeploy.Get()
+			};
+
+			for (TechnoTypeClass* const pAlt : candidates)
+			{
+				if (!pAlt || pAlt == pType || pAlt->WhatAmI() == AbstractType::BuildingType)
+					continue;
+
+				if (IsSelfWaterCrosser(pAlt))
+					return pAlt;
+			}
+
+			return nullptr;
+		}
+
+		inline bool IsOrConvertsToSelfWaterCrosserV2(const TechnoTypeClass* pType) noexcept
+		{
+			return IsSelfWaterCrosser(pType) || GetConvertSelfWaterCrosserTypeV2(pType) != nullptr;
 		}
 
 		inline bool IsDeployerVehicle(const FootClass* pFoot) noexcept
@@ -2239,7 +2273,7 @@ namespace NeuralAIv2
 				else if (fortifiedAttack && role == V2RoleId::MBT && cand.Value >= 1000)
 					effTier -= 1;
 
-				if (isCrossWaterTarget && pFoot->WhatAmI() != AbstractType::Aircraft && !IsSelfWaterCrosser(pType))
+				if (isCrossWaterTarget && pFoot->WhatAmI() != AbstractType::Aircraft && !IsOrConvertsToSelfWaterCrosserV2(pType))
 				{
 					const CellStruct footCoords = pFoot->GetMapCoords();
 					const int footZone = MapClass::Instance.GetMovementZoneType(footCoords, MovementZone::Normal, pFoot->OnBridge);
@@ -3465,7 +3499,7 @@ namespace NeuralAIv2
 			if (!pHouse || !pFoot || !pFoot->IsAlive || pFoot->InLimbo || goalCell == CellStruct::Empty)
 				return;
 
-			auto const pType = pFoot->GetTechnoType();
+			auto pType = pFoot->GetTechnoType();
 
 			if (!pType)
 				return;
@@ -3517,6 +3551,34 @@ namespace NeuralAIv2
 
 			if (goalZone > 1 && MapClass::Instance.GetMovementZoneType(goalCell, MovementZone::Normal, false) <= 1)
 				goalCell = resolvedGoal;
+
+			if (!IsSelfWaterCrosser(pType))
+			{
+				if (TechnoTypeClass* const pFlyForm = GetConvertSelfWaterCrosserTypeV2(pType))
+				{
+					const bool diffZone = (footZone > 1 && goalZone > 1 && footZone != goalZone)
+						|| MapClass::Instance.GetMovementZoneType(footCoords, pType->MovementZone, pFoot->OnBridge)
+							!= MapClass::Instance.GetMovementZoneType(goalCell, pType->MovementZone, false);
+
+					if ((diffZone || ManhattanDist(footCoords, goalCell) >= 10)
+						&& !pFoot->IsUnderEMP() && !pFoot->IsParalyzed()
+						&& TechnoExt::CanTechnoExistOnCell(pFoot, pFlyForm, pFoot->GetCell())
+						&& TechnoExt::ConvertToType(pFoot, pFlyForm))
+					{
+						if (auto const pUnit = abstract_cast<UnitClass*>(pFoot))
+						{
+							pUnit->Deployed = false;
+							pUnit->Deploying = false;
+							pUnit->Undeploying = false;
+						}
+
+						pType = pFoot->GetTechnoType();
+
+						if (!pType)
+							return;
+					}
+				}
+			}
 
 			const bool isAirFoot = pFoot->WhatAmI() == AbstractType::Aircraft;
 			const bool needsCrossing = !isAirFoot && !IsSelfWaterCrosser(pType)
@@ -4020,7 +4082,7 @@ namespace NeuralAIv2
 				{
 					reassignableRoles |= roleBit;
 
-					if (IsSelfWaterCrosser(pType))
+					if (IsOrConvertsToSelfWaterCrosserV2(pType))
 					{
 						if ((roleBit & (GroundCombatRoles | RoleBit(V2RoleId::AirStrike))) != 0u)
 							hasSelfWaterAttackUnit = true;
@@ -4036,7 +4098,7 @@ namespace NeuralAIv2
 					{
 						hasEligibleMcv = true;
 
-						if (IsSelfWaterCrosser(pType))
+						if (IsOrConvertsToSelfWaterCrosserV2(pType))
 						{
 							hasEligibleSelfWaterDeployer = true;
 						}
@@ -4053,7 +4115,7 @@ namespace NeuralAIv2
 					if (homeCell != CellStruct::Empty
 						&& homeGroundZone > 1
 						&& pFoot->WhatAmI() != AbstractType::Aircraft
-						&& !IsSelfWaterCrosser(pType)
+						&& !IsOrConvertsToSelfWaterCrosserV2(pType)
 						&& ((roleBit & (GroundCombatRoles | RoleBit(V2RoleId::SpecOpsEngSpy))) != 0u
 							|| (isUnleased && IsDeployerVehicle(pFoot) && !IsWaterBuildingDeployerV2(pFoot))))
 					{
