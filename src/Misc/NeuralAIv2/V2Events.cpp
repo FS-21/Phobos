@@ -231,13 +231,19 @@ namespace NeuralAIv2
 		if (!pBld || !pBld->Owner || !pBld->Type || pBld->Type->Wall || pBld->Type->Strength <= 0)
 			return;
 
-		// Only record significant base-raid damage (below 60% health)
-		if (pBld->Health * 100 >= pBld->Type->Strength * 60)
-			return;
-
 		const HouseClass* pOwner = pBld->Owner;
 
 		if (pOwner->IsNeutral())
+			return;
+
+		const bool isHostileHit = (pAttacker && pAttacker->Owner && pAttacker->Owner != pOwner && !pOwner->IsAlliedWith(pAttacker->Owner))
+			|| (pAttackerHouse && pAttackerHouse != pOwner && !pOwner->IsAlliedWith(pAttackerHouse));
+
+		if (isHostileHit)
+			NoteSpatialBaseRaided(pOwner, pBld->GetMapCoords(), false);
+
+		// Only record full tactical raid event for significant base-raid damage (below 60% health)
+		if (pBld->Health * 100 >= pBld->Type->Strength * 60)
 			return;
 
 		const CellStruct at = pBld->GetMapCoords();
@@ -254,7 +260,9 @@ namespace NeuralAIv2
 		ev.PrimaryRole = INVALID_ROLE;
 		ev.OutcomeFlags = OutcomeEnemyInitiated;
 		RecordTacticalEvent(pOwner, ev, at);
-		NoteSpatialBaseRaided(pOwner, at, false);
+
+		if (!isHostileHit)
+			NoteSpatialBaseRaided(pOwner, at, false);
 	}
 
 	void OnEventBuildingCaptured(BuildingClass* pBld, HouseClass* pOldOwner, HouseClass* pNewOwner) noexcept

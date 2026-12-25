@@ -2238,16 +2238,18 @@ namespace NeuralAIv2
 			const int32_t hIdx = ClampHouseIdx(pHouse);
 			const auto& seenBlocks = EnsureBlockSeenFrames(hIdx >= 0 ? hIdx : 0);
 
-			// Preserve cached choke scores and active task presence while refreshing dynamic enemy/env stats
+			// Preserve cached choke scores, active task presence, and decaying real-raid urgency
 			for (uint8_t i = 0u; i < graph.NodeCount; ++i)
 			{
 				const int16_t choke = graph.NodeStats[i].ChokeScoreQ10;
 				const int32_t taskPow = graph.NodeStats[i].ActiveTaskPower;
 				const int32_t taskCnt = graph.NodeStats[i].ActiveTaskCount;
+				const int32_t decayedUrg = std::max<int32_t>(0, graph.NodeStats[i].OwnUnderAttackUrgency - 10);
 				graph.NodeStats[i] = V2NodeRuntimeStats {};
 				graph.NodeStats[i].ChokeScoreQ10 = choke;
 				graph.NodeStats[i].ActiveTaskPower = taskPow;
 				graph.NodeStats[i].ActiveTaskCount = taskCnt;
+				graph.NodeStats[i].OwnUnderAttackUrgency = decayedUrg;
 				graph.NodeStats[i].DistNearestEnemyDefCells = 32;
 			}
 

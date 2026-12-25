@@ -716,9 +716,6 @@ namespace NeuralAIv2
 						st.OwnGroundDefVal += info.CombatVal;
 						st.OwnAADefVal += info.AntiAirVal;
 					}
-
-					if (hpQ10 < 768)
-						st.OwnUnderAttackUrgency = std::min<int32_t>(100, st.OwnUnderAttackUrgency + 15);
 				}
 
 				continue;
@@ -811,9 +808,6 @@ namespace NeuralAIv2
 						st.OwnConYardOrMcvCount++;
 					else
 						st.OwnHarvesterCount++;
-
-					if (hpQ10 < 870)
-						st.OwnUnderAttackUrgency = std::min<int32_t>(100, st.OwnUnderAttackUrgency + 25);
 				}
 				else if (role == V2RoleId::NavalSurface || role == V2RoleId::NavalSiege || role == V2RoleId::SubASW)
 				{
