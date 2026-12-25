@@ -148,6 +148,7 @@ namespace NeuralAIv2
 	void NoteSpatialRevealWarhead(const HouseClass* pHouse, const CoordStruct& coords, int radius) noexcept;
 	void NoteSpatialPathFailure(const HouseClass* pHouse, CellStruct to, bool hierarchical) noexcept;
 	void NoteSpatialBaseRaided(const HouseClass* pHouse, CellStruct cell, bool isHarvester) noexcept;
+	void NoteSpatialEnemyAirAttacker(const HouseClass* pVictimHouse, const TechnoClass* pAttacker, CellStruct raidCell) noexcept;
 	void NoteSpatialActiveTaskPresence(const HouseClass* pHouse, uint8_t nodeIdx, int32_t commitPower) noexcept;
 	void ClearSpatialActiveTaskPresence(const HouseClass* pHouse) noexcept;
 

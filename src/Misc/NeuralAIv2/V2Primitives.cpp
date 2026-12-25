@@ -201,6 +201,22 @@ namespace NeuralAIv2
 				&& !IsWaterBuildingTypeV2(pDep);
 		}
 
+		inline bool CanTechnoTypeShootAirV2(const TechnoTypeClass* pType) noexcept
+		{
+			if (!pType)
+				return false;
+
+			for (int slot = 0; slot < 2; ++slot)
+			{
+				const WeaponTypeClass* const pW = pType->GetWeapon(slot, false).WeaponType;
+
+				if (pW && pW->Damage > 0 && pW->Projectile && pW->Projectile->AA)
+					return true;
+			}
+
+			return false;
+		}
+
 		int BuildingGroundZoneV2(const BuildingClass* pBld) noexcept
 		{
 			if (!pBld || !pBld->Type)
@@ -2168,10 +2184,19 @@ namespace NeuralAIv2
 				const bool fortifiedAttack = primitive == V2PrimitiveId::AttackZone
 					&& targetNodeId < graph.NodeCount
 					&& graph.NodeStats[targetNodeId].EnemyGroundDefVal > 0;
+				const bool airThreatDefend = primitive == V2PrimitiveId::DefendOrInterceptZone
+					&& targetNodeId < graph.NodeCount
+					&& (graph.NodeStats[targetNodeId].EnemyAirVal > 0
+						|| (targetNodeId == 0u && graph.Intel.EnemyAirThreatVal > 0));
 				int32_t effTier = tier;
 
 				if (primitive == V2PrimitiveId::ScoutZone && (pType->Sensors || pType->SensorsSight > 0))
 					effTier -= 2;
+				else if (airThreatDefend
+					&& (role == V2RoleId::AntiAir || role == V2RoleId::AirInterceptor || CanTechnoTypeShootAirV2(pType)))
+				{
+					effTier -= 2;
+				}
 				else if (fortifiedAttack && role == V2RoleId::ArtillerySiege)
 					effTier -= 2;
 				else if (fortifiedAttack && role == V2RoleId::MBT && cand.Value >= 1000)
