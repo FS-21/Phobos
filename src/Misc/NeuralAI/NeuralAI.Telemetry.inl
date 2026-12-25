@@ -1,6 +1,12 @@
 // NeuralAI.Telemetry.inl: Trainer telemetry snapshot (RAM only).
 // Part of NeuralAI.cpp (included in order; one translation unit).
 
+namespace NeuralAIv2
+{
+	void AppendSuperweaponTelemetryJson(std::string& outJson, bool hasIsoBounds, int mapW, int localX, int localY,
+		int localW, int localH, int minMapX, int minMapY, int spanX, int spanY, size_t maxBufBytes) noexcept;
+}
+
 namespace
 {
 	// NeuralAI.Preservation.inl (included later).
@@ -2585,7 +2591,7 @@ void NeuralAI::UpdateTelemetrySnapshot(bool matchEnded, int winnerHouseIdx, bool
 
 			infStep++;
 
-			if (ptCount >= 2400 || jsonBuf.size() > 250000)
+			if (ptCount >= 2400 || jsonBuf.size() > 246000)
 				break;
 
 			const CellStruct c = pInf->GetMapCoords();
@@ -2687,6 +2693,8 @@ void NeuralAI::UpdateTelemetrySnapshot(bool matchEnded, int winnerHouseIdx, bool
 		}
 
 		AppendPracticeTelemetry(jsonBuf);
+		NeuralAIv2::AppendSuperweaponTelemetryJson(jsonBuf, hasIsoBounds, mapW, localX, localY, localW, localH,
+			minMapX, minMapY, spanX, spanY, TelemetryJsonShmCapacity - 16u);
 
 		jsonBuf.append("\n}\n");
 

@@ -10695,9 +10695,10 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			}
 		}
 
-		// Slot 57 (Combat Infantry Deploy): Deploy GI / Guardian GI / Desolator
-		// (Deployer=yes) when actively engaging an enemy in combat!
-		if (pInf->Type->Deployer && pInf->Target != nullptr && pInf->CurrentMission == Mission::Attack
+		// Slot 57 (Combat Infantry Deploy): Deploy stationary dug-in infantry
+		// (Deployer=yes without type conversion) when actively engaging an enemy in combat.
+		if (!useV2 && pInf->Type->Deployer && GetConvertDeployTargetType(pInf->Type) == nullptr
+			&& pInf->Target != nullptr && pInf->CurrentMission == Mission::Attack
 			&& SlotGateHeld(scores[57], 100, 57, pInf->UniqueID) && (IsAITickWindow(60, 20)))
 		{
 			pInf->QueueMission(Mission::Unload, true);
