@@ -980,7 +980,8 @@ void NeuralAI::ExtractFogFilteredFeatures(HouseClass* pHouse, std::array<int8_t,
 
 	features[134] = AreBridgesDestroyable() ? 80 : -80;
 
-	const bool multiEngineerActive = RulesClass::Instance && RulesClass::Instance->EngineerCaptureLevel < 0.99;
+	const bool multiEngineerActive = GameModeOptionsClass::Instance.MultiEngineer
+		&& RulesClass::Instance && RulesClass::Instance->EngineerCaptureLevel < 0.99;
 
 	features[135] = multiEngineerActive ? 80 : -80;
 
