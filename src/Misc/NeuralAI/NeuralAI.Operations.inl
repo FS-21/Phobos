@@ -317,7 +317,8 @@ namespace
 		const bool useV2 = NeuralAIv2::UseV2Commander(pHouse);
 
 		if (IsInTransportOp(pHouse, uid) || (!useV2 && IsPlanMember(pHouse, uid)) || IsFerryParkedToLoad(pHouse, uid)
-			|| IsOnRepairTrip(pHouse, uid) || IsActiveScout(pHouse, uid) || IsSneakStrikeActive(pHouse, uid))
+			|| IsOnRepairTrip(pHouse, uid) || IsActiveScout(pHouse, uid) || IsSneakStrikeActive(pHouse, uid)
+			|| (useV2 && IsInLandTaxi(pHouse, uid)))
 		{
 			return false;
 		}
@@ -3376,6 +3377,9 @@ namespace
 					else
 						op.Released++;
 
+					if (op.Client == NeuralOpClient::CommanderTask)
+						macro.TransportOpOf.erase(member.UniqueID);
+
 					HandBackOpMember(pHouse, op, member, pFoot);
 					macro.TransportOpOf.erase(member.UniqueID);
 					return true;
@@ -4415,7 +4419,33 @@ namespace
 				pTransport->GetTechnoType()->Passengers, transport.Landing.X, transport.Landing.Y, way, now);
 		};
 
-		const bool capReached = op.BoardingSince >= 0 && (now - op.BoardingSince >= OpBoardingCapFrames || now < op.BoardingSince);
+		int boardingCapFrames = OpBoardingCapFrames;
+
+		if (NeuralAIv2::UseV2Commander(pHouse) && anyLoadedParked)
+		{
+			for (auto const& transport : op.Transports)
+			{
+				auto const pTransport = find(transport.UniqueID);
+
+				if (transport.Leg != NeuralOpLeg::Parked || !pTransport || pTransport->Passengers.NumPassengers <= 0)
+					continue;
+
+				for (auto pPassenger = pTransport->Passengers.GetFirstPassenger(); pPassenger;
+					pPassenger = abstract_cast<FootClass*>(pPassenger->NextObject))
+				{
+					if (auto const pInf = abstract_cast<InfantryClass*>(pPassenger); pInf && pInf->Type && pInf->Type->Engineer)
+					{
+						boardingCapFrames = std::min(boardingCapFrames, 180);
+						break;
+					}
+				}
+
+				if (boardingCapFrames < OpBoardingCapFrames)
+					break;
+			}
+		}
+
+		const bool capReached = op.BoardingSince >= 0 && (now - op.BoardingSince >= boardingCapFrames || now < op.BoardingSince);
 		bool sailNow = anyLoadedParked && (allAboard || capReached) && !shuttleAtWork;
 
 		// Too dangerous even along the safest route (user: the load waits on its beach, with a cap): it

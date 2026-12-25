@@ -1636,10 +1636,12 @@ namespace
 
 		for (auto const pUnit : UnitClass::Array)
 		{
-			// A flying transport of a transport operation hangs over its cell on purpose (it waits to come
-			// down, or for its passengers); the operation has its own watchdogs.
+			// A flying transport of a transport operation (or active v2 LandTaxi) hangs over its cell
+			// on purpose (it waits to come down, or for its passengers); its own manager handles watchdogs.
 			if (!pUnit || pUnit->Owner != pHouse || !pUnit->IsAlive || pUnit->InLimbo || !pUnit->Type
-				|| !(pUnit->Type->JumpJet || pUnit->Type->MovementZone == MovementZone::Fly) || IsInTransportOp(pHouse, pUnit->UniqueID))
+				|| !(pUnit->Type->JumpJet || pUnit->Type->MovementZone == MovementZone::Fly)
+				|| IsInTransportOp(pHouse, pUnit->UniqueID)
+				|| (NeuralAIv2::UseV2Commander(pHouse) && IsInLandTaxi(pHouse, pUnit->UniqueID)))
 			{
 				continue;
 			}
