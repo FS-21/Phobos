@@ -1468,7 +1468,7 @@ namespace NeuralAIv2
 		const int32_t ownAirCount = force.Roles[static_cast<size_t>(V2RoleId::AirStrike)].TotalCount
 			+ force.Roles[static_cast<size_t>(V2RoleId::AirInterceptor)].TotalCount;
 
-		sit[32] = ClampRangeQ10(RoundDivide64(static_cast<int64_t>(std::max(0, force.OwnTechTier)) * ACT_ONE, 10), 0, 2048);
+		sit[32] = ClampRangeQ10(RoundDivide64(static_cast<int64_t>(std::max(0, force.OwnTechTier)) * ACT_ONE, 100), 0, ACT_ONE);
 		sit[33] = Log1pScaledQ10(ownBuildings, 8);
 		sit[34] = Log1pScaledQ10(ownInfCount, 8);
 		sit[35] = Log1pScaledQ10(ownVehCount, 8);
