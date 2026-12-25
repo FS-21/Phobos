@@ -210,20 +210,37 @@ namespace NeuralAIv2
 			if (pBld->PowerBonus > 0 && pBld->PowerBonus > pBld->PowerDrain)
 				return 0u;
 
-			if (pBld->Refinery || pBld->ResourceDestination || pBld->OrePurifier)
+			bool hasResProd = pBld->ProduceCashAmount > 0;
+
+			if (!hasResProd)
+			{
+				if (auto const pTypeExt = TechnoTypeExt::TryFetch(pBld))
+				{
+					for (auto const& prod : pTypeExt->ResourceProductions)
+					{
+						if (prod.Amount > 0)
+						{
+							hasResProd = true;
+							break;
+						}
+					}
+				}
+			}
+
+			if (pBld->Refinery || pBld->ResourceDestination || pBld->OrePurifier || pBld->FactoryPlant || hasResProd)
 				return 1u;
 
 			if (pBld->ConstructionYard || pBld->Factory != AbstractType::None || pBld->Helipad)
 				return 2u;
 
-			if (pBld->Radar || pBld->SpySat || pBld->UnitRepair || pBld->Cloning || pBld->SensorArray)
-				return 3u;
-
-			if (pBld->IsBaseDefense || pBld->BuildCat == BuildCat::Combat)
-				return 4u;
-
 			if (pBld->HasSuperWeapon())
 				return 5u;
+
+			if (pBld->IsBaseDefense)
+				return 4u;
+
+			if (pBld->Radar || pBld->SpySat || pBld->UnitRepair || pBld->Cloning || pBld->SensorArray)
+				return 3u;
 
 			return 3u;
 		}
