@@ -1109,6 +1109,8 @@ namespace
 		// Zones (water next to them, and ground under them) of the enemy buildings this house knows.
 		std::vector<int> enemyWaterZones;
 		std::vector<int> enemyGroundZones;
+		const bool isV2Bridge = NeuralAIv2::UseV2Commander(pHouse);
+		int v2WideWaterScans = 0;
 
 		for (auto const pBld : BuildingClass::Array)
 		{
@@ -1125,10 +1127,20 @@ namespace
 			if (groundZone > 1 && std::find(enemyGroundZones.begin(), enemyGroundZones.end(), groundZone) == enemyGroundZones.end())
 				enemyGroundZones.push_back(groundZone);
 
-			for (int dy = -4; dy <= 4; dy += 2)
+			const bool wideScan = isV2Bridge && v2WideWaterScans < 32 && !pBld->Type->Wall && !pBld->Type->Insignificant;
+			const int scanR = wideScan ? 18 : 4;
+			const int scanStep = wideScan ? 3 : 2;
+
+			if (wideScan)
+				++v2WideWaterScans;
+
+			for (int dy = -scanR; dy <= scanR; dy += scanStep)
 			{
-				for (int dx = -4; dx <= 4; dx += 2)
+				for (int dx = -scanR; dx <= scanR; dx += scanStep)
 				{
+					if (wideScan && dx * dx + dy * dy > scanR * scanR)
+						continue;
+
 					const CellStruct nearCell { static_cast<short>(cell.X + dx), static_cast<short>(cell.Y + dy) };
 					auto const pNear = MapClass::Instance.TryGetCellAt(nearCell);
 
