@@ -6863,6 +6863,73 @@ namespace NeuralAIv1Muscles
 		return pHouse && ::IsInTransportOp(pHouse, uid);
 	}
 
+	void CollectActiveEngineerTargetClaimsForV2(const HouseClass* pHouse,
+		std::vector<DWORD>& outBuildingUids, std::vector<CellStruct>& outDropCells) noexcept
+	{
+		if (!pHouse)
+			return;
+
+		auto const& taxiState = ::GetLandTaxiState(pHouse);
+
+		for (auto const& job : taxiState.Jobs)
+		{
+			if (!job.SpecialistDrop || job.DropCell == CellStruct::Empty)
+				continue;
+
+			bool hasEngineer = false;
+
+			for (const DWORD pid : job.PassengerIDs)
+			{
+				for (auto const pInf : InfantryClass::Array)
+				{
+					if (pInf && pInf->UniqueID == pid && pInf->Owner == pHouse && pInf->IsAlive
+						&& pInf->Type && pInf->Type->Engineer)
+					{
+						hasEngineer = true;
+						break;
+					}
+				}
+
+				if (hasEngineer)
+					break;
+			}
+
+			if (hasEngineer)
+				outDropCells.push_back(job.DropCell);
+		}
+
+		auto const& macro = ::GetMacroState(pHouse);
+
+		for (auto const& op : macro.TransportOps)
+		{
+			if (op.Over)
+				continue;
+
+			for (auto const& member : op.Members)
+			{
+				bool isEng = false;
+
+				for (auto const pInf : InfantryClass::Array)
+				{
+					if (pInf && pInf->UniqueID == member.UniqueID && pInf->Owner == pHouse && pInf->IsAlive
+						&& pInf->Type && pInf->Type->Engineer)
+					{
+						isEng = true;
+						break;
+					}
+				}
+
+				if (!isEng)
+					continue;
+
+				if (member.V2TargetUid != 0u)
+					outBuildingUids.push_back(member.V2TargetUid);
+				else if (member.Target != CellStruct::Empty)
+					outDropCells.push_back(member.Target);
+			}
+		}
+	}
+
 	int CountPendingCarryallDemand(HouseClass* pHouse) noexcept
 	{
 		if (!pHouse || pHouse->Defeated)

@@ -109,6 +109,8 @@ namespace NeuralAIv1Muscles
 	bool TryBookCommanderLandTaxi(HouseClass* pHouse, InfantryClass* pInf, CellStruct goalCell, int landZone, bool specialistEnter) noexcept;
 	bool IsFootInLandTaxi(const HouseClass* pHouse, DWORD uid) noexcept;
 	bool IsFootInTransportOp(const HouseClass* pHouse, DWORD uid) noexcept;
+	void CollectActiveEngineerTargetClaimsForV2(const HouseClass* pHouse,
+		std::vector<DWORD>& outBuildingUids, std::vector<CellStruct>& outDropCells) noexcept;
 	int CountPendingCarryallDemand(HouseClass* pHouse) noexcept;
 	bool HasNoManualTransportTags(const TechnoTypeClass* pType) noexcept;
 
