@@ -43,7 +43,8 @@ namespace NeuralAIv2
 		constexpr size_t ScoutBlockCount = static_cast<size_t>(ScoutBlockSide) * static_cast<size_t>(ScoutBlockSide);
 		constexpr int32_t ScoutStaleFrames = 5400;
 		constexpr int32_t EnemySightingMemoryFrames = 2700;
-		constexpr int32_t AirThreatMemoryFrames = 900;
+		constexpr int32_t AirThreatMemoryFrames = 2700;
+		constexpr int32_t LocalAirNodeThreatFrames = 450;
 		constexpr int32_t DangerSightingFrames = 900;
 		constexpr int32_t DangerBlockShift = 2;
 		constexpr int32_t RouteBucketShift = 2;
@@ -55,6 +56,16 @@ namespace NeuralAIv2
 		constexpr int32_t MaxStartWaypoints = 8;
 
 		int32_t SpatialMatchSerial = 0;
+
+		inline bool IsPhantomLogicBuildingTypeV2(const BuildingTypeClass* pType) noexcept
+		{
+			if (!pType)
+				return true;
+
+			return pType->InvisibleInGame || pType->Wall || pType->FirestormWall || pType->Gate
+				|| pType->LaserFence || pType->LaserFencePost
+				|| (pType->Insignificant && !pType->Capturable && !pType->CanBeOccupied);
+		}
 
 		struct V2MapShroudState
 		{
@@ -1095,7 +1106,9 @@ namespace NeuralAIv2
 
 				if (pTech->WhatAmI() == AbstractType::Building)
 				{
-					if (cellKnown)
+					const auto* const pBldTech = static_cast<const BuildingClass*>(pTech);
+
+					if (cellKnown && pBldTech->Type && !IsPhantomLogicBuildingTypeV2(pBldTech->Type))
 					{
 						mem.SeenEnemyBuildings.insert(pTech->UniqueID);
 
@@ -1153,11 +1166,15 @@ namespace NeuralAIv2
 				}
 			}
 
-			// Retire sightings ONLY by age or when LastCoords is currently known and unit is absent (zero fog-death oracle!)
+			// Retire sightings ONLY by age or when LastCoords is currently known and a non-aircraft unit is absent.
+			// Enemy aircraft (Category == 4) exit vision at high speed to reload at airfields and never stay parked
+			// on their last visible edge cell, so verifiedGone must not erase them 1 frame after a bombing run.
 			for (auto it = mem.EnemySightings.begin(); it != mem.EnemySightings.end();)
 			{
 				const int32_t age = now - it->second.LastSeenFrame;
-				const bool verifiedGone = !seenNow.contains(it->first) && IsCellKnownToV2(pHouse, it->second.LastCoords);
+				const bool verifiedGone = it->second.Category != 4u
+					&& !seenNow.contains(it->first)
+					&& IsCellKnownToV2(pHouse, it->second.LastCoords);
 
 				if (age < 0 || age > EnemySightingMemoryFrames || verifiedGone)
 					it = mem.EnemySightings.erase(it);
@@ -1237,8 +1254,11 @@ namespace NeuralAIv2
 
 			for (const auto* pBld : BuildingClass::Array)
 			{
-				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type || !pBld->Owner)
+				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type || !pBld->Owner
+					|| IsPhantomLogicBuildingTypeV2(pBld->Type))
+				{
 					continue;
+				}
 
 				if (pBld->Owner == pHouse || pHouse->IsAlliedWith(pBld->Owner) || pBld->Owner->IsNeutral())
 					continue;
@@ -1288,7 +1308,7 @@ namespace NeuralAIv2
 			graph.Intel.TotalBridgeSpans = static_cast<int32_t>(BridgeCatalog.size());
 			graph.Intel.BridgeContested = bridgeContested ? 1u : 0u;
 			graph.Intel.NavalCombatActive = anyNavalEnemy ? 1u : 0u;
-			graph.Intel.AirCombatActive = anyAirEnemy ? 1u : 0u;
+			graph.Intel.AirCombatActive = (anyAirEnemy || airThreat > 0) ? 1u : 0u;
 		}
 
 		void BuildDangerGrid(const HouseClass* pHouse, const V2HouseMemory& mem, const LTRBStruct& bounds) noexcept
@@ -1330,8 +1350,11 @@ namespace NeuralAIv2
 
 			for (const auto* pBld : BuildingClass::Array)
 			{
-				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type || !pBld->Owner)
+				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type || !pBld->Owner
+					|| IsPhantomLogicBuildingTypeV2(pBld->Type))
+				{
 					continue;
+				}
 
 				if (pBld->Owner == pHouse || pHouse->IsAlliedWith(pBld->Owner) || pBld->Owner->IsNeutral())
 					continue;
@@ -1523,8 +1546,11 @@ namespace NeuralAIv2
 			// Tier 1: Secondary own outposts beyond 16 cells from HomeAnchor
 			for (const auto* pBld : pHouse->Buildings)
 			{
-				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type)
+				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type
+					|| pBld->Type->InvisibleInGame)
+				{
 					continue;
+				}
 
 				if (!pBld->Type->ConstructionYard && !pBld->Type->Refinery && pBld->Type->Factory == AbstractType::None)
 					continue;
@@ -1573,8 +1599,11 @@ namespace NeuralAIv2
 
 			for (const auto* pBld : BuildingClass::Array)
 			{
-				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type || !pBld->Owner)
+				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type || !pBld->Owner
+					|| IsPhantomLogicBuildingTypeV2(pBld->Type))
+				{
 					continue;
+				}
 
 				if (pBld->Owner == pHouse || pHouse->IsAlliedWith(pBld->Owner) || pBld->Owner->IsNeutral())
 					continue;
@@ -2264,8 +2293,11 @@ namespace NeuralAIv2
 
 			for (const auto* pBld : BuildingClass::Array)
 			{
-				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type || !pBld->Owner)
+				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type || !pBld->Owner
+					|| IsPhantomLogicBuildingTypeV2(pBld->Type))
+				{
 					continue;
+				}
 
 				const CellStruct bc = pBld->GetMapCoords();
 
@@ -2387,7 +2419,10 @@ namespace NeuralAIv2
 				else if (s.Category == 3u)
 					st.EnemyNavalVal += w;
 				else if (s.Category == 4u)
-					st.EnemyAirVal += w;
+				{
+					if (age <= LocalAirNodeThreatFrames)
+						st.EnemyAirVal += s.Value * (LocalAirNodeThreatFrames - age) / LocalAirNodeThreatFrames;
+				}
 
 				if (s.AntiAir)
 					st.EnemyAADefVal += w;
@@ -2720,6 +2755,50 @@ namespace NeuralAIv2
 
 		if (n < graph.NodeCount)
 			graph.NodeStats[n].OwnUnderAttackUrgency = std::min<int32_t>(100, graph.NodeStats[n].OwnUnderAttackUrgency + 35);
+	}
+
+	void NoteSpatialEnemyAirAttacker(const HouseClass* pVictimHouse, const TechnoClass* pAttacker, CellStruct raidCell) noexcept
+	{
+		const int32_t hIdx = ClampHouseIdx(pVictimHouse);
+
+		if (hIdx < 0 || !pAttacker)
+			return;
+
+		const TechnoClass* pAir = pAttacker;
+
+		if (pAttacker->SpawnOwner
+			&& (pAttacker->SpawnOwner->WhatAmI() == AbstractType::Aircraft || pAttacker->SpawnOwner->IsInAir()))
+		{
+			pAir = pAttacker->SpawnOwner;
+		}
+
+		if (!pAir || !pAir->IsAlive || !pAir->Owner
+			|| pAir->Owner == pVictimHouse || pVictimHouse->IsAlliedWith(pAir->Owner) || pAir->Owner->IsNeutral())
+		{
+			return;
+		}
+
+		const bool isAirborneAttacker = pAir->WhatAmI() == AbstractType::Aircraft || pAir->IsInAir();
+
+		if (!isAirborneAttacker)
+			return;
+
+		const auto* const pType = pAir->GetTechnoType();
+		const int32_t combatVal = std::max<int32_t>(400, GetCombatValueV2(pType, false));
+		auto& mem = GetHouseMemory(pVictimHouse);
+		auto& graph = SpatialGraphs[static_cast<size_t>(hIdx)];
+		const int32_t now = Unsorted::CurrentFrame;
+		const CellStruct refCell = (raidCell != CellStruct::Empty) ? raidCell : pAir->GetMapCoords();
+
+		auto& s = mem.EnemySightings[pAir->UniqueID];
+		s.LastCoords = refCell;
+		s.LastSeenFrame = now;
+		s.Value = combatVal;
+		s.OwnerIndex = static_cast<int8_t>(std::clamp(pAir->Owner->ArrayIndex, -1, 31));
+		s.Category = 4u;
+		s.AntiAir = GetCombatValueV2(pType, true) > 0 ? 1u : 0u;
+		s.NearBase = (ChebDistCells(refCell, graph.HomeAnchor) <= 24) ? 1u : s.NearBase;
+		GetWeaponReaches(pType, s.GroundReach, s.AirReach);
 	}
 
 	void ClearSpatialActiveTaskPresence(const HouseClass* pHouse) noexcept

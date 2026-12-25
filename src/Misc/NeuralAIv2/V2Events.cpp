@@ -176,6 +176,9 @@ namespace NeuralAIv2
 			const bool hiddenKiller = pKiller && (pKiller->CloakState != CloakState::Uncloaked || pKiller->Disguised
 				|| !IsCellKnownToV2(pVictimHouse, pKiller->GetMapCoords()));
 
+			if (isHostileKiller && pKiller)
+				NoteSpatialEnemyAirAttacker(pVictimHouse, pKiller, at);
+
 			if (isBld && IsKeyBuildingType(static_cast<const BuildingTypeClass*>(pVictimType)))
 			{
 				NeuralTacticalEvent ev {};
@@ -240,7 +243,12 @@ namespace NeuralAIv2
 			|| (pAttackerHouse && pAttackerHouse != pOwner && !pOwner->IsAlliedWith(pAttackerHouse));
 
 		if (isHostileHit)
+		{
 			NoteSpatialBaseRaided(pOwner, pBld->GetMapCoords(), false);
+
+			if (pAttacker)
+				NoteSpatialEnemyAirAttacker(pOwner, pAttacker, pBld->GetMapCoords());
+		}
 
 		// Only record full tactical raid event for significant base-raid damage (below 60% health)
 		if (pBld->Health * 100 >= pBld->Type->Strength * 60)

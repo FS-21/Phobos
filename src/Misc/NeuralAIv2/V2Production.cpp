@@ -502,7 +502,7 @@ namespace NeuralAIv2
 			return bestRangeCells;
 		}
 
-		bool CanUnitShootAirV2(const UnitTypeClass* pUnit) noexcept
+		bool CanUnitShootAirV2(const TechnoTypeClass* pUnit) noexcept
 		{
 			if (!pUnit)
 				return false;
@@ -1030,6 +1030,7 @@ namespace NeuralAIv2
 		// Fog-fair enemy air presence and water-crossing topology checks
 		bool enemyAirPresent = graph.Intel.EnemyAirThreatVal > 0 || graph.Intel.AirCombatActive != 0u;
 		int knownEnemyAirVal = std::max<int>(0, graph.Intel.EnemyAirThreatVal);
+		int nodeEnemyAirSum = 0;
 		int knownEnemyAirBases = 0;
 		bool mapNeedsWaterTransport = false;
 		bool mapHasUsefulWater = false;
@@ -1046,7 +1047,7 @@ namespace NeuralAIv2
 			if (graph.NodeStats[ni].EnemyAirVal > 0)
 			{
 				enemyAirPresent = true;
-				knownEnemyAirVal += graph.NodeStats[ni].EnemyAirVal;
+				nodeEnemyAirSum += graph.NodeStats[ni].EnemyAirVal;
 			}
 
 			if (graph.NodeMeta[ni].WaterZone > 0)
@@ -1180,6 +1181,11 @@ namespace NeuralAIv2
 			if (IsCellKnownToV2(pHouse, pEU->GetMapCoords()))
 				AddUniqueZoneV2(enemyNavalWaterZones, GetWaterZoneNearCellV2(pEU->GetMapCoords(), 2));
 		}
+
+		knownEnemyAirVal = std::max(knownEnemyAirVal, nodeEnemyAirSum) + knownEnemyAirBases * 1000;
+		const bool severeAirDeficit = enemyAirPresent
+			&& knownEnemyAirVal >= 1200
+			&& force.OwnAACapacity < knownEnemyAirVal;
 
 		// Propagate naval reachability across destroyable low bridges (a fleet can blow a low bridge to pass through)
 		NeuralAIv1Muscles::ExpandDestroyableLowBridgeZonesForV2(pHouse, enemyNavalWaterZones, minEnemyBldDistByWaterZone);
@@ -2003,6 +2009,36 @@ namespace NeuralAIv2
 						refineryLegal.push_back(entry);
 				}
 
+				// Under severe active air deficit (e.g. enemy strike-aircraft swarm exceeding our total AA capacity),
+				// never spend Q0's single building slot on ground-only turrets (such as GAVULC) while AA defenses are legal.
+				if (severeAirDeficit && ownedRefineries >= 1
+					&& (pHouse->NumBarracks > 0 || pHouse->NumWarFactories > 0))
+				{
+					bool hasLegalAADefense = false;
+
+					for (auto const& e : allLegal)
+					{
+						auto const* const pCandBld = static_cast<const BuildingTypeClass*>(e.Type);
+
+						if (pCandBld && IsBaseDefenseStructV2(pCandBld) && CanDefenseShootAirV2(pCandBld))
+						{
+							hasLegalAADefense = true;
+							break;
+						}
+					}
+
+					if (hasLegalAADefense)
+					{
+						std::erase_if(allLegal, [](const V2CandEntry& e)
+						{
+							auto const* const pCandBld = static_cast<const BuildingTypeClass*>(e.Type);
+							return pCandBld && !e.IsInProgress
+								&& IsBaseDefenseStructV2(pCandBld)
+								&& !CanDefenseShootAirV2(pCandBld);
+						});
+					}
+				}
+
 				int minPowerCost = INT32_MAX;
 
 				for (auto const& e : powerLegal)
@@ -2057,10 +2093,12 @@ namespace NeuralAIv2
 							|| (!hasLegalRefinery && !powerLegal.empty() && money >= minPowerCost));
 					const bool openingNoWait = !outPool.InBlackout && minAllCost <= money
 						&& (pHouse->NumBarracks == 0 || pHouse->NumWarFactories == 0) && money >= 2500;
+					const bool airEmergencyNoWait = severeAirDeficit && hasActiveIncome && !outPool.InBlackout
+						&& minAllCost <= money && ownedAntiAirCapableDefs < 8;
 					const bool floatingCashNoWait = hasActiveIncome && !outPool.InBlackout
 						&& minAllCost <= money
 						&& (money >= 5000 || ((ownedRefineries < 2 || pHouse->NumWarFactories < 2) && money >= 2500));
-					const bool noWait = zeroIncNoWait || openingNoWait || floatingCashNoWait;
+					const bool noWait = zeroIncNoWait || openingNoWait || airEmergencyNoWait || floatingCashNoWait;
 
 					if (noWait)
 						outPool.LayerAMask |= (1u << 0);
@@ -2183,15 +2221,22 @@ namespace NeuralAIv2
 				if (!legal.empty())
 				{
 					int minInfCost = INT32_MAX;
+					bool hasAAInfCand = false;
 
 					for (auto const& e : legal)
 					{
 						if (e.Cost < minInfCost)
 							minInfCost = e.Cost;
+
+						if (CanUnitShootAirV2(e.Type))
+							hasAAInfCand = true;
 					}
 
-					const bool floatingCashNoWait = hasActiveIncome && !outPool.InBlackout && !savingForSoleMcv
-						&& money >= 1600 && minInfCost <= money;
+					const bool airEmergencyInfNoWait = severeAirDeficit && hasAAInfCand
+						&& hasActiveIncome && !outPool.InBlackout && !savingForSoleMcv && minInfCost <= money;
+					const bool floatingCashNoWait = airEmergencyInfNoWait
+						|| (hasActiveIncome && !outPool.InBlackout && !savingForSoleMcv
+							&& money >= 1600 && minInfCost <= money);
 
 					if (floatingCashNoWait)
 						outPool.LayerAMask |= (1u << 1);
@@ -2473,19 +2518,25 @@ namespace NeuralAIv2
 					if (!vehLegal.empty())
 					{
 						int minVehCost = INT32_MAX;
+						bool hasAAVehCand = false;
 
 						for (auto const& e : vehLegal)
 						{
 							if (e.Cost < minVehCost)
 								minVehCost = e.Cost;
+
+							if (CanUnitShootAirV2(e.Type))
+								hasAAVehCand = true;
 						}
 
 						const bool soleMcvNow = needSoleMcv && !savingForSoleMcv && minVehCost <= money;
 						const bool harvRecNoWait = !hasActiveIncome && ownedRefineries > 0 && ownedHarvesters == 0
 							&& hasHarvInVehLegal && minHarvCost < INT32_MAX && money >= minHarvCost;
+						const bool airEmergencyVehNoWait = severeAirDeficit && hasAAVehCand
+							&& hasActiveIncome && !outPool.InBlackout && !savingForSoleMcv && minVehCost <= money;
 						const bool floatingCashNoWait = hasActiveIncome && !outPool.InBlackout && !savingForSoleMcv
 							&& money >= 1000 && minVehCost <= money;
-						const bool noWait = soleMcvNow || harvRecNoWait || floatingCashNoWait;
+						const bool noWait = soleMcvNow || harvRecNoWait || airEmergencyVehNoWait || floatingCashNoWait;
 
 						if (noWait)
 							outPool.LayerAMask |= (1u << 2);
