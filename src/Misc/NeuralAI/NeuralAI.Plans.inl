@@ -11906,7 +11906,9 @@ namespace
 		// way is open the transport drives in as on any other assault.
 		{
 			auto& plan = planOf(NeuralPlanId::EngineerAssault);
-			const double captureLevel = RulesClass::Instance ? RulesClass::Instance->EngineerCaptureLevel : 1.0;
+			const double captureLevel = (GameModeOptionsClass::Instance.MultiEngineer && RulesClass::Instance)
+				? RulesClass::Instance->EngineerCaptureLevel
+				: 1.0;
 
 			// TEMP diagnostic (user, 2026-12-11, «Sí, las cuatro»): how far apart the pair starts and who is
 			// aboard when the transport drives off. At most 60 lines a match.

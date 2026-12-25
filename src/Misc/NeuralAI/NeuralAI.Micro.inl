@@ -11076,7 +11076,9 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				continue;
 			}
 
-			const double capLevel = RulesClass::Instance ? RulesClass::Instance->EngineerCaptureLevel : 1.0;
+			const double capLevel = (GameModeOptionsClass::Instance.MultiEngineer && RulesClass::Instance)
+				? RulesClass::Instance->EngineerCaptureLevel
+				: 1.0;
 			const int engCaptureBias = NeuralAI::PolicyFor(pHouse).OutputBias[36];
 			// The resource hoarder (Expert 6) takes visible enemy oil derricks too, as eagerly as
 			// neutral ones.
@@ -11129,12 +11131,16 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 				const bool isCashTechBld = (pBld->Type->ProduceCashAmount > 0 || pBld->Type->ProduceCashStartup > 0);
 
+				const bool isObjectiveCaptureOnly = !isNeutralTech && pBld->Type->Immune && pBld->Type->Capturable;
+				const bool isSingleEngCapture = isNeutralTech || pBld->Type->NeedsEngineer || isObjectiveCaptureOnly;
+
 				const bool isHighValueEnemyBld = !isNeutralTech
-					&& (isCashTechBld || pBld->Type->ConstructionYard || pBld->Type->Refinery
+					&& (isCashTechBld || isObjectiveCaptureOnly || pBld->Type->ToProtect
+						|| pBld->Type->ConstructionYard || pBld->Type->Refinery
 						|| pBld->Type->Factory != AbstractType::None || pBld->Type->SuperWeapon != -1
 						|| pBld->Type->PowerBonus > 0);
 
-				const bool canCaptureNow = isNeutralTech || (pBld->GetHealthPercentage() <= capLevel + 0.05)
+				const bool canCaptureNow = isSingleEngCapture || (pBld->GetHealthPercentage() <= capLevel + 0.05)
 					|| (engCaptureBias > 60 && isHighValueEnemyBld) || (resourceHoarder && isCashTechBld)
 					|| (SlotGateHeld(scores[82], 60, 82, pInf->UniqueID) && pBld->Type->ConstructionYard);
 
@@ -22568,7 +22574,7 @@ v2AfterWavesAndTransports:
 					for (auto const pBld : BuildingClass::Array)
 					{
 						if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Owner || !pBld->Type
-							|| pBld->Type->Immune)
+							|| (pBld->Type->Immune && !pBld->Type->Capturable))
 						{
 							continue;
 						}
