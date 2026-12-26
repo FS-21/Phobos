@@ -47,6 +47,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -1126,6 +1127,75 @@ namespace NeuralAIv2
 					merged.push_back(raw[i]);
 			}
 
+			std::map<int32_t, int32_t> waterZoneSizes;
+			int32_t largestWaterZone = 0;
+
+			for (int32_t y = bounds.Top; y <= bounds.Bottom; y += 2)
+			{
+				for (int32_t x = bounds.Left; x <= bounds.Right; x += 2)
+				{
+					const CellStruct wc { static_cast<short>(x), static_cast<short>(y) };
+					auto const pCell = MapClass::Instance.TryGetCellAt(wc);
+
+					if (!pCell || pCell->LandType != LandType::Water)
+						continue;
+
+					const int32_t wz = MapClass::Instance.GetMovementZoneType(wc, MovementZone::Water, false);
+
+					if (wz > 1)
+						waterZoneSizes[wz] += 4;
+				}
+			}
+
+			for (auto const& [wz, cells] : waterZoneSizes)
+			{
+				if (cells > largestWaterZone)
+					largestWaterZone = cells;
+			}
+
+			auto isUsefulHumanWaterZone = [&waterZoneSizes, largestWaterZone](int32_t wz) noexcept -> bool
+			{
+				auto const it = waterZoneSizes.find(wz);
+
+				if (it == waterZoneSizes.end())
+					return false;
+
+				return it->second >= 150 && it->second * 5 >= largestWaterZone;
+			};
+
+			auto findNearestHumanUsefulWaterZone = [&isUsefulHumanWaterZone](CellStruct center) noexcept -> int32_t
+			{
+				static constexpr int32_t Dirs[16][2] = {
+					{ 2, 0 }, { -2, 0 }, { 0, 2 }, { 0, -2 },
+					{ 2, 2 }, { 2, -2 }, { -2, 2 }, { -2, -2 },
+					{ 2, 1 }, { 2, -1 }, { -2, 1 }, { -2, -1 },
+					{ 1, 2 }, { -1, 2 }, { 1, -2 }, { -1, -2 }
+				};
+				static constexpr int32_t Scales[10] = { 1, 2, 3, 4, 5, 7, 9, 11, 13, 15 };
+
+				for (const int32_t sc : Scales)
+				{
+					for (auto const& d : Dirs)
+					{
+						const CellStruct c {
+							static_cast<short>(center.X + d[0] * sc),
+							static_cast<short>(center.Y + d[1] * sc)
+						};
+						auto const pCell = MapClass::Instance.TryGetCellAt(c);
+
+						if (!pCell || pCell->LandType != LandType::Water)
+							continue;
+
+						const int32_t wz = MapClass::Instance.GetMovementZoneType(c, MovementZone::Water, false);
+
+						if (isUsefulHumanWaterZone(wz))
+							return wz;
+					}
+				}
+
+				return -1;
+			};
+
 			graph.NodeCount = static_cast<uint8_t>(merged.size());
 
 			for (uint8_t i = 0u; i < graph.NodeCount; ++i)
@@ -1135,8 +1205,38 @@ namespace NeuralAIv2
 				meta.CellY = merged[i].Cell.Y;
 				graph.ProjectCell(merged[i].Cell, meta.CanonFwdQ10, meta.CanonRightQ10, meta.DistHomeQ10);
 				meta.AnchorFlags = merged[i].Flags;
-				meta.GroundZone = static_cast<int16_t>(MapClass::Instance.GetMovementZoneType(merged[i].Cell, MovementZone::Normal, false));
-				meta.WaterZone = -1;
+				int32_t nodeGz = MapClass::Instance.GetMovementZoneType(merged[i].Cell, MovementZone::Normal, false);
+
+				if (nodeGz <= 1)
+				{
+					for (int r = 1; r <= 3 && nodeGz <= 1; ++r)
+					{
+						for (int dy = -r; dy <= r && nodeGz <= 1; ++dy)
+						{
+							for (int dx = -r; dx <= r && nodeGz <= 1; ++dx)
+							{
+								if (std::abs(dx) != r && std::abs(dy) != r)
+									continue;
+
+								const CellStruct around {
+									static_cast<short>(merged[i].Cell.X + dx),
+									static_cast<short>(merged[i].Cell.Y + dy)
+								};
+
+								if (MapClass::Instance.CoordinatesLegal(around))
+								{
+									const int candZ = MapClass::Instance.GetMovementZoneType(around, MovementZone::Normal, false);
+
+									if (candZ > 1)
+										nodeGz = candZ;
+								}
+							}
+						}
+					}
+				}
+
+				meta.GroundZone = static_cast<int16_t>(nodeGz);
+				meta.WaterZone = static_cast<int16_t>(findNearestHumanUsefulWaterZone(merged[i].Cell));
 				meta.PriorityTier = merged[i].Tier;
 				meta.PrimaryOwner = merged[i].PrimaryOwner;
 				meta.BridgeSpanIdx = -1;
@@ -1168,42 +1268,439 @@ namespace NeuralAIv2
 				});
 			}
 
-			// Build [24][24] EdgeMatrix with identical quantized distance buckets
+			struct HumanBridgeSpan
+			{
+				CellStruct Center { CellStruct::Empty };
+				CellStruct BankA { CellStruct::Empty };
+				CellStruct BankB { CellStruct::Empty };
+				int32_t ZoneA { -1 };
+				int32_t ZoneB { -1 };
+				bool KnownBroken { false };
+			};
+
+			auto isHumanBridgeDeck = [](const CellClass* pCell) noexcept -> bool
+			{
+				if (!pCell)
+					return false;
+
+				const int32_t ovl = pCell->OverlayTypeIndex;
+				const bool low = (ovl >= 74 && ovl <= 101) || (ovl >= 205 && ovl <= 232);
+				return low || pCell->ContainsBridgeEx();
+			};
+
+			auto isHumanLandBank = [&isHumanBridgeDeck](CellStruct c) noexcept -> bool
+			{
+				if (!MapClass::Instance.CoordinatesLegal(c))
+					return false;
+
+				auto const pC = MapClass::Instance.TryGetCellAt(c);
+
+				if (!pC || pC->LandType == LandType::Water || isHumanBridgeDeck(pC))
+					return false;
+
+				return MapClass::Instance.GetMovementZoneType(c, MovementZone::Normal, false) > 1;
+			};
+
+			auto findHumanLandNear = [&isHumanLandBank](CellStruct origin, CellStruct away) noexcept -> CellStruct
+			{
+				if (isHumanLandBank(origin))
+					return origin;
+
+				CellStruct best = CellStruct::Empty;
+				int32_t bestSc = INT32_MIN;
+
+				for (int r = 1; r <= 6; ++r)
+				{
+					for (int dy = -r; dy <= r; ++dy)
+					{
+						for (int dx = -r; dx <= r; ++dx)
+						{
+							if (std::abs(dx) != r && std::abs(dy) != r)
+								continue;
+
+							const CellStruct c {
+								static_cast<short>(origin.X + dx),
+								static_cast<short>(origin.Y + dy)
+							};
+
+							if (!isHumanLandBank(c))
+								continue;
+
+							int32_t sc = -(dx * dx + dy * dy) * 16;
+
+							if (away != CellStruct::Empty)
+							{
+								const int32_t adx = static_cast<int32_t>(c.X) - away.X;
+								const int32_t ady = static_cast<int32_t>(c.Y) - away.Y;
+								sc += std::min<int32_t>(4096, adx * adx + ady * ady);
+							}
+
+							if (sc > bestSc)
+							{
+								bestSc = sc;
+								best = c;
+							}
+						}
+					}
+
+					if (best != CellStruct::Empty)
+						return best;
+				}
+
+				return best;
+			};
+
+			std::vector<CellStruct> humanHuts;
+
+			for (auto const pBld : BuildingClass::Array)
+			{
+				if (pBld && pBld->IsAlive && !pBld->InLimbo && pBld->Type && pBld->Type->BridgeRepairHut)
+					humanHuts.push_back(pBld->GetMapCoords());
+			}
+
+			std::vector<uint8_t> usedHumanHuts(humanHuts.size(), 0u);
+			std::unordered_set<int32_t> claimedHumanDeck;
+			std::vector<HumanBridgeSpan> humanBridges;
+
+			for (size_t hi = 0u; hi < humanHuts.size(); ++hi)
+			{
+				if (usedHumanHuts[hi] != 0u)
+					continue;
+
+				const CellStruct hut = humanHuts[hi];
+				CellStruct anchor = CellStruct::Empty;
+				int32_t bestD2 = INT32_MAX;
+
+				for (int dy = -4; dy <= 4; ++dy)
+				{
+					for (int dx = -4; dx <= 4; ++dx)
+					{
+						const CellStruct c { static_cast<short>(hut.X + dx), static_cast<short>(hut.Y + dy) };
+						const int32_t d2 = dx * dx + dy * dy;
+
+						if (d2 < bestD2 && isHumanBridgeDeck(MapClass::Instance.TryGetCellAt(c)))
+						{
+							bestD2 = d2;
+							anchor = c;
+						}
+					}
+				}
+
+				if (anchor != CellStruct::Empty)
+				{
+					usedHumanHuts[hi] = 1u;
+					const int32_t ak = (static_cast<int32_t>(anchor.Y) << 9) + anchor.X;
+
+					if (claimedHumanDeck.find(ak) != claimedHumanDeck.end())
+						continue;
+
+					std::vector<CellStruct> deck { anchor };
+					std::unordered_set<int32_t> localSet { ak };
+					claimedHumanDeck.insert(ak);
+					static constexpr int StepX[4] = { 1, -1, 0, 0 };
+					static constexpr int StepY[4] = { 0, 0, 1, -1 };
+
+					for (size_t di = 0u; di < deck.size() && deck.size() < 160u; ++di)
+					{
+						for (int dir = 0; dir < 4; ++dir)
+						{
+							const CellStruct nxt {
+								static_cast<short>(deck[di].X + StepX[dir]),
+								static_cast<short>(deck[di].Y + StepY[dir])
+							};
+							const int32_t nk = (static_cast<int32_t>(nxt.Y) << 9) + nxt.X;
+
+							if (localSet.find(nk) == localSet.end()
+								&& isHumanBridgeDeck(MapClass::Instance.TryGetCellAt(nxt)))
+							{
+								localSet.insert(nk);
+								claimedHumanDeck.insert(nk);
+								deck.push_back(nxt);
+							}
+						}
+					}
+
+					CellStruct otherHut = CellStruct::Empty;
+
+					for (size_t hj = hi + 1u; hj < humanHuts.size(); ++hj)
+					{
+						for (auto const& dc : deck)
+						{
+							if (std::max(std::abs(humanHuts[hj].X - dc.X), std::abs(humanHuts[hj].Y - dc.Y)) <= 4)
+							{
+								usedHumanHuts[hj] = 1u;
+
+								if (otherHut == CellStruct::Empty)
+									otherHut = humanHuts[hj];
+
+								break;
+							}
+						}
+					}
+
+					short minX = SHRT_MAX;
+					short maxX = SHRT_MIN;
+					short minY = SHRT_MAX;
+					short maxY = SHRT_MIN;
+					int64_t sx = 0;
+					int64_t sy = 0;
+
+					for (auto const& dc : deck)
+					{
+						minX = std::min(minX, dc.X);
+						maxX = std::max(maxX, dc.X);
+						minY = std::min(minY, dc.Y);
+						maxY = std::max(maxY, dc.Y);
+						sx += dc.X;
+						sy += dc.Y;
+					}
+
+					const CellStruct ctr {
+						static_cast<short>(sx / static_cast<int64_t>(deck.size())),
+						static_cast<short>(sy / static_cast<int64_t>(deck.size()))
+					};
+					const bool alongX = (maxX - minX) >= (maxY - minY);
+					const CellStruct endA = alongX ? CellStruct { static_cast<short>(minX - 1), ctr.Y } : CellStruct { ctr.X, static_cast<short>(minY - 1) };
+					const CellStruct endB = alongX ? CellStruct { static_cast<short>(maxX + 1), ctr.Y } : CellStruct { ctr.X, static_cast<short>(maxY + 1) };
+
+					HumanBridgeSpan sp {};
+					sp.Center = ctr;
+					sp.BankA = findHumanLandNear(endA, endB);
+					sp.BankB = findHumanLandNear(endB, endA);
+					sp.ZoneA = sp.BankA != CellStruct::Empty ? MapClass::Instance.GetMovementZoneType(sp.BankA, MovementZone::Normal, false) : -1;
+					sp.ZoneB = sp.BankB != CellStruct::Empty ? MapClass::Instance.GetMovementZoneType(sp.BankB, MovementZone::Normal, false) : -1;
+					const bool seen = IsCellKnownToHumanPrivate(rt, hut)
+						|| (otherHut != CellStruct::Empty && IsCellKnownToHumanPrivate(rt, otherHut))
+						|| IsCellKnownToHumanPrivate(rt, ctr);
+					sp.KnownBroken = seen && MapClass::Instance.IsLinkedBridgeDestroyed(hut);
+					humanBridges.push_back(sp);
+				}
+			}
+
+			for (size_t hi = 0u; hi < humanHuts.size(); ++hi)
+			{
+				if (usedHumanHuts[hi] != 0u)
+					continue;
+
+				const CellStruct hut = humanHuts[hi];
+				usedHumanHuts[hi] = 1u;
+				size_t bestHj = humanHuts.size();
+				int32_t bestLen = INT32_MAX;
+
+				for (size_t hj = hi + 1u; hj < humanHuts.size(); ++hj)
+				{
+					if (usedHumanHuts[hj] != 0u)
+						continue;
+
+					const int32_t adx = std::abs(static_cast<int32_t>(humanHuts[hj].X) - hut.X);
+					const int32_t ady = std::abs(static_cast<int32_t>(humanHuts[hj].Y) - hut.Y);
+					const int32_t len = std::max(adx, ady);
+
+					if (std::min(adx, ady) <= 4 && len >= 4 && len <= 160 && len < bestLen)
+					{
+						bestLen = len;
+						bestHj = hj;
+					}
+				}
+
+				if (bestHj < humanHuts.size())
+				{
+					const CellStruct other = humanHuts[bestHj];
+					usedHumanHuts[bestHj] = 1u;
+					HumanBridgeSpan sp {};
+					sp.Center = CellStruct {
+						static_cast<short>((hut.X + other.X) / 2),
+						static_cast<short>((hut.Y + other.Y) / 2)
+					};
+					sp.BankA = findHumanLandNear(hut, other);
+					sp.BankB = findHumanLandNear(other, hut);
+					sp.ZoneA = sp.BankA != CellStruct::Empty ? MapClass::Instance.GetMovementZoneType(sp.BankA, MovementZone::Normal, false) : -1;
+					sp.ZoneB = sp.BankB != CellStruct::Empty ? MapClass::Instance.GetMovementZoneType(sp.BankB, MovementZone::Normal, false) : -1;
+					const bool seen = IsCellKnownToHumanPrivate(rt, hut)
+						|| IsCellKnownToHumanPrivate(rt, other)
+						|| IsCellKnownToHumanPrivate(rt, sp.Center);
+					sp.KnownBroken = seen && MapClass::Instance.IsLinkedBridgeDestroyed(hut);
+					humanBridges.push_back(sp);
+				}
+			}
+
+			struct HumanAirThreatSrc
+			{
+				CellStruct Cell;
+				int32_t Reach;
+				int32_t Weight;
+			};
+
+			std::vector<HumanAirThreatSrc> airSources;
+
+			for (auto const pBld : BuildingClass::Array)
+			{
+				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Owner)
+					continue;
+
+				if (pBld->Owner == pHuman || pHuman->IsAlliedWith(pBld->Owner) || pBld->Owner->IsNeutral())
+					continue;
+
+				if (rt.PrivateSeenEnemyBuildings.find(pBld->UniqueID) == rt.PrivateSeenEnemyBuildings.end())
+					continue;
+
+				int32_t aReach = 0;
+
+				for (size_t wi = 0u; wi < 2u; ++wi)
+				{
+					auto const* pW = pBld->Type->GetWeapon(wi, false).WeaponType;
+
+					if (pW && pW->Damage > 0 && pW->Projectile && pW->Projectile->AA)
+						aReach = std::max(aReach, std::clamp(pW->Range / Unsorted::LeptonsPerCell, 0, 16));
+				}
+
+				if (aReach > 0)
+					airSources.push_back({ pBld->GetMapCoords(), aReach + 2, 6 });
+			}
+
+			for (auto const& [uid, sg] : rt.PrivateEnemySightings)
+			{
+				(void)uid;
+				const int32_t age = now - sg.LastSeenFrame;
+
+				if (age < 0 || age > 900 || !sg.IsAA)
+					continue;
+
+				const int32_t w = std::max<int32_t>(1, 3 * (900 - age) / 900);
+				airSources.push_back({ sg.Cell, 9, w });
+			}
+
+			auto sampleHumanAirDanger = [&airSources](CellStruct sample) noexcept -> int32_t
+			{
+				int32_t total = 0;
+
+				for (auto const& src : airSources)
+				{
+					const int32_t dx = static_cast<int32_t>(sample.X) - src.Cell.X;
+					const int32_t dy = static_cast<int32_t>(sample.Y) - src.Cell.Y;
+					const int32_t d2 = dx * dx + dy * dy;
+
+					if (d2 >= src.Reach * src.Reach)
+						continue;
+
+					const int32_t d = static_cast<int32_t>(ISqrt64(static_cast<uint64_t>(d2)));
+
+					if (d < src.Reach)
+						total += (src.Reach - d) * src.Weight;
+				}
+
+				return total;
+			};
+
+			// Build [24][24] EdgeMatrix with identical quantized distance buckets and 64-class edge bitmask
 			static constexpr int32_t DistThresholdsQ10[15] = {
 				48, 96, 144, 192, 256, 320, 384, 464, 544, 640, 736, 848, 960, 1120, 1400
 			};
 
-			for (uint8_t i = 0u; i < graph.NodeCount; ++i)
+			for (uint8_t i = 0u; i < MAX_SPATIAL_NODES; ++i)
 			{
-				for (uint8_t j = 0u; j < graph.NodeCount; ++j)
+				for (uint8_t j = 0u; j < MAX_SPATIAL_NODES; ++j)
 				{
+					if (i >= graph.NodeCount || j >= graph.NodeCount)
+					{
+						graph.EdgeMatrix[i][j] = 0u;
+						continue;
+					}
+
 					if (i == j)
 					{
 						graph.EdgeMatrix[i][j] = static_cast<uint16_t>(EdgeBit::SameGroundZone | (1u << EdgeBit::EdgeClassShift));
 						continue;
 					}
 
-					const int64_t dx = static_cast<int64_t>(graph.NodeMeta[i].CellX) - graph.NodeMeta[j].CellX;
-					const int64_t dy = static_cast<int64_t>(graph.NodeMeta[i].CellY) - graph.NodeMeta[j].CellY;
+					const CellStruct ci { graph.NodeMeta[i].CellX, graph.NodeMeta[i].CellY };
+					const CellStruct cj { graph.NodeMeta[j].CellX, graph.NodeMeta[j].CellY };
+					const int64_t dx = static_cast<int64_t>(ci.X) - cj.X;
+					const int64_t dy = static_cast<int64_t>(ci.Y) - cj.Y;
 					const int32_t dCells = static_cast<int32_t>(ISqrt64(static_cast<uint64_t>(dx * dx + dy * dy)));
 					const int32_t dNormQ10 = static_cast<int32_t>(RoundDivide64(static_cast<int64_t>(dCells) * ACT_ONE, graph.MapDiag));
 
-					uint16_t bucket = 1u;
+					uint16_t distBucket = 1u;
 
 					for (int k = 0; k < 15; ++k)
 					{
 						if (dNormQ10 >= DistThresholdsQ10[k])
-							bucket++;
+							distBucket = static_cast<uint16_t>(k + 1);
 					}
 
-					if (bucket > 15u)
-						bucket = 15u;
+					if (distBucket > 15u)
+						distBucket = 15u;
 
-					const bool sameGround = graph.NodeMeta[i].GroundZone > 1
-						&& graph.NodeMeta[i].GroundZone == graph.NodeMeta[j].GroundZone;
-					const uint16_t flags = (sameGround ? EdgeBit::SameGroundZone : 0u) | EdgeBit::AirDirect;
-					const uint16_t edgeClass = sameGround ? 1u : 0u;
-					graph.EdgeMatrix[i][j] = static_cast<uint16_t>(bucket | flags | (edgeClass << EdgeBit::EdgeClassShift));
+					const int32_t zi = graph.NodeMeta[i].GroundZone;
+					const int32_t zj = graph.NodeMeta[j].GroundZone;
+					const bool sameGround = zi > 1 && zi == zj;
+
+					bool intactBridge = false;
+					bool brokenBridge = false;
+
+					for (auto const& sp : humanBridges)
+					{
+						if (sp.ZoneA <= 1 || sp.ZoneB <= 1)
+							continue;
+
+						bool spansAcross = false;
+
+						if (sp.ZoneA != sp.ZoneB)
+						{
+							spansAcross = (zi == sp.ZoneA && zj == sp.ZoneB) || (zi == sp.ZoneB && zj == sp.ZoneA);
+						}
+						else if (zi == sp.ZoneA && zj == sp.ZoneB)
+						{
+							const int32_t ax = static_cast<int32_t>(sp.BankB.X) - sp.BankA.X;
+							const int32_t ay = static_cast<int32_t>(sp.BankB.Y) - sp.BankA.Y;
+							const int32_t sideI = (static_cast<int32_t>(ci.X) - sp.Center.X) * ax
+								+ (static_cast<int32_t>(ci.Y) - sp.Center.Y) * ay;
+							const int32_t sideJ = (static_cast<int32_t>(cj.X) - sp.Center.X) * ax
+								+ (static_cast<int32_t>(cj.Y) - sp.Center.Y) * ay;
+							spansAcross = (sideI < 0 && sideJ > 0) || (sideI > 0 && sideJ < 0);
+						}
+
+						if (!spansAcross)
+							continue;
+
+						if (sp.KnownBroken)
+							brokenBridge = true;
+						else
+							intactBridge = true;
+					}
+
+					const bool usefulWater = graph.NodeMeta[i].WaterZone > 1
+						&& graph.NodeMeta[i].WaterZone == graph.NodeMeta[j].WaterZone;
+					const bool pathDead = false;
+					const CellStruct mid {
+						static_cast<short>((ci.X + cj.X) / 2),
+						static_cast<short>((ci.Y + cj.Y) / 2)
+					};
+					const bool highAirDanger = (sampleHumanAirDanger(mid) + sampleHumanAirDanger(cj)) >= 45;
+
+					uint16_t flags = EdgeBit::AirDirect;
+
+					if (sameGround)
+						flags |= EdgeBit::SameGroundZone;
+
+					if (intactBridge)
+						flags |= EdgeBit::IntactBridge;
+
+					if (brokenBridge)
+						flags |= EdgeBit::BrokenBridge;
+
+					if (usefulWater)
+						flags |= EdgeBit::UsefulWaterCrossing;
+
+					const uint16_t edgeClass6 = static_cast<uint16_t>(
+						(sameGround ? 1u << 0 : 0u)
+						| (intactBridge ? 1u << 1 : 0u)
+						| (brokenBridge ? 1u << 2 : 0u)
+						| (usefulWater ? 1u << 3 : 0u)
+						| (pathDead ? 1u << 4 : 0u)
+						| (highAirDanger ? 1u << 5 : 0u));
+
+					graph.EdgeMatrix[i][j] = static_cast<uint16_t>(distBucket | flags | (edgeClass6 << EdgeBit::EdgeClassShift));
 				}
 			}
 
@@ -1264,13 +1761,20 @@ namespace NeuralAIv2
 					const int32_t cost = std::max(0, pType->Cost);
 					force.TotalNetWorth += cost;
 
-					if (pType->TechLevel > force.OwnTechTier && pType->TechLevel <= 10)
-						force.OwnTechTier = pType->TechLevel;
-
 					if (pTech->WhatAmI() == AbstractType::Building)
 					{
 						auto const pBld = static_cast<const BuildingClass*>(pTech);
 						auto const pBldType = pBld->Type;
+
+						if (!pBldType)
+							continue;
+
+						if (pBldType->TechLevel >= 7 || pBldType->SpySat)
+							force.OwnTechTier = 100;
+						else if (pBldType->Radar || pBldType->Factory == AbstractType::AircraftType || pBldType->TechLevel >= 4)
+							force.OwnTechTier = std::max<int32_t>(force.OwnTechTier, 55);
+						else if (pBldType->Factory != AbstractType::None || pBldType->TechLevel >= 2)
+							force.OwnTechTier = std::max<int32_t>(force.OwnTechTier, 25);
 
 						if (pBldType->PowerBonus > pBldType->PowerDrain)
 							force.OwnPowerPlants++;

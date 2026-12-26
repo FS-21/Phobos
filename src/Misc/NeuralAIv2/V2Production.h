@@ -54,4 +54,7 @@ namespace NeuralAIv2
 	// Internal event notifications called from V2Lifecycle fan-out
 	void NotifyProductionTechnoProduced(HouseClass* pHouse, TechnoClass* pTechno) noexcept;
 	void NotifyProductionHarvestIncome(HouseClass* pHouse, TechnoClass* pGatherer, TechnoClass* pDock, int money) noexcept;
+
+	// Queries per-type/category placement failure cooldowns populated by PlaceCompletedBuilding
+	bool IsBuildingPlacementOnCooldownForV2(const HouseClass* pHouse, int bldTypeIdx) noexcept;
 }

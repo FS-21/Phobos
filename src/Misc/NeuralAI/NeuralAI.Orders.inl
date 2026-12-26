@@ -1280,7 +1280,10 @@ namespace
 		{
 			TechnoClass* pEnterT = pFoot->HasAnyLink()
 				? pFoot->GetNthLink(0)
-				: abstract_cast<TechnoClass*>(pFoot->ArchiveTarget ? pFoot->ArchiveTarget : pFoot->Destination);
+				: abstract_cast<TechnoClass*>(pFoot->ArchiveTarget);
+
+			if (!pEnterT)
+				pEnterT = abstract_cast<TechnoClass*>(pFoot->Destination);
 			bool validEnter = false;
 
 			if (pEnterT && pEnterT->IsAlive && !pEnterT->InLimbo)

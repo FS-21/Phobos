@@ -137,7 +137,56 @@ namespace
 		auto const pBld = abstract_cast<BuildingTypeClass*>(pType);
 
 		if (pBld && IsKeptFromAI(pBld))
-			return false;
+		{
+			const bool isHumanPlugFallbackCandidate = pBld->TechLevel >= 0 && pBld->TechLevel <= 10
+				&& (pBld->IsPlug || pBld->PowersUpBuilding[0] != '\0');
+
+			if (!isHumanPlugFallbackCandidate)
+				return false;
+
+			const BuildingTypeClass* pHumanParent = (pBld->PowersUpBuilding[0] != '\0')
+				? BuildingTypeClass::Find(pBld->PowersUpBuilding)
+				: nullptr;
+			const bool ownsHumanParent = pHumanParent != nullptr && pHouse->CountOwnedNow(pHumanParent) > 0;
+			bool hasCountryLegalAiPlug = false;
+
+			if (!ownsHumanParent)
+			{
+				for (auto const pOther : BuildingTypeClass::Array)
+				{
+					if (!pOther || pOther == pBld || !IsAIOnlyBuilding(pOther))
+						continue;
+
+					bool samePlugRole = false;
+
+					if (pBld->PowersUpBuilding[0] != '\0')
+					{
+						if (pOther->PowersUpBuilding[0] == '\0')
+							continue;
+
+						samePlugRole = (pBld->SuperWeapon >= 0 && pOther->SuperWeapon == pBld->SuperWeapon)
+							|| (pBld->UINameLabel[0] != '\0' && _stricmp(pBld->UINameLabel, pOther->UINameLabel) == 0);
+					}
+					else if (pBld->IsPlug && pOther->IsPlug && pOther->PowersUpBuilding[0] == '\0')
+					{
+						samePlugRole = (pBld->UINameLabel[0] != '\0' && _stricmp(pBld->UINameLabel, pOther->UINameLabel) == 0)
+							|| (pBld->Upgrades > 0 && pOther->Upgrades == pBld->Upgrades);
+					}
+
+					if (!samePlugRole)
+						continue;
+
+					if (HouseExt::IsAvailableToHouse(pHouse, pOther))
+					{
+						hasCountryLegalAiPlug = true;
+						break;
+					}
+				}
+			}
+
+			if (hasCountryLegalAiPlug)
+				return false;
+		}
 
 		const bool aiOnly = IsAIOnlyBuilding(pType);
 

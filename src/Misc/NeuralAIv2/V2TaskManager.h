@@ -62,7 +62,9 @@ namespace NeuralAIv2
 	void ReleaseAllTaskMembers(HouseClass* pHouse, V2TacticalTask& task) noexcept;
 	void SetUnitLeaseMode(HouseClass* pHouse, DWORD uid, V2LeaseMode mode, V2TaskPriority priority,
 		CellStruct goalCell = CellStruct::Empty) noexcept;
-	void MarkUnitRepairDetour(HouseClass* pHouse, DWORD uid, bool inDetour) noexcept;
+	void SetUnitLeaseRouteHop(HouseClass* pHouse, DWORD uid, CellStruct hopCell) noexcept;
+	void MarkUnitRepairDetour(HouseClass* pHouse, DWORD uid, bool inDetour = true) noexcept;
+	int GetTaskMemberCount(const HouseClass* pHouse, uint16_t taskId) noexcept;
 
 	// Deploy/undeploy UniqueID successor reconciliation and end-of-tick audit
 	void ReconcileDeploySuccessors(HouseClass* pHouse) noexcept;
@@ -70,6 +72,7 @@ namespace NeuralAIv2
 
 	// Structured ZoneBuildDirective management replacing legacy placement globals
 	void SetZoneBuildDirective(HouseClass* pHouse, const ZoneBuildDirective& directive) noexcept;
+	void ClearBuildDirectivesForTask(HouseClass* pHouse, uint16_t taskId, bool preserveEstablishedHub) noexcept;
 	void PruneExpiredBuildDirectives(HouseClass* pHouse) noexcept;
 	bool HasActiveBuildDirectiveForNode(const HouseClass* pHouse, uint8_t nodeId, V2BuildDirectiveKind& outKind) noexcept;
 	bool HasAnyActiveBuildDirective(const HouseClass* pHouse) noexcept;

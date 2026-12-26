@@ -1,5 +1,7 @@
 #include "V2TaskManager.h"
 #include "V2Lifecycle.h"
+#include "V2Primitives.h"
+#include "V2SpatialGraph.h"
 
 #include <Misc/NeuralAI/NeuralAI.h>
 
@@ -34,6 +36,28 @@ namespace NeuralAIv2
 				+ std::abs(static_cast<int>(a.Y) - static_cast<int>(b.Y));
 		}
 
+		// A colony ExpandBase directive armed before its MCV unfolds cannot place anything yet: the
+		// placement code skips it (no "no room" verdict aborting the colonization task meanwhile).
+		bool DirectiveAwaitsColonyHubV2(const HouseClass* pHouse, const ZoneBuildDirective& d) noexcept
+		{
+			if (!pHouse || d.Kind != V2BuildDirectiveKind::ExpandBase || d.GroundZone <= 1)
+				return false;
+
+			for (auto const pBld : pHouse->Buildings)
+			{
+				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type)
+					continue;
+
+				if (!pBld->Type->ConstructionYard && !pBld->Type->BaseNormal && !BuildingTypeExt::IsAIBaseNormal(pBld->Type))
+					continue;
+
+				if (MapClass::Instance.GetMovementZoneType(pBld->GetMapCoords(), MovementZone::Normal, pBld->OnBridge) == d.GroundZone)
+					return false;
+			}
+
+			return true;
+		}
+
 		inline bool HealthBelowPercent(const TechnoClass* pTechno, int pct) noexcept
 		{
 			if (!pTechno)
@@ -59,7 +83,11 @@ namespace NeuralAIv2
 			case V2BuildDirectiveKind::ExpandBase:
 				return pBldType->Refinery || pBldType->ResourceDestination || pBldType->ResourceGatherer
 					|| (pBldType->PowerBonus > pBldType->PowerDrain && !pBldType->IsBaseDefense)
-					|| pBldType->ConstructionYard;
+					|| pBldType->ConstructionYard
+					|| pBldType->Factory == AbstractType::InfantryType
+					|| (pBldType->Factory == AbstractType::UnitType && !pBldType->Naval)
+					|| pBldType->WeaponsFactory
+					|| pBldType->IsBaseDefense;
 			case V2BuildDirectiveKind::FortifyGround:
 			{
 				if (pBldType->BaseNormal && !pBldType->Explodes && pBldType->PowerBonus > pBldType->PowerDrain)
@@ -116,8 +144,40 @@ namespace NeuralAIv2
 				members.erase(it);
 		}
 
+		bool HouseHasStandingBuildHubForDirective(const HouseClass* pHouse, int groundZone, CellStruct anchorCell) noexcept
+		{
+			if (!pHouse)
+				return false;
+
+			for (auto const pBld : pHouse->Buildings)
+			{
+				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type)
+					continue;
+
+				if (!pBld->Type->ConstructionYard && !pBld->Type->BaseNormal && !BuildingTypeExt::IsAIBaseNormal(pBld->Type))
+					continue;
+
+				if (pBld->CurrentMission == Mission::Selling || pBld->QueuedMission == Mission::Selling)
+					continue;
+
+				const CellStruct bc = pBld->GetMapCoords();
+
+				if (groundZone > 1)
+				{
+					if (MapClass::Instance.GetMovementZoneType(bc, MovementZone::Normal, pBld->OnBridge) == groundZone)
+						return true;
+				}
+				else if (anchorCell != CellStruct::Empty && ManhattanCells(bc, anchorCell) <= 20)
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
+
 		void RecordDeployTrace(V2HouseRuntimeState& state, DWORD uid, const TechnoClass* pTechno,
-			const V2TaskLease& lease)
+			const V2TaskLease& lease, bool allowPackingBuilding = false)
 		{
 			if (!pTechno)
 				return;
@@ -129,7 +189,8 @@ namespace NeuralAIv2
 
 			const bool isDeployCapable = (pTechno->WhatAmI() == AbstractType::Unit
 				&& static_cast<const UnitTypeClass*>(pType)->DeploysInto != nullptr)
-				|| (pTechno->WhatAmI() == AbstractType::Building
+				|| (allowPackingBuilding
+					&& pTechno->WhatAmI() == AbstractType::Building
 					&& static_cast<const BuildingTypeClass*>(pType)->UndeploysInto != nullptr);
 
 			if (!isDeployCapable)
@@ -147,6 +208,7 @@ namespace NeuralAIv2
 	void ResetAllTaskStates(int32_t matchSerial) noexcept
 	{
 		CurrentMatchSerial = matchSerial;
+		ResetPrimitivesSuperweaponState();
 
 		for (auto& st : HouseStates)
 		{
@@ -475,6 +537,16 @@ namespace NeuralAIv2
 			return false;
 
 		const DWORD uid = pBld->UniqueID;
+
+		if (auto* const pOld = FindUnitLease(*pState, uid))
+		{
+			if (pOld->TaskId != V2TaskNone && pOld->TaskId != task.TaskId)
+			{
+				if (auto* const pOldTask = FindActiveTask(*pState, pOld->TaskId))
+					RemoveUidFromVector(pOldTask->MemberUids, uid);
+			}
+		}
+
 		V2TaskLease lease {};
 		lease.TaskId = task.TaskId;
 		lease.PrimitiveId = static_cast<uint8_t>(task.Primitive);
@@ -493,7 +565,7 @@ namespace NeuralAIv2
 		pState->Leases.UnitLeases[uid] = lease;
 		task.MemberUids.push_back(uid);
 		SortUniqueMembers(task.MemberUids);
-		RecordDeployTrace(*pState, uid, pBld, lease);
+		RecordDeployTrace(*pState, uid, pBld, lease, true);
 		return true;
 	}
 
@@ -552,11 +624,23 @@ namespace NeuralAIv2
 		{
 			pLease->Mode = mode;
 			pLease->Priority = priority;
+			pLease->RouteHopCell = CellStruct::Empty;
 			pLease->LastOrderFrame = Unsorted::CurrentFrame;
 
 			if (goalCell != CellStruct::Empty)
 				pLease->GoalCell = goalCell;
 		}
+	}
+
+	void SetUnitLeaseRouteHop(HouseClass* pHouse, DWORD uid, CellStruct hopCell) noexcept
+	{
+		auto* const pState = GetHouseTaskState(pHouse);
+
+		if (!pState)
+			return;
+
+		if (auto* const pLease = FindUnitLease(*pState, uid))
+			pLease->RouteHopCell = hopCell;
 	}
 
 	void MarkUnitRepairDetour(HouseClass* pHouse, DWORD uid, bool inDetour) noexcept
@@ -575,6 +659,17 @@ namespace NeuralAIv2
 		}
 	}
 
+	int GetTaskMemberCount(const HouseClass* pHouse, uint16_t taskId) noexcept
+	{
+		auto const* const pState = GetHouseTaskStateConst(pHouse);
+
+		if (!pState || taskId == V2TaskNone)
+			return 0;
+
+		auto const* const pTask = FindActiveTaskConst(*pState, taskId);
+		return pTask ? static_cast<int>(pTask->MemberUids.size()) : 0;
+	}
+
 	void ReconcileDeploySuccessors(HouseClass* pHouse) noexcept
 	{
 		auto* const pState = GetHouseTaskState(pHouse);
@@ -591,6 +686,9 @@ namespace NeuralAIv2
 				liveObjects[pTech->UniqueID] = pTech;
 		}
 
+		const V2SpatialGraph& graph = GetSpatialGraph(pHouse);
+		const int homeZone = (graph.NodeCount > 0u) ? graph.NodeMeta[0].GroundZone : -1;
+
 		for (auto& task : pState->ActiveTasks)
 		{
 			if (task.State == V2TaskState::Completed || task.State == V2TaskState::Aborted)
@@ -598,25 +696,38 @@ namespace NeuralAIv2
 
 			bool changed = false;
 
-			for (DWORD& uid : task.MemberUids)
+			for (size_t mi = 0u; mi < task.MemberUids.size(); )
 			{
-				if (auto const itLive = liveObjects.find(uid); itLive != liveObjects.end())
-				{
-					if (auto const* const pLease = FindUnitLeaseConst(*pState, uid))
-						RecordDeployTrace(*pState, uid, itLive->second, *pLease);
+				const DWORD oldUid = task.MemberUids[mi];
 
+				if (auto const itLive = liveObjects.find(oldUid); itLive != liveObjects.end())
+				{
+					if (auto const* const pLease = FindUnitLeaseConst(*pState, oldUid))
+					{
+						const bool allowPackingBld = (itLive->second->WhatAmI() == AbstractType::Building)
+							&& pState->Leases.DeployTraces.contains(oldUid);
+						RecordDeployTrace(*pState, oldUid, itLive->second, *pLease, allowPackingBld);
+					}
+
+					++mi;
 					continue;
 				}
 
-				auto const itTrace = pState->Leases.DeployTraces.find(uid);
+				auto const itTrace = pState->Leases.DeployTraces.find(oldUid);
 
 				if (itTrace == pState->Leases.DeployTraces.end())
+				{
+					++mi;
 					continue;
+				}
 
 				auto const& trace = itTrace->second;
 
 				if (!trace.PrevType || now < trace.LastFrame || now - trace.LastFrame > 300)
+				{
+					++mi;
 					continue;
+				}
 
 				const TechnoTypeClass* pExpectedNext = nullptr;
 
@@ -626,7 +737,10 @@ namespace NeuralAIv2
 					pExpectedNext = static_cast<const BuildingTypeClass*>(trace.PrevType)->UndeploysInto;
 
 				if (!pExpectedNext)
+				{
+					++mi;
 					continue;
+				}
 
 				DWORD bestSuccessorUid = 0u;
 				TechnoClass* pSuccessor = nullptr;
@@ -636,7 +750,7 @@ namespace NeuralAIv2
 					if (!pCand || pCand->Owner != pHouse || !pCand->IsAlive || pCand->InLimbo)
 						continue;
 
-					if (pCand->UniqueID <= uid || pCand->GetTechnoType() != pExpectedNext)
+					if (pCand->UniqueID <= oldUid || pCand->GetTechnoType() != pExpectedNext)
 						continue;
 
 					if (pState->Leases.UnitLeases.contains(pCand->UniqueID))
@@ -652,21 +766,77 @@ namespace NeuralAIv2
 					}
 				}
 
-				if (pSuccessor)
+				if (!pSuccessor)
 				{
-					V2TaskLease newLease = trace.Lease;
-					newLease.LastOrderFrame = now;
-					pState->Leases.UnitLeases.erase(uid);
-					pState->Leases.UnitLeases[bestSuccessorUid] = newLease;
-					pState->Leases.DeployTraces.erase(itTrace);
-					RecordDeployTrace(*pState, bestSuccessorUid, pSuccessor, newLease);
-
-					if (auto* const pFoot = abstract_cast<FootClass*>(pSuccessor))
-						V2SyncArchiveTarget(pFoot, task.AnchorCell);
-
-					uid = bestSuccessorUid;
-					changed = true;
+					++mi;
+					continue;
 				}
+
+				// Vehicle deployed into a standing building: mark expansion success, detach the former MCV
+				// without attaching a zombie lease/DeployTrace to the standing BuildingClass, and re-anchor
+				// off-home ExpandBase directives to the actual unpacked ConYard coordinates.
+				if (trace.PrevType->WhatAmI() != AbstractType::BuildingType
+					&& pSuccessor->WhatAmI() == AbstractType::Building)
+				{
+					pState->Leases.UnitLeases.erase(oldUid);
+					pState->Leases.DeployTraces.erase(itTrace);
+					task.MemberUids.erase(task.MemberUids.begin() + static_cast<ptrdiff_t>(mi));
+					task.OutcomeFlags |= OutcomeSuccess;
+					task.LastProgressFrame = now;
+					changed = true;
+
+					auto* const pBldSucc = static_cast<BuildingClass*>(pSuccessor);
+
+					if (pBldSucc->Type && (pBldSucc->Type->ConstructionYard
+							|| pBldSucc->Type->BaseNormal
+							|| BuildingTypeExt::IsAIBaseNormal(pBldSucc->Type)))
+					{
+						const CellStruct bldCell = pBldSucc->GetMapCoords();
+						const int bldZone = MapClass::Instance.GetMovementZoneType(bldCell, MovementZone::Normal, pBldSucc->OnBridge);
+
+						if (bldZone > 1 && bldZone != homeZone)
+						{
+							uint8_t nodeId = task.TargetNodeId;
+
+							if (graph.NodeCount > 0u)
+							{
+								const uint8_t nearNode = FindNearestSpatialNode(graph, bldCell);
+
+								if (nearNode < graph.NodeCount)
+									nodeId = nearNode;
+							}
+
+							ZoneBuildDirective colonyDir {};
+							colonyDir.TaskId = task.TaskId;
+							colonyDir.TargetNodeId = nodeId;
+							colonyDir.Kind = V2BuildDirectiveKind::ExpandBase;
+							colonyDir.Priority = 4u;
+							colonyDir.AnchorCell = bldCell;
+							colonyDir.GroundZone = bldZone;
+							colonyDir.CreatedFrame = now;
+							colonyDir.UntilFrame = now + 3600;
+							colonyDir.BuildingsWanted = 6u;
+							SetZoneBuildDirective(pHouse, colonyDir);
+						}
+					}
+
+					continue;
+				}
+
+				V2TaskLease newLease = trace.Lease;
+				newLease.RouteHopCell = CellStruct::Empty;
+				newLease.LastOrderFrame = now;
+				pState->Leases.UnitLeases.erase(oldUid);
+				pState->Leases.UnitLeases[bestSuccessorUid] = newLease;
+				pState->Leases.DeployTraces.erase(itTrace);
+				RecordDeployTrace(*pState, bestSuccessorUid, pSuccessor, newLease, false);
+
+				if (auto* const pFoot = abstract_cast<FootClass*>(pSuccessor))
+					V2SyncArchiveTarget(pFoot, task.AnchorCell);
+
+				task.MemberUids[mi] = bestSuccessorUid;
+				changed = true;
+				++mi;
 			}
 
 			if (changed)
@@ -718,14 +888,24 @@ namespace NeuralAIv2
 
 				if (pLease->Mode == V2LeaseMode::Transit || pLease->Mode == V2LeaseMode::ZoneHold)
 				{
+					if (pFoot->CurrentMission == Mission::Enter
+						|| pFoot->QueuedMission == Mission::Enter
+						|| NeuralAIv1Muscles::IsFootInLandTaxi(pHouse, uid))
+					{
+						continue;
+					}
+
+					const CellStruct expectedAnchor = (pLease->RouteHopCell != CellStruct::Empty)
+						? pLease->RouteHopCell
+						: pLease->AnchorCell;
 					const CellStruct archiveCell = pFoot->ArchiveTarget
 						? CellClass::Coord2Cell(pFoot->ArchiveTarget->GetCoords())
 						: CellStruct::Empty;
 
-					if (pLease->AnchorCell != CellStruct::Empty
-						&& (archiveCell == CellStruct::Empty || ManhattanCells(archiveCell, pLease->AnchorCell) > 10))
+					if (expectedAnchor != CellStruct::Empty
+						&& (archiveCell == CellStruct::Empty || ManhattanCells(archiveCell, expectedAnchor) > 10))
 					{
-						V2SyncArchiveTarget(pFoot, pLease->AnchorCell);
+						V2SyncArchiveTarget(pFoot, expectedAnchor);
 						pState->AuditArchiveFixes++;
 					}
 				}
@@ -745,8 +925,13 @@ namespace NeuralAIv2
 		for (int i = 0; i < static_cast<int>(V2ZoneBuildDirectiveCapacity); ++i)
 		{
 			auto const& existing = pState->BuildDirectives[static_cast<size_t>(i)];
+			const bool sameNode = directive.TargetNodeId != V2InvalidNode
+				&& existing.TargetNodeId == directive.TargetNodeId;
+			const bool sameColonyZone = directive.Kind == V2BuildDirectiveKind::ExpandBase
+				&& directive.GroundZone > 1
+				&& existing.GroundZone == directive.GroundZone;
 
-			if (existing.Kind == directive.Kind && existing.TargetNodeId == directive.TargetNodeId)
+			if (existing.Kind == directive.Kind && (sameNode || sameColonyZone))
 			{
 				targetSlot = i;
 				break;
@@ -784,7 +969,50 @@ namespace NeuralAIv2
 		}
 
 		if (targetSlot >= 0)
-			pState->BuildDirectives[static_cast<size_t>(targetSlot)] = directive;
+		{
+			auto& dst = pState->BuildDirectives[static_cast<size_t>(targetSlot)];
+			ZoneBuildDirective merged = directive;
+
+			if (dst.Kind == directive.Kind
+				&& ((directive.TargetNodeId != V2InvalidNode && dst.TargetNodeId == directive.TargetNodeId)
+					|| (directive.Kind == V2BuildDirectiveKind::ExpandBase
+						&& directive.GroundZone > 1
+						&& dst.GroundZone == directive.GroundZone)))
+			{
+				if (dst.BuildingsPlaced > 0u && dst.BuildingsPlaced < merged.BuildingsWanted)
+					merged.BuildingsPlaced = dst.BuildingsPlaced;
+
+				if (dst.BuildingsWanted > merged.BuildingsWanted)
+					merged.BuildingsWanted = dst.BuildingsWanted;
+
+				if (dst.Priority > merged.Priority)
+					merged.Priority = dst.Priority;
+			}
+
+			dst = merged;
+		}
+	}
+
+	void ClearBuildDirectivesForTask(HouseClass* pHouse, uint16_t taskId, bool preserveEstablishedHub) noexcept
+	{
+		auto* const pState = GetHouseTaskState(pHouse);
+
+		if (!pState || taskId == V2TaskNone)
+			return;
+
+		for (auto& d : pState->BuildDirectives)
+		{
+			if (d.Kind == V2BuildDirectiveKind::None || d.TaskId != taskId)
+				continue;
+
+			if (preserveEstablishedHub && HouseHasStandingBuildHubForDirective(pHouse, d.GroundZone, d.AnchorCell))
+			{
+				d.TaskId = V2TaskNone;
+				continue;
+			}
+
+			d = ZoneBuildDirective {};
+		}
 	}
 
 	void PruneExpiredBuildDirectives(HouseClass* pHouse) noexcept
@@ -802,7 +1030,18 @@ namespace NeuralAIv2
 				continue;
 
 			if (now >= d.UntilFrame || now < d.CreatedFrame || d.BuildingsPlaced >= d.BuildingsWanted)
+			{
 				d = ZoneBuildDirective {};
+				continue;
+			}
+
+			if (d.TaskId != V2TaskNone && FindActiveTask(*pState, d.TaskId) == nullptr)
+			{
+				if (!HouseHasStandingBuildHubForDirective(pHouse, d.GroundZone, d.AnchorCell))
+					d = ZoneBuildDirective {};
+				else
+					d.TaskId = V2TaskNone;
+			}
 		}
 	}
 
@@ -912,18 +1151,7 @@ namespace NeuralAIv2
 
 		// Legacy priority 2 = Survival (UpdateRepairTrips, UpdateStuckUnits), 1 = Operation (UpdateTransportOperations)
 		if (legacyPriority >= 2)
-		{
-			if (auto* const pState = GetHouseTaskState(pFoot->Owner))
-			{
-				if (auto* const pLease = FindUnitLease(*pState, pFoot->UniqueID))
-				{
-					if (HealthBelowPercent(pFoot, 85))
-						pLease->Flags |= V2LeaseFlag_InRepairDetour;
-				}
-			}
-
 			return true;
-		}
 
 		if (legacyPriority == 1)
 			return true;
@@ -949,8 +1177,12 @@ namespace NeuralAIv2
 		if (!pLease || pLease->TaskId == V2TaskNone)
 			return true;
 
-		if (pLease->Mode == V2LeaseMode::TransportOp || (pLease->Flags & V2LeaseFlag_InRepairDetour) != 0u)
+		if (pLease->Mode == V2LeaseMode::TransportOp
+			|| pLease->Mode == V2LeaseMode::EnterOrDeploy
+			|| (pLease->Flags & V2LeaseFlag_InRepairDetour) != 0u)
+		{
 			return false;
+		}
 
 		const auto prim = static_cast<V2PrimitiveId>(pLease->PrimitiveId);
 
@@ -1047,10 +1279,33 @@ namespace NeuralAIv2
 			return false;
 		}
 
-		V2SyncArchiveTarget(pFoot, pTask->AnchorCell);
+		const CellStruct resumeCell = (pLease->RouteHopCell != CellStruct::Empty)
+			? pLease->RouteHopCell
+			: pTask->AnchorCell;
 
-		if (CellClass* const pCell = MapClass::Instance.TryGetCellAt(pTask->AnchorCell))
-			NeuralAIv1Muscles::OrderFootToAttackMove(pFoot, pCell);
+		if (pFoot->WhatAmI() != AbstractType::Aircraft)
+		{
+			const int footZone = MapClass::Instance.GetMovementZoneType(pFoot->GetMapCoords(), MovementZone::Normal, pFoot->OnBridge);
+
+			if (footZone > 1 && pTask->TargetGroundZone > 1 && footZone != pTask->TargetGroundZone)
+				return true;
+		}
+
+		V2SyncArchiveTarget(pFoot, resumeCell);
+
+		if (CellClass* const pCell = MapClass::Instance.TryGetCellAt(resumeCell))
+		{
+			if (pTask->Primitive == V2PrimitiveId::RetreatAndRegroup
+				|| pTask->Primitive == V2PrimitiveId::ScoutZone
+				|| pTask->Primitive == V2PrimitiveId::SpecOpsZone)
+			{
+				NeuralAIv1Muscles::IssueMoveOrder(pFoot, pCell, 2.0);
+			}
+			else if (!HealthBelowPercent(pFoot, 50))
+			{
+				NeuralAIv1Muscles::OrderFootToAttackMove(pFoot, pCell);
+			}
+		}
 
 		return true;
 	}
@@ -1080,6 +1335,9 @@ namespace NeuralAIv2
 			}
 
 			if (!BuildingMatchesDirectiveKind(pBldType, d.Kind))
+				continue;
+
+			if (DirectiveAwaitsColonyHubV2(pHouse, d))
 				continue;
 
 			if (!pBest || d.Priority > pBest->Priority
@@ -1167,6 +1425,9 @@ namespace NeuralAIv2
 				continue;
 
 			if (!BuildingMatchesDirectiveKind(pBldType, d.Kind))
+				continue;
+
+			if (DirectiveAwaitsColonyHubV2(pHouse, d))
 				continue;
 
 			d.NoRoomUntilFrame = now + 1800;

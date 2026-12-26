@@ -21,6 +21,7 @@
 #include <InfantryClass.h>
 #include <InfantryTypeClass.h>
 #include <MapClass.h>
+#include <SessionClass.h>
 #include <TechnoClass.h>
 #include <TechnoTypeClass.h>
 #include <UnitClass.h>
@@ -976,7 +977,11 @@ namespace NeuralAIv2
 			hCmd.LastProductionFrame = now;
 		}
 
-		const bool bpkActive = ranNeuralOk && IsBackpackActive();
+		const bool bpkActive = ranNeuralOk
+			&& IsBackpackActive()
+			&& policySlot == 0
+			&& !ShouldRecordHouseRollout(pHouse)
+			&& SessionClass::Instance.GameMode == GameMode::Skirmish;
 		const uint8_t bpkCtx = bpkActive
 			? ComputeBackpackContext(now, pHouse->SideIndex, IsHouseAheadInNetWorthInt(pHouse))
 			: 0u;
@@ -1002,6 +1007,9 @@ namespace NeuralAIv2
 					if ((ans.EffPrimMask & static_cast<uint16_t>(1u << p)) == 0u)
 						continue;
 
+					if (ans.PrimLogitsQ16[p] == INT32_MIN)
+						continue;
+
 					const int64_t s = static_cast<int64_t>(ans.PrimLogitsQ16[p])
 						+ (static_cast<int64_t>(GetBackpackTacPrimBiasQ10(bpkCtx, p)) << 6);
 
@@ -1017,46 +1025,20 @@ namespace NeuralAIv2
 				uint8_t effPostureMask = ans.EffPostureMask;
 				bool unitRequired = (effRoleMask != 0u);
 
-				if (bestPrim != ans.TacPrim)
+				// Never post-hoc switch to a different non-NoOp primitive whose conditioned
+				// Node/Role/Frac/Posture logits were never evaluated in RunTickV2; only allow
+				// suppressing an underperforming non-NoOp primitive back to NoOp.
+				if (ans.TacPrim == static_cast<uint8_t>(V2PrimitiveId::NoOp)
+					|| bestPrim == static_cast<uint8_t>(V2PrimitiveId::NoOp))
 				{
-					tacAct.PrimitiveId = bestPrim;
-
-					if (bestPrim == static_cast<uint8_t>(V2PrimitiveId::NoOp))
-					{
-						tacAct.TargetNodeId = V2InvalidNode;
-						effRoleMask = 0u;
-						effFracMask = 0u;
-						effPostureMask = 0u;
-						unitRequired = false;
-					}
-					else
-					{
-						TacticalMaskCallbackCtx reCtx {};
-						reCtx.House = pHouse;
-						reCtx.Graph = &graph;
-						reCtx.Force = &force;
-						reCtx.BaseMasks = &scratch.TacMasks;
-
-						const uint32_t nodeMask = CommanderResolveNodeMask(bestPrim, &reCtx);
-						uint8_t bestNode = V2InvalidNode;
-						int32_t bestNodeScore = INT32_MIN;
-
-						for (uint8_t ni = 0u; ni < static_cast<uint8_t>(MAX_SPATIAL_NODES); ++ni)
-						{
-							if ((nodeMask & (1u << ni)) == 0u)
-								continue;
-
-							if (ans.NodeLogitsQ16[ni] > bestNodeScore)
-							{
-								bestNodeScore = ans.NodeLogitsQ16[ni];
-								bestNode = ni;
-							}
-						}
-
-						tacAct.TargetNodeId = bestNode;
-						CommanderResolveSubMasks(bestPrim, bestNode, effRoleMask, effFracMask,
-							effPostureMask, unitRequired, &reCtx);
-					}
+					tacAct.PrimitiveId = static_cast<uint8_t>(V2PrimitiveId::NoOp);
+					tacAct.TargetNodeId = V2InvalidNode;
+					tacAct.ForceFrac = 0u;
+					tacAct.Posture = 0u;
+					effRoleMask = 0u;
+					effFracMask = 0u;
+					effPostureMask = 0u;
+					unitRequired = false;
 				}
 
 				if (effFracMask != 0u)
@@ -1067,6 +1049,9 @@ namespace NeuralAIv2
 					for (uint8_t f = 0u; f < static_cast<uint8_t>(V2BackpackNumFracs); ++f)
 					{
 						if ((effFracMask & static_cast<uint8_t>(1u << f)) == 0u)
+							continue;
+
+						if (ans.FracLogitsQ16[f] == INT32_MIN)
 							continue;
 
 						const int64_t s = static_cast<int64_t>(ans.FracLogitsQ16[f])
@@ -1092,6 +1077,9 @@ namespace NeuralAIv2
 						if ((effPostureMask & static_cast<uint8_t>(1u << po)) == 0u)
 							continue;
 
+						if (ans.PostureLogitsQ16[po] == INT32_MIN)
+							continue;
+
 						const int64_t s = static_cast<int64_t>(ans.PostureLogitsQ16[po])
 							+ (static_cast<int64_t>(GetBackpackTacPostureBiasQ10(bpkCtx, po)) << 6);
 
@@ -1110,12 +1098,17 @@ namespace NeuralAIv2
 					uint16_t newRoleMask = 0u;
 					uint8_t bestRole = 0u;
 					int64_t bestRoleScore = INT64_MIN;
+					bool anyValidRoleLogit = false;
 
 					for (uint8_t r = 0u; r < static_cast<uint8_t>(V2BackpackNumRoles); ++r)
 					{
 						if ((effRoleMask & static_cast<uint16_t>(1u << r)) == 0u)
 							continue;
 
+						if (ans.RoleLogitsQ16[r] == INT32_MIN)
+							continue;
+
+						anyValidRoleLogit = true;
 						const int64_t s = static_cast<int64_t>(ans.RoleLogitsQ16[r])
 							+ (static_cast<int64_t>(GetBackpackTacRoleBiasQ10(bpkCtx, r)) << 6);
 
@@ -1129,10 +1122,13 @@ namespace NeuralAIv2
 							newRoleMask |= static_cast<uint16_t>(1u << r);
 					}
 
-					if (unitRequired && newRoleMask == 0u)
-						newRoleMask = static_cast<uint16_t>(1u << bestRole);
+					if (anyValidRoleLogit)
+					{
+						if (unitRequired && newRoleMask == 0u)
+							newRoleMask = static_cast<uint16_t>(1u << bestRole);
 
-					tacAct.RoleMask = newRoleMask;
+						tacAct.RoleMask = newRoleMask;
+					}
 				}
 				else
 				{

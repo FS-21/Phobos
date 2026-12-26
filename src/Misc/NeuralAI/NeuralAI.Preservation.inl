@@ -1,6 +1,12 @@
 // NeuralAI.Preservation.inl: Army ledger (losses) and repair trips of damaged units.
 // Part of NeuralAI.cpp (included in order; one translation unit).
 
+namespace NeuralAIv2
+{
+	void MarkUnitRepairDetour(HouseClass* pHouse, DWORD uid, bool inDetour = true) noexcept;
+	bool OnUnitReturnedFromRepair(HouseClass* pHouse, FootClass* pFoot) noexcept;
+}
+
 namespace
 {
 	int AirStrikeRiskAt(HouseClass* pHouse, const CellStruct& cell);
@@ -212,6 +218,9 @@ namespace
 
 		auto const it = std::lower_bound(trips.begin(), trips.end(), trip.UID, [](const NeuralRepairTrip& t, DWORD id) { return t.UID < id; });
 		trips.insert(it, trip);
+
+		if (NeuralAIv2::UseV2Commander(pHouse))
+			NeuralAIv2::MarkUnitRepairDetour(pHouse, pFoot->UniqueID);
 
 		const int houseIdx = pHouse->ArrayIndex;
 		CountDecision(NeuralDecision::RepairRetreat, houseIdx);
@@ -590,7 +599,17 @@ namespace
 
 				// Inside a hospital, a transport or on the station pad: wait.
 				if (pFoot->InLimbo)
-					return now - trip.StartFrame > 7200;
+				{
+					if (now - trip.StartFrame > 7200)
+					{
+						if (NeuralAIv2::UseV2Commander(pHouse))
+							NeuralAIv2::MarkUnitRepairDetour(pHouse, trip.UID, false);
+
+						return true;
+					}
+
+					return false;
+				}
 
 				const double health = pFoot->GetHealthPercentage();
 				const double healed = (trip.Kind == NeuralRepairKind::Depot || trip.Kind == NeuralRepairKind::Hospital) ? 0.95 : 0.9;
@@ -604,7 +623,10 @@ namespace
 				if (health >= healed)
 				{
 					CountDecision(NeuralDecision::RepairSaved, houseIdx);
-					ReturnFromRepair(pHouse, pFoot, trip);
+
+					if (!NeuralAIv2::UseV2Commander(pHouse) || !NeuralAIv2::OnUnitReturnedFromRepair(pHouse, pFoot))
+						ReturnFromRepair(pHouse, pFoot, trip);
+
 					rested.emplace_back(trip.UID, now + 900);
 					return true;
 				}
@@ -645,7 +667,12 @@ namespace
 					CountDecision(NeuralDecision::RepairAbandoned, houseIdx);
 					rested.emplace_back(trip.UID, now + 900);
 
-					if (health >= 0.5)
+					bool handledByV2 = false;
+
+					if (NeuralAIv2::UseV2Commander(pHouse))
+						handledByV2 = NeuralAIv2::OnUnitReturnedFromRepair(pHouse, pFoot);
+
+					if (!handledByV2 && health >= 0.5)
 						ReturnFromRepair(pHouse, pFoot, trip);
 
 					return true;
@@ -770,5 +797,13 @@ namespace
 	{
 		auto const& ledger = GetArmyLedger(pHouse);
 		std::snprintf(pBuffer, size, "%d, %d, %d", ledger.UnitsLost, ledger.ValueLost, CountRepairTrips(pHouse));
+	}
+}
+
+namespace NeuralAIv1Muscles
+{
+	bool IsFootOnRepairTrip(const HouseClass* pHouse, DWORD uid) noexcept
+	{
+		return IsOnRepairTrip(pHouse, uid);
 	}
 }

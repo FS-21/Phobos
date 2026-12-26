@@ -867,8 +867,10 @@ namespace NeuralAIv2
 
 				tok[0] = ACT_ONE;
 
-				if (entry.QueueOrAction < 6u)
+				if (entry.QueueOrAction < NUM_PROD_QUEUES)
 					tok[1u + entry.QueueOrAction] = ACT_ONE;
+				else
+					tok[6] = ACT_ONE;
 
 				tok[7] = ClampRangeQ10(RoundDivide64(static_cast<int64_t>(age) * ACT_ONE, 2700), 0, ACT_ONE);
 				tok[8] = Log1pScaledQ10(age, 90);
@@ -898,6 +900,16 @@ namespace NeuralAIv2
 					tok[51] = ClampRangeQ10(meta.DistHomeQ10, 0, 2048);
 					tok[52] = static_cast<int16_t>(RoundDivide64(static_cast<int64_t>(entry.TargetNodeIdx) * ACT_ONE, MAX_SPATIAL_NODES));
 					tok[53] = ACT_ONE;
+				}
+
+				if (entry.QueueOrAction >= 6u)
+				{
+					const uint8_t primId = static_cast<uint8_t>(entry.QueueOrAction - 5u);
+
+					if (primId >= 1u && primId <= 10u)
+						tok[53u + primId] = ACT_ONE;
+					else if (primId == 11u)
+						tok[47] = ACT_ONE;
 				}
 			}
 		}
@@ -1258,6 +1270,39 @@ namespace NeuralAIv2
 		auto& obs = g_HouseObsStates[static_cast<size_t>(slot)];
 		const int32_t nowFrame = Unsorted::CurrentFrame;
 		const auto& graph = GetSpatialGraph(pHouse);
+		const bool effectiveWaitSave = isWaitSave || (queueOrAction < NUM_PROD_QUEUES && typeIndex < 0);
+		const uint8_t underAttack = (nowFrame - graph.Intel.LastBaseRaidedFrame) <= 300 ? 1u : 0u;
+		const uint8_t lowPower = pHouse->HasLowPower() ? 1u : 0u;
+		const int32_t moneyNow = std::max(0, static_cast<int32_t>(pHouse->Available_Money()));
+
+		// Coalesce consecutive WAIT/SAVE ticks on the same production queue so 30-frame idle
+		// ticks do not flush all 8 cross-queue history tokens within 60 frames.
+		if (effectiveWaitSave && queueOrAction < NUM_PROD_QUEUES)
+		{
+			for (uint8_t i = 0u; i < obs.HistoryCount && i < MAX_HISTORY_TOKENS; ++i)
+			{
+				const uint32_t ringIdx = (obs.HistoryHead + MAX_HISTORY_TOKENS - 1u - i) & (MAX_HISTORY_TOKENS - 1u);
+				auto& prev = obs.History[ringIdx];
+
+				if (prev.QueueOrAction != queueOrAction)
+					continue;
+
+				if (prev.IsWaitSave != 0u)
+				{
+					prev.Frame = nowFrame >= 0 ? static_cast<uint32_t>(nowFrame) : 0u;
+					prev.UnderAttack = underAttack;
+					prev.LowPower = lowPower;
+					prev.MoneyAtPick = moneyNow;
+
+					if (prev.RepeatCount < 255u)
+						prev.RepeatCount++;
+
+					return;
+				}
+
+				break;
+			}
+		}
 
 		uint8_t repeatCount = 1u;
 
@@ -1266,7 +1311,9 @@ namespace NeuralAIv2
 			const uint32_t ringIdx = (obs.HistoryHead + MAX_HISTORY_TOKENS - 1u - i) & (MAX_HISTORY_TOKENS - 1u);
 			const auto& prev = obs.History[ringIdx];
 
-			if (prev.QueueOrAction == queueOrAction && prev.TypeIndex == typeIndex && prev.IsWaitSave == (isWaitSave ? 1u : 0u))
+			if (prev.QueueOrAction == queueOrAction
+				&& prev.TypeIndex == (effectiveWaitSave ? static_cast<int16_t>(-1) : typeIndex)
+				&& prev.IsWaitSave == (effectiveWaitSave ? 1u : 0u))
 			{
 				if (repeatCount < 255u)
 					repeatCount++;
@@ -1276,17 +1323,20 @@ namespace NeuralAIv2
 		V2HistoryPickEntry entry {};
 		entry.Frame = nowFrame >= 0 ? static_cast<uint32_t>(nowFrame) : 0u;
 		entry.QueueOrAction = queueOrAction;
-		entry.IsWaitSave = isWaitSave ? 1u : 0u;
-		entry.UnderAttack = (nowFrame - graph.Intel.LastBaseRaidedFrame) <= 300 ? 1u : 0u;
-		entry.LowPower = pHouse->HasLowPower() ? 1u : 0u;
+		entry.IsWaitSave = effectiveWaitSave ? 1u : 0u;
+		entry.UnderAttack = underAttack;
+		entry.LowPower = lowPower;
 		entry.TargetNodeIdx = targetNodeIdx;
 		entry.RepeatCount = repeatCount;
-		entry.LifecycleFlags = isWaitSave ? 0u : static_cast<uint8_t>(1u << 1);
-		entry.TypeIndex = isWaitSave ? static_cast<int16_t>(-1) : typeIndex;
-		entry.MoneyAtPick = std::max(0, static_cast<int32_t>(pHouse->Available_Money()));
+		entry.LifecycleFlags = effectiveWaitSave ? 0u : static_cast<uint8_t>(1u << 1);
+		entry.TypeIndex = effectiveWaitSave ? static_cast<int16_t>(-1) : typeIndex;
+		entry.TargetCell = (targetNodeIdx < graph.NodeCount)
+			? CellStruct { graph.NodeMeta[targetNodeIdx].CellX, graph.NodeMeta[targetNodeIdx].CellY }
+			: CellStruct::Empty;
+		entry.MoneyAtPick = moneyNow;
 		entry.KillsValue = 0;
 
-		if (pType && !isWaitSave)
+		if (pType && !effectiveWaitSave)
 		{
 			if (pType->WhatAmI() == AbstractType::BuildingType)
 				entry.RoleOrCategory = ClassifyBuildingSubRole(static_cast<const BuildingTypeClass*>(pType));
@@ -1305,6 +1355,25 @@ namespace NeuralAIv2
 
 		if (obs.HistoryCount < MAX_HISTORY_TOKENS)
 			obs.HistoryCount++;
+	}
+
+	void RemapObservationHistoryNodes(const HouseClass* pHouse, const V2SpatialGraph& graph) noexcept
+	{
+		const int32_t slot = ValidHouseSlot(pHouse);
+
+		if (slot < 0 || graph.NodeCount == 0u)
+			return;
+
+		auto& obs = g_HouseObsStates[static_cast<size_t>(slot)];
+
+		for (uint8_t i = 0u; i < obs.HistoryCount && i < MAX_HISTORY_TOKENS; ++i)
+		{
+			const uint32_t ringIdx = (obs.HistoryHead + MAX_HISTORY_TOKENS - 1u - i) & (MAX_HISTORY_TOKENS - 1u);
+			auto& entry = obs.History[ringIdx];
+
+			if (entry.TargetCell != CellStruct::Empty)
+				entry.TargetNodeIdx = FindNearestSpatialNode(graph, entry.TargetCell, 256);
+		}
 	}
 
 	void NoteObservationIncome(const HouseClass* pHouse, int32_t money) noexcept
