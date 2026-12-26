@@ -1088,7 +1088,8 @@ namespace NeuralAIv2
 				}
 
 				// Pass 2b: Protect 1 legal Power Plant, 1 Refinery, and 1 AA defense in Q0, plus
-				// 1 legal Harvester (when ownedHarvesters < maxHarvs) and 1 mobile AA unit in Q2 before Cost DESC truncation
+				// 1 legal Harvester (when ownedHarvesters < maxHarvs), 1 Mobile AA, 1 Standard MBT,
+				// 1 Heavy/Super-Heavy MBT, 1 Artillery/Siege, and 1 Anti-Infantry vehicle in Q2 before truncation
 				if (selected.size() < maxReal)
 				{
 					bool hasPower = false;
@@ -1096,6 +1097,10 @@ namespace NeuralAIv2
 					bool hasAADef = false;
 					bool hasHarvester = pFerryCtx && pFerryCtx->OwnedHarvesters >= pFerryCtx->MaxHarvs;
 					bool hasMobileAA = false;
+					bool hasFastMbt = false;
+					bool hasHeavyMbt = false;
+					bool hasArtillery = false;
+					bool hasAntiInfVeh = false;
 
 					for (auto const& sel : selected)
 					{
@@ -1126,6 +1131,24 @@ namespace NeuralAIv2
 
 								if (!IsTransportUnitV2(pUnit) && !pUnit->DeploysInto && CanUnitShootAirV2(pUnit))
 									hasMobileAA = true;
+
+								const V2RoleId role = GetCachedRoleId(pUnit);
+
+								if (role == V2RoleId::MBT)
+								{
+									if (sel.Cost >= 1300)
+										hasHeavyMbt = true;
+									else
+										hasFastMbt = true;
+								}
+								else if (role == V2RoleId::ArtillerySiege)
+								{
+									hasArtillery = true;
+								}
+								else if (role == V2RoleId::AntiInfantry)
+								{
+									hasAntiInfVeh = true;
+								}
 							}
 						}
 					}
@@ -1147,11 +1170,32 @@ namespace NeuralAIv2
 						return a.EngineTypeIdx < b.EngineTypeIdx;
 					};
 
+					auto betterHeavyPick = [&](size_t candIdx, size_t bestIdx) noexcept -> bool
+					{
+						if (bestIdx >= rawReal.size())
+							return true;
+
+						const V2CandEntry& a = rawReal[candIdx];
+						const V2CandEntry& b = rawReal[bestIdx];
+
+						if (a.Cost != b.Cost)
+							return a.Cost > b.Cost;
+
+						if (a.OwnsNativeSide != b.OwnsNativeSide)
+							return a.OwnsNativeSide;
+
+						return a.EngineTypeIdx < b.EngineTypeIdx;
+					};
+
 					size_t bestPowerIdx = rawReal.size();
 					size_t bestRefIdx = rawReal.size();
 					size_t bestAADefIdx = rawReal.size();
 					size_t bestHarvIdx = rawReal.size();
 					size_t bestMobAAIdx = rawReal.size();
+					size_t bestFastMbtIdx = rawReal.size();
+					size_t bestHeavyMbtIdx = rawReal.size();
+					size_t bestArtyIdx = rawReal.size();
+					size_t bestAntiInfIdx = rawReal.size();
 
 					for (size_t i = 0; i < rawReal.size(); ++i)
 					{
@@ -1194,11 +1238,38 @@ namespace NeuralAIv2
 								{
 									bestMobAAIdx = i;
 								}
+
+								if (!isHarv && !IsTransportUnitV2(pUnit) && !pUnit->DeploysInto)
+								{
+									const V2RoleId role = GetCachedRoleId(pUnit);
+
+									if (role == V2RoleId::MBT)
+									{
+										if (!hasFastMbt && rawReal[i].Cost < 1300 && betterEssentialPick(i, bestFastMbtIdx))
+											bestFastMbtIdx = i;
+
+										if (!hasHeavyMbt && rawReal[i].Cost >= 1300 && betterHeavyPick(i, bestHeavyMbtIdx))
+											bestHeavyMbtIdx = i;
+									}
+									else if (!hasArtillery && role == V2RoleId::ArtillerySiege
+										&& betterHeavyPick(i, bestArtyIdx))
+									{
+										bestArtyIdx = i;
+									}
+									else if (!hasAntiInfVeh && role == V2RoleId::AntiInfantry
+										&& betterEssentialPick(i, bestAntiInfIdx))
+									{
+										bestAntiInfIdx = i;
+									}
+								}
 							}
 						}
 					}
 
-					const size_t protectOrder[5] { bestPowerIdx, bestRefIdx, bestAADefIdx, bestHarvIdx, bestMobAAIdx };
+					const size_t protectOrder[9] {
+						bestPowerIdx, bestRefIdx, bestAADefIdx, bestHarvIdx,
+						bestFastMbtIdx, bestHeavyMbtIdx, bestArtyIdx, bestMobAAIdx, bestAntiInfIdx
+					};
 
 					for (size_t pickIdx : protectOrder)
 					{
@@ -3238,15 +3309,16 @@ namespace NeuralAIv2
 					|| savingForFirstWfQ0);
 			const bool starveTanksGuard = !needObjectiveEngineer
 				&& (pHouse->NumWarFactories > 0)
-				&& (ownedCombatInf >= 16)
-				&& (ownedCombatInf > ownedCombatVehs * 3 + 12)
-				&& (money < 2500);
+				&& (ownedCombatInf >= 12)
+				&& (ownedCombatInf > ownedCombatVehs * 2 + 6)
+				&& (money < 4000);
 			const bool wfIdleNeedsCash = !needObjectiveEngineer
+				&& !(homeUnderUrgentAttack && ownedCombatInf < 10)
 				&& (pHouse->NumWarFactories > 0)
 				&& (inProg[2] < 0)
 				&& (ownedCombatInf >= 6)
-				&& ((ownedCombatVehs < 8 && money < 1200)
-					|| (effectiveRefineries >= 1 && ownedHarvesters < 2 && money < 1400));
+				&& ((money < 2000)
+					|| (effectiveRefineries >= 1 && ownedHarvesters < 2 && money < 2400));
 			const bool shipyardIdleNeedsCash = !needObjectiveEngineer
 				&& (pHouse->NumWarFactories == 0)
 				&& (pHouse->NumShipyards > 0)
@@ -3372,9 +3444,11 @@ namespace NeuralAIv2
 
 					const bool airEmergencyInfNoWait = severeAirDeficit && hasAAInfCand
 						&& hasCashOrIncome && !outPool.InBlackout && !savingForSoleMcv && minInfCost <= money;
-					const bool floatingCashNoWait = airEmergencyInfNoWait
-						|| (hasCashOrIncome && !outPool.InBlackout && !savingForSoleMcv
-							&& money >= 1600 && minInfCost <= money);
+					const bool earlyInfNoWait = hasCashOrIncome && !outPool.InBlackout && !savingForSoleMcv
+						&& minInfCost <= money
+						&& ((pHouse->NumWarFactories == 0 && ownedCombatInf < 16 && money >= 1200)
+							|| (ownedCombatInf < 8 && money >= 1600));
+					const bool floatingCashNoWait = airEmergencyInfNoWait || earlyInfNoWait;
 
 					if (floatingCashNoWait)
 						outPool.LayerAMask |= (1u << 1);
@@ -4559,6 +4633,7 @@ namespace NeuralAIv2
 					pHouse->ProducingUnitTypeIndex = -1;
 			}
 
+			RequestImmediateProdTickV2(pHouse);
 			break;
 
 		case AbstractType::Aircraft:
@@ -4568,6 +4643,7 @@ namespace NeuralAIv2
 			if (pHouse->ProducingAircraftTypeIndex == idx)
 				pHouse->ProducingAircraftTypeIndex = -1;
 
+			RequestImmediateProdTickV2(pHouse);
 			break;
 
 		default:

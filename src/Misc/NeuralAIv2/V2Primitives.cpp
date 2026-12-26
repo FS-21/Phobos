@@ -8295,11 +8295,32 @@ namespace NeuralAIv2
 						|| pHouse->NumWarFactories > 0
 						|| pHouse->NumAirpads > 0;
 
+					bool homeLandHasExpansionRoom = graph.Intel.FreeOreHomeCount > 0;
+
+					if (!homeLandHasExpansionRoom && now < 2700 && graph.Intel.ExploredPctQ10 < 512)
+					{
+						for (uint8_t ni = 1u; ni < graph.NodeCount && ni < MAX_SPATIAL_NODES; ++ni)
+						{
+							if (graph.NodeMeta[ni].GroundZone == mcvZone
+								&& ManhattanDist(SafeNodeCell(graph, ni), homeAnchor) >= 20)
+							{
+								homeLandHasExpansionRoom = true;
+								break;
+							}
+						}
+					}
+
+					const bool deferSweepIslandForHomeOre = pHouse->ConYards.Count < 2
+						&& !hasOwnedMcvTransport
+						&& homeLandHasExpansionRoom;
+
 					// Archipelago colonization priority: never burn a spare MCV as a redundant backup ConYard on homeZone
-					// when safe uncolonized off-home islands exist and the house owns or can build MCV transport.
+					// when safe uncolonized off-home islands exist and the house owns or can build MCV transport
+					// (unless a large home landmass still needs its 2nd ConYard and 0 MCV transports are owned).
 					if (hasConYardOnHomeZone
 						&& anySafeOffHomeIsland
 						&& canBuildOrOwnsMcvTrans
+						&& !deferSweepIslandForHomeOre
 						&& !(mapNeedsCoastalNavalYard && !hasOwnedMcvTransport && !canCarryOffHomeNow && pHouse->NumShipyards == 0))
 					{
 						if (bestOffHomeNode != V2InvalidNode && bestOffHomeCell != CellStruct::Empty && bestOffHomeZone > 1)

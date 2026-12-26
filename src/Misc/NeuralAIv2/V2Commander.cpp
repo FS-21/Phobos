@@ -47,6 +47,7 @@ namespace NeuralAIv2
 			int32_t LastProductionFrame { -100000 };
 			uint32_t LastLoggedEventTotal { 0u };
 			uint32_t LastAuditDiverted { 0u };
+			bool PendingProdWakeup { false };
 		};
 
 		struct PolicySlotCache
@@ -743,6 +744,38 @@ namespace NeuralAIv2
 		CommanderMatchSerial = -1;
 	}
 
+	void RequestImmediateProdTickV2(const HouseClass* pHouse) noexcept
+	{
+		if (!pHouse || pHouse->Defeated)
+			return;
+
+		const int houseIdx = pHouse->ArrayIndex;
+
+		if (houseIdx < 0 || houseIdx >= static_cast<int>(V2MaxHouses))
+			return;
+
+		HouseCmdStates[static_cast<size_t>(houseIdx)].PendingProdWakeup = true;
+	}
+
+	bool ShouldWakeImmediateProdTickV2(const HouseClass* pHouse) noexcept
+	{
+		if (!pHouse || pHouse->Defeated)
+			return false;
+
+		const int houseIdx = pHouse->ArrayIndex;
+
+		if (houseIdx < 0 || houseIdx >= static_cast<int>(V2MaxHouses))
+			return false;
+
+		const auto& hCmd = HouseCmdStates[static_cast<size_t>(houseIdx)];
+
+		if (!hCmd.PendingProdWakeup)
+			return false;
+
+		const int32_t now = Unsorted::CurrentFrame;
+		return (now - hCmd.LastProductionFrame >= 8) || (now < hCmd.LastProductionFrame);
+	}
+
 	int RunHouseTick(HouseClass* pHouse, int evalDelay) noexcept
 	{
 		if (!pHouse || pHouse->Defeated)
@@ -809,7 +842,10 @@ namespace NeuralAIv2
 		const uint32_t prodCadence = GetProductionTickCadence();
 		const bool wantTactical = (now - hCmd.LastTacticalFrame >= static_cast<int32_t>(tacCadence))
 			|| (now < hCmd.LastTacticalFrame);
-		const bool wantProduction = (now - hCmd.LastProductionFrame >= static_cast<int32_t>(prodCadence))
+		const bool prodWakeup = hCmd.PendingProdWakeup
+			&& ((now - hCmd.LastProductionFrame >= 8) || (now < hCmd.LastProductionFrame));
+		const bool wantProduction = prodWakeup
+			|| (now - hCmd.LastProductionFrame >= static_cast<int32_t>(prodCadence))
 			|| (now < hCmd.LastProductionFrame);
 
 		CommanderScratch& scratch = GetScratch();
@@ -970,11 +1006,15 @@ namespace NeuralAIv2
 				hCmd.LastTacticalFrame = now;
 
 			if (wantProduction)
+			{
 				hCmd.LastProductionFrame = now;
+				hCmd.PendingProdWakeup = false;
+			}
 		}
 		else if (wantProduction)
 		{
 			hCmd.LastProductionFrame = now;
+			hCmd.PendingProdWakeup = false;
 		}
 
 		const bool bpkActive = ranNeuralOk

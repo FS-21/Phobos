@@ -42,6 +42,8 @@ namespace NeuralAIv2
 
 	// Main per-house v2 strategic tick invoked from NeuralAI::UpdateExpertAI after fog and cache refresh
 	int RunHouseTick(HouseClass* pHouse, int evalDelay) noexcept;
+	void RequestImmediateProdTickV2(const HouseClass* pHouse) noexcept;
+	bool ShouldWakeImmediateProdTickV2(const HouseClass* pHouse) noexcept;
 
 	// Lease and micro isolation guards
 	bool MayOrderUnitFromLegacyHelper(const FootClass* pFoot, CellStruct goal, int8_t legacyPriority, bool boarding) noexcept;
