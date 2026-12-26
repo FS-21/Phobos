@@ -13,6 +13,7 @@
 namespace NeuralAIv2
 {
 	int GetTaskMemberCount(const HouseClass* pHouse, uint16_t taskId) noexcept;
+	bool ShouldWakeImmediateProdTickV2(const HouseClass* pHouse) noexcept;
 }
 
 namespace

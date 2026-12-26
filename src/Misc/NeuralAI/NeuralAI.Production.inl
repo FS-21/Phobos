@@ -9944,6 +9944,9 @@ void NeuralAI::UpdateInfantryProduction(HouseClass* pHouse)
 // AI tick (15 to 105 frames by difficulty), like a human's repeat queue.
 void NeuralAI::RefreshProductionIndices(HouseClass* pHouse)
 {
+	if (NeuralAIv2::UseV2Commander(pHouse) && NeuralAIv2::ShouldWakeImmediateProdTickV2(pHouse))
+		NeuralAI::UpdateExpertAI(pHouse);
+
 	NeuralAI::UpdateBuildingProduction(pHouse);
 	NeuralAI::UpdateUnitProduction(pHouse);
 	NeuralAI::UpdateInfantryProduction(pHouse);
