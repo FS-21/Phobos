@@ -707,7 +707,6 @@ namespace NeuralAIv2
 				State.HouseSideKind[h] = kind;
 
 				const bool assignV2 = State.Active && NeuralAI::IsEnabledForHouse(pHouse)
-					&& !NeuralAI::IsCampaignRestricted(pHouse)
 					&& (kind == V2SideKind::V2PolicySlot0 || kind == V2SideKind::V2PolicySlot1);
 				State.HouseAssignedToV2[h] = assignV2;
 

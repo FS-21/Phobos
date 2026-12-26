@@ -6961,6 +6961,8 @@ namespace NeuralAIv1Muscles
 				v2MicroScores[slotIdx] = V2MicroReflexScore;
 		}
 
+		const bool campaignRestricted = NeuralAI::IsCampaignRestricted(pHouse);
+
 		if (::V2MicroThunk)
 			::V2MicroThunk(pHouse, v2MicroScores);
 		::UpdateSneakStrikes(pHouse);
@@ -6968,12 +6970,19 @@ namespace NeuralAIv1Muscles
 		::FreeSoldiersShutInBuildings(pHouse);
 		::UpdateIdleHarvesters(pHouse);
 		::UpdateStrandedSlaveMiners(pHouse);
-		::SellFactoryRoadBlock(pHouse);
-		::SellPocketBlock(pHouse);
+
+		if (!campaignRestricted)
+		{
+			::SellFactoryRoadBlock(pHouse);
+			::SellPocketBlock(pHouse);
+		}
+
 		::UpdateSubmarineStealth(pHouse);
 		::UpdateMapObstacles(pHouse);
 		::UpdateStuckUnloads(pHouse);
-		::UpdateOffensiveStones(pHouse);
+
+		if (!campaignRestricted)
+			::UpdateOffensiveStones(pHouse);
 
 		if (Unsorted::CurrentFrame > 1800
 			&& (Unsorted::CurrentFrame + pHouse->ArrayIndex * 17) % 150 == 0)
@@ -6981,7 +6990,9 @@ namespace NeuralAIv1Muscles
 			const int now = Unsorted::CurrentFrame;
 			auto& macro = ::GetMacroState(pHouse);
 			static const std::vector<DWORD> emptyRelaxed {};
-			::RecycleObsoleteRefineries(pHouse, false, emptyRelaxed);
+
+			if (!campaignRestricted)
+				::RecycleObsoleteRefineries(pHouse, false, emptyRelaxed);
 
 			std::vector<BuildingClass*> refineries;
 			std::vector<UnitClass*> harvesters;
@@ -7096,14 +7107,15 @@ namespace NeuralAIv1Muscles
 
 			const int money = pHouse->Available_Money();
 
-			if (pHouse->ConYards.Count > 0 && money < 1000)
+			if (!campaignRestricted && pHouse->ConYards.Count > 0 && money < 1000)
 				::RaiseEmergencyMoneyForRefinery(pHouse, ownedRefs, ownedEcoUnits, money);
 
 			// Dry economy sale (v1 parity): when ore fields are depleted and no harvest income arrived for 3600f,
 			// sell one redundant non-essential building every 300f to keep funding the army.
 			const bool fieldsDepleted = !refineries.empty()
 				&& refsDepleted * 2 >= static_cast<int>(refineries.size());
-			const bool dryEconomy = ownedEcoUnits > 0 && ownedRefs > 0 && cashBuildings == 0 && money < 1500
+			const bool dryEconomy = !campaignRestricted && ownedEcoUnits > 0 && ownedRefs > 0
+				&& cashBuildings == 0 && money < 1500
 				&& now > 9000 && fieldsDepleted
 				&& (macro.LastHarvestIncomeFrame < 0 || now - macro.LastHarvestIncomeFrame > 3600);
 			macro.DryEconomyActive = dryEconomy;
@@ -7115,7 +7127,8 @@ namespace NeuralAIv1Muscles
 			}
 		}
 
-		::UpdateLastResort(pHouse);
+		if (!campaignRestricted)
+			::UpdateLastResort(pHouse);
 	}
 
 	void RunTransportOperationsForV2(HouseClass* pHouse) noexcept
@@ -8432,6 +8445,17 @@ namespace NeuralAIv1Muscles
 	{
 		std::vector<DWORD> noStones;
 		return ::SellFactoriesOverDifficultyCap(pHouse, CellStruct::Empty, noStones);
+	}
+
+	void UpdateUnitTierCapForV2(HouseClass* pHouse) noexcept
+	{
+		if (pHouse)
+			::UpdateUnitTierCap(pHouse);
+	}
+
+	bool IsUnitTierAllowedForV2(HouseClass* pHouse, TechnoTypeClass* pType) noexcept
+	{
+		return pHouse && pType && ::IsUnitTierAllowed(pHouse, pType);
 	}
 } // namespace NeuralAIv1Muscles
 

@@ -157,6 +157,8 @@ namespace NeuralAIv1Muscles
 	std::vector<CellStruct> FindRemnantSearchCellsForV2(HouseClass* pHouse, size_t maxCells) noexcept;
 	void NoteRemnantSearcherForV2(HouseClass* pHouse, const FootClass* pFoot, CellStruct place) noexcept;
 	bool CanBuildUnderHumanRules(HouseClass* pHouse, TechnoTypeClass* pType) noexcept;
+	void UpdateUnitTierCapForV2(HouseClass* pHouse) noexcept;
+	bool IsUnitTierAllowedForV2(HouseClass* pHouse, TechnoTypeClass* pType) noexcept;
 	bool HasBuildableWaterNearBase(HouseClass* pHouse) noexcept;
 	CellStruct FindNearestCoastalBeachheadAnchorForV2(HouseClass* pHouse) noexcept;
 	bool IsUsefulWaterCellForV2(CellStruct cell) noexcept;

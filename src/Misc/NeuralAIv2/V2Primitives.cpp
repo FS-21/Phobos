@@ -734,7 +734,8 @@ namespace NeuralAIv2
 		bool UndeployConYardToMcvV2(BuildingClass* pBld, CellStruct goalCoords) noexcept
 		{
 			if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Type->UndeploysInto
-				|| pBld->Type->ResourceGatherer || pBld->Type->Enslaves != nullptr)
+				|| pBld->Type->ResourceGatherer || pBld->Type->Enslaves != nullptr
+				|| NeuralAI::IsCampaignRestricted(pBld->Owner))
 			{
 				return false;
 			}
@@ -2076,6 +2077,7 @@ namespace NeuralAIv2
 
 			std::vector<CarryCacheEntry> carryCache;
 			std::vector<const TechnoTypeClass*> notedUncarriableTypes;
+			const bool campaignRestricted = NeuralAI::IsCampaignRestricted(pHouse);
 
 			for (auto const pFoot : FootClass::Array)
 			{
@@ -2084,6 +2086,9 @@ namespace NeuralAIv2
 				{
 					continue;
 				}
+
+				if (campaignRestricted && pFoot->Team != nullptr)
+					continue;
 
 				if (IsFootLeavingFactory(pFoot) || NeuralAIv1Muscles::IsFootInLandTaxi(pHouse, pFoot->UniqueID))
 					continue;
@@ -4937,6 +4942,7 @@ namespace NeuralAIv2
 		int strandedTotalSize = 0;
 		const int32_t now = Unsorted::CurrentFrame;
 		auto const* const pTaskState = GetHouseTaskStateConst(pHouse);
+		const bool campaignRestricted = NeuralAI::IsCampaignRestricted(pHouse);
 
 		for (auto const pFoot : FootClass::Array)
 		{
@@ -4945,6 +4951,9 @@ namespace NeuralAIv2
 			{
 				continue;
 			}
+
+			if (campaignRestricted && pFoot->Team != nullptr)
+				continue;
 
 			if (IsFootLeavingFactory(pFoot) || NeuralAIv1Muscles::IsFootInLandTaxi(pHouse, pFoot->UniqueID))
 				continue;
@@ -5692,7 +5701,7 @@ namespace NeuralAIv2
 			outMasks.LegalNodeMaskByPrim[static_cast<size_t>(V2PrimitiveId::SpecOpsZone)] = specOpsNodes;
 		}
 
-		if (expandNodes != 0u
+		if (!campaignRestricted && expandNodes != 0u
 			&& (outMasks.HasOwnMcvOrDeployer || hasNomadPackableCy
 				|| (pHouse->ConYards.Count > 0 && CountActiveBuildDirectives(pHouse) < 2)))
 		{
@@ -8060,9 +8069,13 @@ namespace NeuralAIv2
 		// non-home island (MCVRedeploy evacuation), extract it back home instead of re-unpacking in place.
 		const int homeZone = graph.NodeCount > 0 ? graph.NodeMeta[0].GroundZone : -1;
 		const CellStruct homeAnchor = SafeNodeCell(graph, 0u);
+		const bool campaignRestricted = NeuralAI::IsCampaignRestricted(pHouse);
 
 		for (auto const pUnit : UnitClass::Array)
 		{
+			if (campaignRestricted)
+				break;
+
 			if (!pUnit || pUnit->Owner != pHouse || !pUnit->IsAlive || pUnit->InLimbo
 				|| !IsDeployerVehicle(pUnit) || !DeployerProvidesBuildRadiusV2(pUnit))
 			{
@@ -8690,6 +8703,9 @@ namespace NeuralAIv2
 		// type exist (routing away from a besieged home island toward a safe distant water zone).
 		for (auto const pUnit : UnitClass::Array)
 		{
+			if (campaignRestricted)
+				break;
+
 			if (!pUnit || pUnit->Owner != pHouse || !pUnit->IsAlive || pUnit->InLimbo
 				|| !IsWaterBuildingDeployerV2(pUnit) || pUnit->IsDeploying
 				|| pUnit->CurrentMission == Mission::Move || pUnit->QueuedMission == Mission::Move
@@ -8764,6 +8780,9 @@ namespace NeuralAIv2
 		// spawn on-island without risking single-engineer water crossings.
 		for (auto const pUnit : UnitClass::Array)
 		{
+			if (campaignRestricted)
+				break;
+
 			if (!pUnit || pUnit->Owner != pHouse || !pUnit->IsAlive || pUnit->InLimbo
 				|| !IsInfantryFactoryDeployerV2(pUnit) || pUnit->IsDeploying
 				|| pUnit->CurrentMission == Mission::Move || pUnit->QueuedMission == Mission::Move
