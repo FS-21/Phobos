@@ -62,6 +62,8 @@ namespace NeuralAIv2
 	// Unified tactical-to-placement directive bridge
 	bool QueryZoneBuildDirective(HouseClass* pHouse, const BuildingTypeClass* pBldType,
 		CellStruct& outAnchor, int& outGroundZone, uint8_t& outKind) noexcept;
+	bool QueryActiveNavalYardDirectiveForPlacement(HouseClass* pHouse,
+		CellStruct& outAnchor, int& outGroundZone) noexcept;
 	void NoteZoneBuildDirectivePlaced(HouseClass* pHouse, const BuildingTypeClass* pBldType, CellStruct cell) noexcept;
 	void NoteZoneBuildDirectiveNoRoom(HouseClass* pHouse, const BuildingTypeClass* pBldType) noexcept;
 
@@ -154,6 +156,7 @@ namespace NeuralAIv1Muscles
 	void NoteRemnantSearcherForV2(HouseClass* pHouse, const FootClass* pFoot, CellStruct place) noexcept;
 	bool CanBuildUnderHumanRules(HouseClass* pHouse, TechnoTypeClass* pType) noexcept;
 	bool HasBuildableWaterNearBase(HouseClass* pHouse) noexcept;
+	CellStruct FindNearestCoastalBeachheadAnchorForV2(HouseClass* pHouse) noexcept;
 	bool IsUsefulWaterCellForV2(CellStruct cell) noexcept;
 	bool CanPlaceNavalBuildingNow(HouseClass* pHouse, BuildingTypeClass* pBld) noexcept;
 	CellStruct GetPlannedNavalBuildCellForV2(HouseClass* pHouse, BuildingTypeClass* pBld) noexcept;

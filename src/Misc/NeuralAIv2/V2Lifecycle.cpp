@@ -21,6 +21,8 @@
 #include <Ext/House/Body.h>
 #include <Ext/Rules/Body.h>
 #include <Ext/SWType/Body.h>
+
+#include <cwchar>
 #include <Ext/TechnoType/Body.h>
 #include <Ext/Unit/Body.h>
 #include <FactoryClass.h>
@@ -548,7 +550,7 @@ namespace NeuralAIv2
 
 			uint64_t val = 0ULL;
 
-			if (ReadEnvU64("PHOBOS_V2_SCENARIO_ID", val) && val <= 14ULL)
+			if (ReadEnvU64("PHOBOS_V2_SCENARIO_ID", val) && val <= 22ULL)
 				ctrl.ScenarioId = static_cast<uint16_t>(val);
 
 			if (ReadEnvU64("PHOBOS_V2_SCENARIO_SEED", val))
@@ -595,6 +597,122 @@ namespace NeuralAIv2
 						path.c_str(), static_cast<uint32_t>(State.BrainSlots[0].Bytes.size()), State.BrainSlots[0].Fnv1a64);
 					break;
 				}
+			}
+		}
+
+		bool ShouldEnableV2FromRulesOrSpawn() noexcept
+		{
+			auto const pRulesExt = RulesExt::Global();
+			int desiredVer = pRulesExt ? pRulesExt->NeuralAI_Version.Get() : 1;
+			const bool neuralEnabled = !pRulesExt || pRulesExt->NeuralAI_Enabled.Get();
+			const int spawnVer = static_cast<int>(GetPrivateProfileIntA("Settings", "NeuralAIVersion", -1, ".\\spawn.ini"));
+
+			if (spawnVer >= 0 && spawnVer <= 2)
+				desiredVer = spawnVer;
+
+			return neuralEnabled && desiredVer == 2;
+		}
+
+		void AssignHousesToV2ForMatch() noexcept
+		{
+			int activeAiCount = 0;
+			HouseClass* pFirstAi = nullptr;
+
+			auto isAssignableAiHouse = [](const HouseClass* pHouse) noexcept -> bool
+			{
+				if (!pHouse || pHouse->IsControlledByHuman() || pHouse->IsNeutral()
+					|| NeuralAI::IsSpectatorHouse(pHouse) || pHouse->Defeated)
+				{
+					return false;
+				}
+
+				if (pHouse->Type && pHouse->Type->MultiplayPassive)
+					return false;
+
+				return true;
+			};
+
+			for (auto const pHouse : HouseClass::Array)
+			{
+				if (!isAssignableAiHouse(pHouse))
+					continue;
+
+				if (pHouse->ArrayIndex < 0 || pHouse->ArrayIndex >= static_cast<int>(MAX_HOUSES))
+					continue;
+
+				const size_t h = static_cast<size_t>(pHouse->ArrayIndex);
+				activeAiCount++;
+				int pSlot = 0;
+
+				if (State.ControlLoaded && State.Control.HousePolicyMap[h] <= 1u)
+				{
+					pSlot = static_cast<int>(State.Control.HousePolicyMap[h]);
+				}
+				else if (!V2HeadlessMode && !State.ControlLoaded)
+				{
+					pSlot = 0;
+				}
+				else if (!pFirstAi)
+				{
+					pFirstAi = pHouse;
+					pSlot = 0;
+				}
+				else if (pHouse->IsAlliedWith(pFirstAi))
+				{
+					pSlot = 0;
+				}
+				else
+				{
+					bool alliedSlot0 = false;
+					bool alliedSlot1 = false;
+
+					for (auto const pPrev : HouseClass::Array)
+					{
+						if (!pPrev || pPrev == pHouse || !isAssignableAiHouse(pPrev))
+							continue;
+
+						if (pPrev->ArrayIndex >= pHouse->ArrayIndex)
+							break;
+
+						if (pHouse->IsAlliedWith(pPrev) && pPrev->ArrayIndex >= 0
+							&& pPrev->ArrayIndex < static_cast<int>(MAX_HOUSES))
+						{
+							if (State.HousePolicySlot[static_cast<size_t>(pPrev->ArrayIndex)] == 0)
+								alliedSlot0 = true;
+							else if (State.HousePolicySlot[static_cast<size_t>(pPrev->ArrayIndex)] == 1)
+								alliedSlot1 = true;
+						}
+					}
+
+					if (alliedSlot0)
+						pSlot = 0;
+					else if (alliedSlot1)
+						pSlot = 1;
+					else
+						pSlot = (activeAiCount - 1) % 2;
+				}
+
+				State.HousePolicySlot[h] = static_cast<int8_t>(pSlot);
+
+				if (auto const pExt = HouseExt::TryFetch(pHouse))
+					pExt->NeuralAI_PolicySlot = pSlot;
+
+				if (State.ControlLoaded && State.Control.SideDifficultyOverride[pSlot] >= 0
+					&& State.Control.SideDifficultyOverride[pSlot] <= 2)
+				{
+					pHouse->AIDifficulty = static_cast<AIDifficulty>(State.Control.SideDifficultyOverride[pSlot]);
+				}
+
+				const V2SideKind kind = static_cast<V2SideKind>(State.Control.SideKind[pSlot]);
+				State.HouseSideKind[h] = kind;
+
+				const bool assignV2 = State.Active && NeuralAI::IsEnabledForHouse(pHouse)
+					&& !NeuralAI::IsCampaignRestricted(pHouse)
+					&& (kind == V2SideKind::V2PolicySlot0 || kind == V2SideKind::V2PolicySlot1);
+				State.HouseAssignedToV2[h] = assignV2;
+
+				const uint8_t brainSlot = (kind == V2SideKind::V2PolicySlot1 && HasLoadedBrainForSlot(1)) ? 1u : 0u;
+				SetHouseCommanderConfig(pHouse->ArrayIndex, assignV2, brainSlot);
 			}
 		}
 
@@ -703,7 +821,7 @@ namespace NeuralAIv2
 						out.push_back('\\');
 						out.push_back(static_cast<char>(c));
 					}
-					else if (c >= 0x20u && c < 0x7Fu)
+					else if (c >= 0x20u && c != 0x7Fu)
 					{
 						out.push_back(static_cast<char>(c));
 					}
@@ -862,8 +980,32 @@ namespace NeuralAIv2
 			{
 				for (const unsigned char* p = reinterpret_cast<const unsigned char*>(pSrc); *p != 0u && (w + 1u) < dstCap; ++p)
 				{
-					if (*p >= 0x20u && *p < 0x7Fu)
+					if (*p >= 0x20u && *p != 0x7Fu)
 						pDst[w++] = static_cast<char>(*p);
+				}
+
+				// Trim any incomplete trailing UTF-8 multi-byte sequence so truncated names stay valid UTF-8
+				if (w > 0u && (static_cast<unsigned char>(pDst[w - 1u]) & 0x80u) != 0u)
+				{
+					size_t lead = w - 1u;
+
+					while (lead > 0u && (static_cast<unsigned char>(pDst[lead]) & 0xC0u) == 0x80u)
+						lead--;
+
+					const unsigned char leadByte = static_cast<unsigned char>(pDst[lead]);
+					size_t needed = 1u;
+
+					if ((leadByte & 0xE0u) == 0xC0u)
+						needed = 2u;
+					else if ((leadByte & 0xF0u) == 0xE0u)
+						needed = 3u;
+					else if ((leadByte & 0xF8u) == 0xF0u)
+						needed = 4u;
+					else
+						w = lead;
+
+					if (w > lead && (w - lead) < needed)
+						w = lead;
 				}
 			}
 
@@ -880,16 +1022,16 @@ namespace NeuralAIv2
 			if (!pType)
 				return;
 
-			if (pType->Name[0] != '\0')
-				CopyAsciiSafeText(pType->Name, pOut, outCap);
-
-			if (pOut[0] == '\0' && pType->UIName && pType->UIName[0] != L'\0')
+			if (pType->UIName && pType->UIName[0] != L'\0' && _wcsnicmp(pType->UIName, L"MISSING:", 8) != 0)
 			{
-				char utf8Buf[96] {};
+				char utf8Buf[128] {};
 				WideCharToMultiByte(CP_UTF8, 0u, pType->UIName, -1, utf8Buf, static_cast<int>(sizeof(utf8Buf)), nullptr, nullptr);
 				utf8Buf[sizeof(utf8Buf) - 1u] = '\0';
 				CopyAsciiSafeText(utf8Buf, pOut, outCap);
 			}
+
+			if (pOut[0] == '\0' && pType->Name[0] != '\0')
+				CopyAsciiSafeText(pType->Name, pOut, outCap);
 
 			if (pOut[0] == '\0')
 				CopyAsciiSafeText(pType->ID, pOut, outCap);
@@ -902,7 +1044,20 @@ namespace NeuralAIv2
 
 			auto const pSWExt = SWTypeExt::TryFetch(pType);
 
-			return pSWExt && !pSWExt->SW_ShowCameo && pSWExt->SW_AutoFire;
+			if (!pSWExt)
+				return false;
+
+			if (!pSWExt->SW_ShowCameo && pSWExt->SW_AutoFire)
+				return true;
+
+			if (!pSWExt->LimboDelivery_Types.empty()
+				|| !pSWExt->LimboKill_IDs.empty()
+				|| !pSWExt->Convert_Pairs.empty())
+			{
+				return true;
+			}
+
+			return false;
 		}
 
 		void ResetTelemetrySwStrikes() noexcept
@@ -3011,17 +3166,7 @@ namespace NeuralAIv2
 		// 2 = Neural AI v2 (loads Resources\AIv2\ai_v2_brain.bin with automatic fallback to v1), 0 = Stock AI.
 		if (!V2HeadlessMode && !State.ControlLoaded && !State.Active)
 		{
-			auto const pRulesExt = RulesExt::Global();
-			int desiredVer = pRulesExt ? pRulesExt->NeuralAI_Version.Get() : 1;
-			const bool neuralEnabled = !pRulesExt || pRulesExt->NeuralAI_Enabled.Get();
-
-			// Optional per-match CnCNet client override in spawn.ini [Settings] NeuralAIVersion=0|1|2
-			const int spawnVer = static_cast<int>(GetPrivateProfileIntA("Settings", "NeuralAIVersion", -1, ".\\spawn.ini"));
-
-			if (spawnVer >= 0 && spawnVer <= 2)
-				desiredVer = spawnVer;
-
-			if (neuralEnabled && desiredVer == 2)
+			if (ShouldEnableV2FromRulesOrSpawn())
 			{
 				State.Active = true;
 				Debug::Log("[NeuralAIv2] Activated via NeuralAI.Version=2 (fallback to v1 if ai_v2_brain.bin unavailable).\n");
@@ -3079,105 +3224,7 @@ namespace NeuralAIv2
 			NeuralAI::PrepareForV2HeadlessMatch(needFrozenV1, State.Control.V1FrozenDir);
 
 		// Deterministic per-house PolicySlot and V2Commander assignment (covers V2, FrozenV1Sparring, and StockAI)
-		int activeAiCount = 0;
-		HouseClass* pFirstAi = nullptr;
-
-		auto isAssignableAiHouse = [](const HouseClass* pHouse) noexcept -> bool
-		{
-			if (!pHouse || pHouse->IsControlledByHuman() || pHouse->IsNeutral()
-				|| NeuralAI::IsSpectatorHouse(pHouse) || pHouse->Defeated)
-			{
-				return false;
-			}
-
-			if (pHouse->Type && pHouse->Type->MultiplayPassive)
-				return false;
-
-			return true;
-		};
-
-		for (auto const pHouse : HouseClass::Array)
-		{
-			if (!isAssignableAiHouse(pHouse))
-				continue;
-
-			if (pHouse->ArrayIndex < 0 || pHouse->ArrayIndex >= static_cast<int>(MAX_HOUSES))
-				continue;
-
-			const size_t h = static_cast<size_t>(pHouse->ArrayIndex);
-			activeAiCount++;
-			int pSlot = 0;
-
-			if (State.ControlLoaded && State.Control.HousePolicyMap[h] <= 1u)
-			{
-				pSlot = static_cast<int>(State.Control.HousePolicyMap[h]);
-			}
-			else if (!V2HeadlessMode && !State.ControlLoaded)
-			{
-				pSlot = 0;
-			}
-			else if (!pFirstAi)
-			{
-				pFirstAi = pHouse;
-				pSlot = 0;
-			}
-			else if (pHouse->IsAlliedWith(pFirstAi))
-			{
-				pSlot = 0;
-			}
-			else
-			{
-				bool alliedSlot0 = false;
-				bool alliedSlot1 = false;
-
-				for (auto const pPrev : HouseClass::Array)
-				{
-					if (!pPrev || pPrev == pHouse || !isAssignableAiHouse(pPrev))
-						continue;
-
-					if (pPrev->ArrayIndex >= pHouse->ArrayIndex)
-						break;
-
-					if (pHouse->IsAlliedWith(pPrev) && pPrev->ArrayIndex >= 0
-						&& pPrev->ArrayIndex < static_cast<int>(MAX_HOUSES))
-					{
-						if (State.HousePolicySlot[static_cast<size_t>(pPrev->ArrayIndex)] == 0)
-							alliedSlot0 = true;
-						else if (State.HousePolicySlot[static_cast<size_t>(pPrev->ArrayIndex)] == 1)
-							alliedSlot1 = true;
-					}
-				}
-
-				if (alliedSlot0)
-					pSlot = 0;
-				else if (alliedSlot1)
-					pSlot = 1;
-				else
-					pSlot = (activeAiCount - 1) % 2;
-			}
-
-			State.HousePolicySlot[h] = static_cast<int8_t>(pSlot);
-
-			if (auto const pExt = HouseExt::TryFetch(pHouse))
-				pExt->NeuralAI_PolicySlot = pSlot;
-
-			if (State.ControlLoaded && State.Control.SideDifficultyOverride[pSlot] >= 0
-				&& State.Control.SideDifficultyOverride[pSlot] <= 2)
-			{
-				pHouse->AIDifficulty = static_cast<AIDifficulty>(State.Control.SideDifficultyOverride[pSlot]);
-			}
-
-			const V2SideKind kind = static_cast<V2SideKind>(State.Control.SideKind[pSlot]);
-			State.HouseSideKind[h] = kind;
-
-			const bool assignV2 = State.Active && NeuralAI::IsEnabledForHouse(pHouse)
-				&& !NeuralAI::IsCampaignRestricted(pHouse)
-				&& (kind == V2SideKind::V2PolicySlot0 || kind == V2SideKind::V2PolicySlot1);
-			State.HouseAssignedToV2[h] = assignV2;
-
-			const uint8_t brainSlot = (kind == V2SideKind::V2PolicySlot1 && HasLoadedBrainForSlot(1)) ? 1u : 0u;
-			SetHouseCommanderConfig(pHouse->ArrayIndex, assignV2, brainSlot);
-		}
+		AssignHousesToV2ForMatch();
 
 		// Open v2 Telemetry and Rollout SHM blocks strictly under Local\PhobosAIv2_*
 		if (V2HeadlessMode || State.ControlLoaded)
@@ -3248,8 +3295,31 @@ namespace NeuralAIv2
 
 	void OnSavedGameLoaded() noexcept
 	{
+		const bool readOk = State.SavedGameReadOk;
+		State.SavedGameReadOk = false;
+
 		ResetTelemetrySwStrikes();
 		State.LoadedFromSave = true;
+		State.MatchFinalized = false;
+		State.ControlLoaded = false;
+		State.BrainRefusalCode[0] = 0u;
+		State.BrainRefusalCode[1] = 0u;
+		State.RuntimeErrorCode[0] = 0u;
+		State.RuntimeErrorCode[1] = 0u;
+		State.HouseAssignedToV2.fill(false);
+		State.HousePolicySlot.fill(-1);
+		State.HouseSideKind.fill(V2SideKind::StockAI);
+		State.HouseCounters.fill(HouseMatchCounters {});
+		State.Fates.clear();
+		State.FateIndexByUid.clear();
+		State.OreCacheMatchSerial = -1;
+		State.OreCacheFrame = -100000;
+		State.CachedOreFields.clear();
+		State.TelemetrySightBits.clear();
+		State.TelemetryGapBits.clear();
+		State.TelemetryExploredBits.clear();
+		State.TelemetryViewerHouseIdx.fill(-1);
+
 		OnHumanRecorderSavedGameLoaded();
 		State.MatchSerial++;
 		ResetScenarioSpawner();
@@ -3260,6 +3330,78 @@ namespace NeuralAIv2
 		ResetAllTaskStates(State.MatchSerial);
 		ResetCommanderForMatch(State.MatchSerial);
 		ResetBackpackState();
+
+		if (State.ConflictRefused || !readOk)
+		{
+			State.Active = false;
+			return;
+		}
+
+		int initialKillsAndCaptures = 0;
+
+		for (auto const pHouse : HouseClass::Array)
+		{
+			if (!pHouse || pHouse->IsNeutral() || NeuralAI::IsSpectatorHouse(pHouse))
+				continue;
+
+			initialKillsAndCaptures
+				+= pHouse->TotalKilledUnits + pHouse->TotalKilledBuildings + pHouse->StolenBuildingsCredits;
+		}
+
+		State.LastTotalKillsAndCaptures = initialKillsAndCaptures;
+		State.LastCombatFrame = initialKillsAndCaptures > 0 ? Unsorted::CurrentFrame : 0;
+		State.RulesSignature = ComputeV2RulesSignature();
+		State.FeatureSchemaHash = GetFeatureSchemaHash();
+		ApplyEnvControlDefaults(State.Control);
+
+		State.Active = V2HeadlessMode || ReadEnvBoolFlag("PHOBOS_V2_ENABLED");
+
+		if (!V2HeadlessMode && !State.Active && ShouldEnableV2FromRulesOrSpawn())
+			State.Active = true;
+
+		if (State.Active)
+		{
+			TryLoadFallbackDiskBrains();
+
+			for (int slot = 0; slot < 2; ++slot)
+			{
+				if (!State.BrainSlots[slot].Loaded)
+				{
+					SetPolicyBrainLoaded(static_cast<uint8_t>(slot), false);
+					continue;
+				}
+
+				if (IsPolicySlotModelLoaded(slot))
+				{
+					SetPolicyBrainLoaded(static_cast<uint8_t>(slot), true);
+					continue;
+				}
+
+				uint8_t refusal = 0u;
+				const bool loadedOk = LoadPolicySlotModel(
+					slot,
+					State.BrainSlots[slot].Bytes.data(),
+					State.BrainSlots[slot].Bytes.size(),
+					refusal,
+					0ULL,
+					0ULL);
+				State.BrainRefusalCode[slot] = refusal;
+				SetPolicyBrainLoaded(static_cast<uint8_t>(slot), loadedOk);
+			}
+
+			if (State.BrainSlots[0].Loaded && IsPolicySlotModelLoaded(0))
+			{
+				LoadBackpackForMatch(
+					V2HeadlessMode,
+					State.BrainSlots[0].Fnv1a64,
+					State.BrainSlots[0].BrainGen,
+					State.RulesSignature,
+					State.MatchSerial);
+			}
+		}
+
+		PopulateTypeTableForMatch();
+		AssignHousesToV2ForMatch();
 	}
 
 	void OnLogicFrameBeforeUpdate() noexcept
@@ -3275,6 +3417,31 @@ namespace NeuralAIv2
 	{
 		if (IsHumanRecorderActive())
 			SampleHumanRecorderFrameConst();
+
+		if (!V2HeadlessMode && State.Active && !State.MatchFinalized)
+		{
+			const int frame = Unsorted::CurrentFrame;
+
+			if (frame > 0 && (frame % 30 == 0))
+			{
+				if (IsScenarioActive())
+				{
+					uint8_t scenarioWinSlot = 255u;
+					uint8_t scenarioWinHouse = 255u;
+
+					if (EvaluateScenarioStatus(frame, State.HousePolicySlot.data(), scenarioWinSlot, scenarioWinHouse))
+						FinishV2MatchAtomic(V2EndReason::ScenarioSuccess, scenarioWinSlot, scenarioWinHouse);
+				}
+
+				if (!State.MatchFinalized && IsTelemetryOpen())
+				{
+					const uint32_t viewReq = (V2TrainSlot >= 0) ? PollViewRequest(V2TrainSlot) : 0u;
+
+					if (viewReq != 0u || (frame % 60 == 0))
+						PublishTelemetryNow(false, V2EndReason::None, 255u, viewReq);
+				}
+			}
+		}
 
 		if (State.TraceDesync && Unsorted::CurrentFrame > 0 && (Unsorted::CurrentFrame % 60 == 0))
 			LogDesyncTraceTick(Unsorted::CurrentFrame);
@@ -3314,7 +3481,8 @@ namespace NeuralAIv2
 			totalKillsAndCaptures
 				+= pHouse->TotalKilledUnits + pHouse->TotalKilledBuildings + pHouse->StolenBuildingsCredits;
 
-			if (!pHouse->Defeated && (pHouse->OwnedBuildings > 0 || pHouse->OwnedUnits > 0 || pHouse->OwnedInfantry > 0))
+			if (!pHouse->Defeated
+				&& (pHouse->OwnedBuildings > 0 || pHouse->OwnedUnits > 0 || pHouse->OwnedInfantry > 0 || pHouse->OwnedAircraft > 0))
 			{
 				aliveCombatHouses++;
 				lastAliveHouseIdx = pHouse->ArrayIndex;

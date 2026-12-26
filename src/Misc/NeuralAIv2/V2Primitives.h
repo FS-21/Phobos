@@ -47,6 +47,7 @@ namespace NeuralAIv2
 
 	// Advances all active tactical task state machines, updates spatial presence, and emits completion events
 	void TickAllActiveTasks(HouseClass* pHouse, const V2SpatialGraph& graph) noexcept;
+	void ResetPrimitivesSuperweaponState() noexcept;
 
 	// Internal combat and engine event notifications called from V2Lifecycle fan-out
 	void NotifyPrimitivesTechnoKilled(TechnoClass* pVictim, TechnoClass* pKiller) noexcept;

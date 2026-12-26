@@ -122,6 +122,7 @@ namespace NeuralAIv2
 			int32_t InitialRoleANetWorth { 0 };
 			int32_t RoleBDefensesDestroyed { 0 };
 			int32_t RoleBAirDestroyed { 0 };
+			int32_t RoleBStealthDestroyed { 0 };
 			int32_t RoleAHarvestersDestroyed { 0 };
 			int32_t RoleBHarvestersDestroyed { 0 };
 			int32_t RoleACoastalInfraDestroyed { 0 };
@@ -138,6 +139,7 @@ namespace NeuralAIv2
 			int32_t TechHoldFramesB { 0 };
 			bool SwPrecharged { false };
 			std::vector<DWORD> InitialRushUids;
+			std::vector<DWORD> InitialStealthUids;
 			std::array<int32_t, MAX_HOUSES> ObjectiveQ16 {};
 
 			void Reset() noexcept
@@ -161,6 +163,7 @@ namespace NeuralAIv2
 				this->InitialRoleANetWorth = 0;
 				this->RoleBDefensesDestroyed = 0;
 				this->RoleBAirDestroyed = 0;
+				this->RoleBStealthDestroyed = 0;
 				this->RoleAHarvestersDestroyed = 0;
 				this->RoleBHarvestersDestroyed = 0;
 				this->RoleACoastalInfraDestroyed = 0;
@@ -177,6 +180,7 @@ namespace NeuralAIv2
 				this->TechHoldFramesB = 0;
 				this->SwPrecharged = false;
 				this->InitialRushUids.clear();
+				this->InitialStealthUids.clear();
 				this->ObjectiveQ16.fill(0);
 			}
 		};
@@ -1127,9 +1131,70 @@ namespace NeuralAIv2
 			};
 		}
 
-		CellStruct FindNearestWaterCell(CellStruct center) noexcept
+		int GetShipyardWaterZoneForHouse(const HouseClass* pHouse) noexcept
 		{
-			for (int r = 2; r <= 28; r += 2)
+			if (!pHouse)
+				return -1;
+
+			for (auto const pBld : pHouse->Buildings)
+			{
+				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Type->Naval)
+					continue;
+
+				const CellStruct bc = pBld->GetMapCoords();
+
+				for (int r = 0; r <= 3; ++r)
+				{
+					for (int dy = -r; dy <= r; ++dy)
+					{
+						for (int dx = -r; dx <= r; ++dx)
+						{
+							if (r > 0 && std::abs(dx) != r && std::abs(dy) != r)
+								continue;
+
+							const CellStruct wc { static_cast<short>(bc.X + dx), static_cast<short>(bc.Y + dy) };
+
+							if (!MapClass::Instance.CoordinatesLegal(wc))
+								continue;
+
+							const int wz = MapClass::Instance.GetMovementZoneType(wc, MovementZone::Water, false);
+
+							if (wz > 1)
+								return wz;
+						}
+					}
+				}
+			}
+
+			return -1;
+		}
+
+		CellStruct FindNearestWaterCell(CellStruct center, const HouseClass* pHouse = nullptr) noexcept
+		{
+			if (center == CellStruct::Empty)
+				return CellStruct::Empty;
+
+			const int preferredWaterZone = GetShipyardWaterZoneForHouse(pHouse);
+			CellStruct fallbackUsefulWater = CellStruct::Empty;
+
+			if (MapClass::Instance.IsWithinUsableArea(center, true))
+			{
+				auto const pCenterCell = MapClass::Instance.TryGetCellAt(center);
+
+				if (pCenterCell && pCenterCell->LandType == LandType::Water
+					&& NeuralAIv1Muscles::IsUsefulWaterCellForV2(center))
+				{
+					if (preferredWaterZone <= 1
+						|| MapClass::Instance.GetMovementZoneType(center, MovementZone::Water, false) == preferredWaterZone)
+					{
+						return center;
+					}
+
+					fallbackUsefulWater = center;
+				}
+			}
+
+			for (int r = 2; r <= 96; r += 2)
 			{
 				for (int dy = -r; dy <= r; dy += 2)
 				{
@@ -1148,13 +1213,25 @@ namespace NeuralAIv2
 
 						auto const pCell = MapClass::Instance.TryGetCellAt(cand);
 
-						if (pCell && pCell->LandType == LandType::Water)
+						if (!pCell || pCell->LandType != LandType::Water)
+							continue;
+
+						if (!NeuralAIv1Muscles::IsUsefulWaterCellForV2(cand))
+							continue;
+
+						if (preferredWaterZone <= 1
+							|| MapClass::Instance.GetMovementZoneType(cand, MovementZone::Water, false) == preferredWaterZone)
+						{
 							return cand;
+						}
+
+						if (fallbackUsefulWater == CellStruct::Empty)
+							fallbackUsefulWater = cand;
 					}
 				}
 			}
 
-			return center;
+			return fallbackUsefulWater;
 		}
 
 		CellStruct ClampCellToGroundZone(CellStruct desired, CellStruct homeSelf, int homeZone) noexcept
@@ -1215,7 +1292,8 @@ namespace NeuralAIv2
 			return homeSelf;
 		}
 
-		CellStruct ResolveAnchorZoneCell(uint8_t anchorZone, int sideRole, CellStruct homeSelf, CellStruct homeEnemy) noexcept
+		CellStruct ResolveAnchorZoneCell(uint8_t anchorZone, int sideRole, CellStruct homeSelf, CellStruct homeEnemy,
+			const HouseClass* pHouse = nullptr) noexcept
 		{
 			auto tryWaypoint = [](int wpIdx) -> CellStruct
 			{
@@ -1288,7 +1366,10 @@ namespace NeuralAIv2
 			}
 
 			case 5: // CoastWater
-				return FindNearestWaterCell(homeSelf);
+			{
+				const CellStruct wc = FindNearestWaterCell(homeSelf, pHouse);
+				return (wc != CellStruct::Empty) ? wc : homeSelf;
+			}
 
 			case 6: // CenterObjective
 			{
@@ -1342,7 +1423,7 @@ namespace NeuralAIv2
 
 					if (pBldType->Naval)
 					{
-						if (pCell->LandType != LandType::Water)
+						if (pCell->LandType != LandType::Water || !NeuralAIv1Muscles::IsUsefulWaterCellForV2(c))
 							return false;
 					}
 					else
@@ -1386,7 +1467,12 @@ namespace NeuralAIv2
 		CellStruct FindBuildingSpawnCell(HouseClass* pHouse, BuildingTypeClass* pBldType, CellStruct anchor) noexcept
 		{
 			if (pBldType->Naval)
-				anchor = FindNearestWaterCell(anchor);
+			{
+				anchor = FindNearestWaterCell(anchor, pHouse);
+
+				if (anchor == CellStruct::Empty)
+					return CellStruct::Empty;
+			}
 
 			// First pass keeps a 1-cell vehicle corridor around land buildings so MCVs/tanks never get boxed in
 			if (!pBldType->Naval)
@@ -1453,6 +1539,37 @@ namespace NeuralAIv2
 			}
 		}
 
+		bool CanParentAcceptScenarioUpgrade(const BuildingClass* pParent, const BuildingTypeClass* pUpgType) noexcept
+		{
+			if (!pParent || !pParent->IsAlive || pParent->InLimbo || !pParent->Type || !pUpgType)
+				return false;
+
+			bool matchesParent = (_stricmp(pParent->Type->ID, pUpgType->PowersUpBuilding) == 0);
+
+			if (!matchesParent)
+			{
+				if (auto const pUpgExt = BuildingTypeExt::TryFetch(pUpgType))
+				{
+					for (auto const pAllowed : pUpgExt->PowersUp_Buildings)
+					{
+						if (pAllowed == pParent->Type)
+						{
+							matchesParent = true;
+							break;
+						}
+					}
+				}
+			}
+
+			if (!matchesParent)
+				return false;
+
+			if (pUpgType->PowersUpToLevel == -1)
+				return pParent->UpgradeLevel < pParent->Type->Upgrades;
+
+			return pUpgType->PowersUpToLevel > 0 && pUpgType->PowersUpToLevel <= 3 && pParent->UpgradeLevel == 0;
+		}
+
 		BuildingClass* SpawnBuildingAt(HouseClass* pHouse, BuildingTypeClass* pBldType, CellStruct anchor,
 			uint8_t vetLevel, uint8_t healthPct) noexcept
 		{
@@ -1466,8 +1583,7 @@ namespace NeuralAIv2
 
 				for (auto const pOwned : pHouse->Buildings)
 				{
-					if (pOwned && pOwned->IsAlive && !pOwned->InLimbo
-						&& pOwned->CanUpgradeBuilding(pBldType, pHouse))
+					if (pOwned && pOwned->Owner == pHouse && CanParentAcceptScenarioUpgrade(pOwned, pBldType))
 					{
 						pParent = pOwned;
 						break;
@@ -1476,11 +1592,22 @@ namespace NeuralAIv2
 
 				if (!pParent)
 				{
-					if (auto const pParentType = BuildingTypeClass::Find(pBldType->PowersUpBuilding))
+					BuildingTypeClass* pParentType = BuildingTypeClass::Find(pBldType->PowersUpBuilding);
+
+					if (!pParentType)
+					{
+						if (auto const pUpgExt = BuildingTypeExt::TryFetch(pBldType))
+						{
+							if (!pUpgExt->PowersUp_Buildings.empty())
+								pParentType = pUpgExt->PowersUp_Buildings[0];
+						}
+					}
+
+					if (pParentType)
 						pParent = SpawnBuildingAt(pHouse, pParentType, anchor, 0u, 100u);
 				}
 
-				if (!pParent || !pParent->CanUpgradeBuilding(pBldType, pHouse))
+				if (!pParent || !CanParentAcceptScenarioUpgrade(pParent, pBldType))
 					return nullptr;
 
 				auto const pUpg = static_cast<BuildingClass*>(pBldType->CreateObject(pHouse));
@@ -1488,7 +1615,10 @@ namespace NeuralAIv2
 				if (!pUpg)
 					return nullptr;
 
-				const CoordStruct parentCoord = pParent->GetCoords();
+				const CellStruct parentCell = pParent->GetMapCoords();
+				const CoordStruct parentCoord = (parentCell != CellStruct::Empty)
+					? CoordStruct { (static_cast<int>(parentCell.X) << 8) + 128, (static_cast<int>(parentCell.Y) << 8) + 128, 0 }
+					: pParent->GetCoords();
 				++Unsorted::ScenarioInit;
 				const bool attached = pUpg->Unlimbo(parentCoord, DirType::North);
 				--Unsorted::ScenarioInit;
@@ -1499,6 +1629,7 @@ namespace NeuralAIv2
 					return nullptr;
 				}
 
+				ApplySpawnVeterancyAndHealth(pParent, vetLevel, healthPct);
 				pHouse->RecheckTechTree = true;
 				pHouse->RecheckPower = true;
 				pHouse->RecheckRadar = true;
@@ -1592,7 +1723,12 @@ namespace NeuralAIv2
 			const MovementZone mZone = isAir ? MovementZone::Normal : pType->MovementZone;
 
 			if (pType->Naval)
-				anchor = FindNearestWaterCell(anchor);
+			{
+				anchor = FindNearestWaterCell(anchor, pHouse);
+
+				if (anchor == CellStruct::Empty)
+					return nullptr;
+			}
 
 			CellStruct targetCell = CellStruct::Empty;
 
@@ -1626,7 +1762,9 @@ namespace NeuralAIv2
 					? ((requiredGroundZone > 1)
 						? requiredGroundZone
 						: MapClass::Instance.GetMovementZoneType(anchor, MovementZone::Normal, false))
-					: -1;
+					: (pType->Naval
+						? MapClass::Instance.GetMovementZoneType(anchor, MovementZone::Water, false)
+						: -1);
 				targetCell = MapClass::Instance.NearByLocation(
 					anchor, speed, reqZone > 1 ? reqZone : -1, mZone, false, 1, 1, true, false, false, false, CellStruct::Empty, false, false);
 
@@ -1638,11 +1776,26 @@ namespace NeuralAIv2
 			}
 
 			if (targetCell == CellStruct::Empty || !MapClass::Instance.IsWithinUsableArea(targetCell, true))
-				targetCell = (!isAir && !pType->Naval && requiredGroundZone > 1 && homeSelf != CellStruct::Empty) ? homeSelf : anchor;
+			{
+				if (pType->Naval)
+				{
+					if (!MapClass::Instance.IsWithinUsableArea(anchor, true))
+						return nullptr;
+
+					targetCell = anchor;
+				}
+				else
+				{
+					targetCell = (!isAir && requiredGroundZone > 1 && homeSelf != CellStruct::Empty) ? homeSelf : anchor;
+				}
+			}
 
 			auto const pCell = MapClass::Instance.TryGetCellAt(targetCell);
 
 			if (!pCell)
+				return nullptr;
+
+			if (pType->Naval && pCell->LandType != LandType::Water)
 				return nullptr;
 
 			auto const pFoot = static_cast<FootClass*>(pType->CreateObject(pHouse));
@@ -1667,17 +1820,58 @@ namespace NeuralAIv2
 
 			ApplySpawnVeterancyAndHealth(pFoot, vetLevel, healthPct);
 
-			if ((flags & SpawnFlagInitialAttackMove) != 0u && enemyHome != CellStruct::Empty)
+			if ((flags & SpawnFlagInitialAttackMove) != 0u)
 			{
-				if (auto const pEnemyCell = MapClass::Instance.TryGetCellAt(enemyHome))
+				if (pFoot->WhatAmI() == AbstractType::Aircraft)
 				{
-					pFoot->SetDestination(pEnemyCell, true);
-					pFoot->QueueMission(Mission::AttackMove, false);
+					BuildingClass* pBestEnemyBld = nullptr;
+					int bestDist = INT32_MAX;
+					const CellStruct refGoal = (enemyHome != CellStruct::Empty) ? enemyHome : pFoot->GetMapCoords();
+
+					for (auto const pBld : BuildingClass::Array)
+					{
+						if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Owner || !pBld->Type
+							|| pBld->Type->Wall || pBld->Type->Insignificant || pBld->Type->InvisibleInGame
+							|| pBld->Owner == pHouse || pBld->Owner->IsNeutral() || pHouse->IsAlliedWith(pBld->Owner))
+						{
+							continue;
+						}
+
+						const CellStruct bc = pBld->GetMapCoords();
+						const int d = std::abs(static_cast<int>(bc.X) - static_cast<int>(refGoal.X))
+							+ std::abs(static_cast<int>(bc.Y) - static_cast<int>(refGoal.Y));
+
+						if (d < bestDist)
+						{
+							bestDist = d;
+							pBestEnemyBld = pBld;
+						}
+					}
+
+					if (pBestEnemyBld)
+						NeuralAIv1Muscles::OrderAircraftAttack(static_cast<AircraftClass*>(pFoot), pBestEnemyBld);
+					else
+						pFoot->QueueMission(Mission::Hunt, false);
+				}
+				else if (enemyHome != CellStruct::Empty)
+				{
+					if (auto const pEnemyCell = MapClass::Instance.TryGetCellAt(enemyHome))
+						NeuralAIv1Muscles::OrderFootToAttackMove(pFoot, pEnemyCell);
+					else
+						pFoot->QueueMission(Mission::Hunt, false);
+				}
+				else
+				{
+					pFoot->QueueMission(Mission::Hunt, false);
 				}
 			}
 			else if ((flags & SpawnFlagDeployedOrGarrisoned) != 0u)
 			{
 				pFoot->QueueMission(Mission::Unload, false);
+			}
+			else if (IsHarvesterOnlyType(pType))
+			{
+				pFoot->QueueMission(Mission::Harvest, false);
 			}
 			else
 			{
@@ -1716,7 +1910,7 @@ namespace NeuralAIv2
 
 			for (auto const pTechno : TechnoClass::Array)
 			{
-				if (!pTechno || !pTechno->IsAlive || pTechno->InLimbo || pTechno->Owner != pHouse)
+				if (!pTechno || !pTechno->IsAlive || (pTechno->InLimbo && !pTechno->Transporter) || pTechno->Owner != pHouse)
 					continue;
 
 				auto const pType = pTechno->GetTechnoType();
@@ -2166,6 +2360,171 @@ namespace NeuralAIv2
 				}
 				break;
 
+			case 15: // S15: Multi-Field Ore & MCV Expansion
+				outCreditsA = 5500;
+				outCreditsB = 5500;
+				for (uint8_t s = 0; s < 2; ++s)
+				{
+					push(s, RoleBldConYard, 1, 0);
+					push(s, RoleBldPower, 2, 0);
+					push(s, RoleBldRefinery, 1, 0);
+					push(s, RoleBldBarracks, 1, 0);
+					push(s, RoleBldWarFactory, 1, 0);
+					push(s, static_cast<uint8_t>(V2RoleId::HarvesterMCV), 1, 0, SpawnFlagPreferMcv);
+					push(s, static_cast<uint8_t>(V2RoleId::HarvesterMCV), 2, 0);
+					push(s, static_cast<uint8_t>(V2RoleId::MBT), 3, 1);
+					push(s, static_cast<uint8_t>(V2RoleId::RaiderFast), 2, 1);
+				}
+				break;
+
+			case 16: // S16: Forward Outpost & Offensive Base-Crawling
+				outCreditsA = 5500;
+				outCreditsB = 5500;
+				for (uint8_t s = 0; s < 2; ++s)
+				{
+					push(s, RoleBldConYard, 1, 0);
+					push(s, RoleBldPower, 3, 0);
+					push(s, RoleBldRefinery, 2, 0);
+					push(s, RoleBldBarracks, 1, 0);
+					push(s, RoleBldWarFactory, 1, 0);
+
+					if (s == 0u)
+						push(0, static_cast<uint8_t>(V2RoleId::HarvesterMCV), 1, 1, SpawnFlagPreferMcv);
+					else
+						push(1, RoleBldDefenseAT, 2, 1);
+
+					push(s, static_cast<uint8_t>(V2RoleId::MBT), 5, 1);
+					push(s, static_cast<uint8_t>(V2RoleId::InfantryGarrison), 4, 1);
+				}
+				break;
+
+			case 17: // S17: Superweapon Race & Counter-Snipe
+				outCreditsA = 7000;
+				outCreditsB = 7000;
+				for (uint8_t s = 0; s < 2; ++s)
+				{
+					push(s, RoleBldConYard, 1, 0);
+					push(s, RoleBldPower, 6, 0);
+					push(s, RoleBldRefinery, 2, 0);
+					push(s, RoleBldBarracks, 1, 0);
+					push(s, RoleBldWarFactory, 1, 0);
+					push(s, RoleBldRadar, 1, 0);
+					push(s, RoleBldTechLab, 1, 0);
+					push(s, RoleBldSuperweapon, 1, 0);
+					push(s, static_cast<uint8_t>(V2RoleId::MBT), 5, 1);
+					push(s, static_cast<uint8_t>(V2RoleId::ArtillerySiege), 2, 1);
+					push(s, static_cast<uint8_t>(V2RoleId::AntiAir), 2, 0);
+				}
+				break;
+
+			case 18: // S18: Spy Infiltration & Spec-Ops Sabotage
+				outCreditsA = 4500;
+				outCreditsB = 4500;
+				for (uint8_t s = 0; s < 2; ++s)
+				{
+					push(s, RoleBldConYard, 1, 0);
+					push(s, RoleBldPower, 3, 0);
+					push(s, RoleBldRefinery, 2, 0);
+					push(s, RoleBldBarracks, 1, 0);
+					push(s, RoleBldWarFactory, 1, 0);
+					push(s, RoleBldRadar, 1, 0);
+					push(s, RoleBldTechLab, 1, 0);
+					push(s, static_cast<uint8_t>(V2RoleId::SpecOpsEngSpy), 2, 1, SpawnFlagPreferSpy);
+
+					if (s == 0u)
+					{
+						push(0, static_cast<uint8_t>(V2RoleId::SpecOpsEngSpy), 2, 1);
+						push(0, static_cast<uint8_t>(V2RoleId::TransportCarryall), 1, 1);
+					}
+					else
+					{
+						push(1, RoleBldDefenseAI, 2, 0);
+					}
+
+					push(s, static_cast<uint8_t>(V2RoleId::MBT), 4, 1);
+				}
+				break;
+
+			case 19: // S19: Air Strike & Backdoor Drop Offense
+				outCreditsA = 5000;
+				outCreditsB = 5000;
+				push(0, RoleBldConYard, 1, 0);
+				push(0, RoleBldPower, 3, 0);
+				push(0, RoleBldRefinery, 2, 0);
+				push(0, RoleBldBarracks, 1, 0);
+				push(0, RoleBldWarFactory, 1, 0);
+				push(0, RoleBldAirfield, 2, 0);
+				push(0, static_cast<uint8_t>(V2RoleId::AirStrike), 5, 0);
+				push(0, static_cast<uint8_t>(V2RoleId::TransportCarryall), 2, 0);
+				push(0, static_cast<uint8_t>(V2RoleId::MBT), 3, 1);
+				push(0, static_cast<uint8_t>(V2RoleId::InfantryGarrison), 4, 0);
+				push(1, RoleBldConYard, 1, 0);
+				push(1, RoleBldPower, 3, 0);
+				push(1, RoleBldRefinery, 2, 0);
+				push(1, RoleBldBarracks, 1, 0);
+				push(1, RoleBldWarFactory, 1, 0);
+				push(1, RoleBldDefenseAT, 2, 2);
+				push(1, RoleBldDefenseAA, 1, 0);
+				push(1, static_cast<uint8_t>(V2RoleId::MBT), 5, 2);
+				push(1, static_cast<uint8_t>(V2RoleId::AntiAir), 1, 0);
+				break;
+
+			case 20: // S20: Blackout & ConYard Emergency Recovery
+				outCreditsA = 4500;
+				outCreditsB = 4500;
+				push(0, RoleBldRefinery, 1, 0);
+				push(0, RoleBldBarracks, 1, 0);
+				push(0, RoleBldWarFactory, 1, 0);
+				push(0, static_cast<uint8_t>(V2RoleId::HarvesterMCV), 1, 0, SpawnFlagPreferMcv);
+				push(0, static_cast<uint8_t>(V2RoleId::HarvesterMCV), 1, 0);
+				push(0, static_cast<uint8_t>(V2RoleId::MBT), 4, 0);
+				push(0, static_cast<uint8_t>(V2RoleId::InfantryGarrison), 4, 0);
+				push(1, RoleBldConYard, 1, 0);
+				push(1, RoleBldPower, 2, 0);
+				push(1, RoleBldRefinery, 1, 0);
+				push(1, RoleBldWarFactory, 1, 0);
+				push(1, static_cast<uint8_t>(V2RoleId::RaiderFast), 4, 1, SpawnFlagInitialAttackMove);
+				push(1, static_cast<uint8_t>(V2RoleId::MBT), 3, 1, SpawnFlagInitialAttackMove);
+				break;
+
+			case 21: // S21: Tier-3 Heavy Combined-Arms Clash
+				outCreditsA = 8500;
+				outCreditsB = 8500;
+				for (uint8_t s = 0; s < 2; ++s)
+				{
+					push(s, RoleBldConYard, 1, 0);
+					push(s, RoleBldPower, 4, 0);
+					push(s, RoleBldRefinery, 2, 0);
+					push(s, RoleBldBarracks, 1, 0);
+					push(s, RoleBldWarFactory, 2, 0);
+					push(s, RoleBldRadar, 1, 0);
+					push(s, RoleBldTechLab, 1, 0);
+					push(s, RoleBldRepairDepot, 1, 0);
+					push(s, static_cast<uint8_t>(V2RoleId::MBT), 6, 1);
+					push(s, static_cast<uint8_t>(V2RoleId::ArtillerySiege), 3, 1);
+					push(s, static_cast<uint8_t>(V2RoleId::AntiAir), 3, 1);
+					push(s, static_cast<uint8_t>(V2RoleId::AirStrike), 2, 0);
+				}
+				break;
+
+			case 22: // S22: Multi-Island Archipelago Colonization
+				outCreditsA = 6500;
+				outCreditsB = 6500;
+				for (uint8_t s = 0; s < 2; ++s)
+				{
+					push(s, RoleBldConYard, 1, 0);
+					push(s, RoleBldPower, 3, 0);
+					push(s, RoleBldRefinery, 2, 0);
+					push(s, RoleBldBarracks, 1, 0);
+					push(s, RoleBldWarFactory, 1, 0);
+					push(s, RoleBldShipyard, 1, 5);
+					push(s, static_cast<uint8_t>(V2RoleId::HarvesterMCV), 1, 0, SpawnFlagPreferMcv);
+					push(s, static_cast<uint8_t>(V2RoleId::TransportCarryall), 2, 5);
+					push(s, static_cast<uint8_t>(V2RoleId::NavalSurface), 3, 5);
+					push(s, static_cast<uint8_t>(V2RoleId::MBT), 3, 0);
+				}
+				break;
+
 			default:
 				break;
 			}
@@ -2255,13 +2614,49 @@ namespace NeuralAIv2
 			AppendBuiltinScenarioEntries(ctrl.ScenarioId, entries, creditsA, creditsB);
 		}
 
-		SetHouseStartingCredits(pRoleA, creditsA, ctrl.ScenarioCreditsJitterPct, rng);
-		SetHouseStartingCredits(pRoleB, creditsB, ctrl.ScenarioCreditsJitterPct, rng);
-
 		const CellStruct homeA = GetHouseHomeCell(pRoleA);
 		const CellStruct homeB = GetHouseHomeCell(pRoleB);
+
+		if (homeA != CellStruct::Empty)
+		{
+			pRoleA->BaseSpawnCell = homeA;
+			pRoleA->BaseCenter = homeA;
+		}
+
+		if (homeB != CellStruct::Empty)
+		{
+			pRoleB->BaseSpawnCell = homeB;
+			pRoleB->BaseCenter = homeB;
+		}
+
 		const std::vector<bool> techTreeA = BuildFactionTechTree(pRoleA);
 		const std::vector<bool> techTreeB = BuildFactionTechTree(pRoleB);
+
+		// Remove all pre-existing Frame-0 starting units/buildings (e.g. MultiplayerGameMode_SpawnBaseUnit MCVs)
+		// owned by Role A or Role B so every drill starts strictly with its scripted recipe
+		{
+			std::vector<TechnoClass*> preExisting;
+
+			for (auto const pTechno : TechnoClass::Array)
+			{
+				if (pTechno && pTechno->IsAlive && (pTechno->Owner == pRoleA || pTechno->Owner == pRoleB))
+					preExisting.push_back(pTechno);
+			}
+
+			for (TechnoClass* pTechno : preExisting)
+			{
+				if (!pTechno || !pTechno->IsAlive)
+					continue;
+
+				if (!pTechno->InLimbo)
+					pTechno->Limbo();
+
+				pTechno->UnInit();
+			}
+		}
+
+		SetHouseStartingCredits(pRoleA, creditsA, ctrl.ScenarioCreditsJitterPct, rng);
+		SetHouseStartingCredits(pRoleB, creditsB, ctrl.ScenarioCreditsJitterPct, rng);
 
 		int spawnedCount = 0;
 
@@ -2293,14 +2688,31 @@ namespace NeuralAIv2
 		}
 
 		bool sideHasExplicitHarv[2] { false, false };
+		int sideMaxAir[2] { 0, 0 };
+		int spawnedMinerBuildings[2] { 0, 0 };
+		int spawnedAirDocks[2] { 0, 0 };
+		int spawnedAirportBound[2] { 0, 0 };
+		std::vector<FootClass*> spawnedTransports[2];
+		std::vector<FootClass*> pendingLoadPassengers[2];
 
 		for (const V2ScenarioSpawnEntry& entry : entries)
 		{
+			const int sr = (entry.SideSlot == 0u) ? 0 : 1;
+
 			if (entry.RoleId == static_cast<uint8_t>(V2RoleId::HarvesterMCV)
 				&& (entry.Flags & SpawnFlagPreferMcv) == 0u)
 			{
-				const int sr = (entry.SideSlot == 0u) ? 0 : 1;
 				sideHasExplicitHarv[sr] = true;
+			}
+
+			if (entry.RoleId == static_cast<uint8_t>(V2RoleId::AirStrike)
+				|| entry.RoleId == static_cast<uint8_t>(V2RoleId::AirInterceptor))
+			{
+				const int baseCnt = static_cast<int>(entry.Count);
+				const int jitterMax = (ctrl.ScenarioForceJitterPct > 0 && baseCnt >= 3)
+					? std::max(1, (baseCnt * std::min<int32_t>(ctrl.ScenarioForceJitterPct, 35)) / 100)
+					: 0;
+				sideMaxAir[sr] += baseCnt + jitterMax;
 			}
 		}
 
@@ -2311,7 +2723,7 @@ namespace NeuralAIv2
 			const std::vector<bool>& ownerTechTree = (sideRole == 0) ? techTreeA : techTreeB;
 			const CellStruct homeSelf = (sideRole == 0) ? homeA : homeB;
 			const CellStruct homeEnemy = (sideRole == 0) ? homeB : homeA;
-			CellStruct anchor = ResolveAnchorZoneCell(entry.AnchorZone, sideRole, homeSelf, homeEnemy);
+			CellStruct anchor = ResolveAnchorZoneCell(entry.AnchorZone, sideRole, homeSelf, homeEnemy, pOwner);
 			anchor.X = static_cast<short>(anchor.X + entry.OffsetX);
 			anchor.Y = static_cast<short>(anchor.Y + entry.OffsetY);
 
@@ -2340,6 +2752,12 @@ namespace NeuralAIv2
 				if (!pBldType)
 					continue;
 
+				if (entry.RoleId == RoleBldAirfield && pBldType->NumberOfDocks > 0 && sideMaxAir[sideRole] > 0)
+				{
+					const int docks = pBldType->NumberOfDocks;
+					spawnTimes = std::max(spawnTimes, (sideMaxAir[sideRole] + docks - 1) / docks);
+				}
+
 				const int homeZone = MapClass::Instance.GetMovementZoneType(homeSelf, MovementZone::Normal, false);
 
 				for (int i = 0; i < spawnTimes; ++i)
@@ -2347,6 +2765,12 @@ namespace NeuralAIv2
 					if (BuildingClass* const pSpawnedBld = SpawnBuildingAt(pOwner, pBldType, anchor, entry.VetLevel, entry.HealthPct))
 					{
 						spawnedCount++;
+
+						if (IsSlaveMinerBuildingType(pBldType))
+							spawnedMinerBuildings[sideRole]++;
+
+						if ((pBldType->Factory == AbstractType::AircraftType || pBldType->Helipad) && pBldType->NumberOfDocks > 0)
+							spawnedAirDocks[sideRole] += pBldType->NumberOfDocks;
 
 						// Unlimbo() under ScenarioInit skips Refinery FreeUnit spawning; materialize each refinery's
 						// native harvester when the scenario has no explicit Harvester entry for this side.
@@ -2384,6 +2808,41 @@ namespace NeuralAIv2
 				if (!pUnitType)
 					continue;
 
+				if (preferHarvOnly && spawnedMinerBuildings[sideRole] > 0)
+				{
+					const int deduct = std::min(count, spawnedMinerBuildings[sideRole]);
+					count -= deduct;
+					spawnedMinerBuildings[sideRole] -= deduct;
+
+					if (count <= 0)
+						continue;
+				}
+
+				if (pUnitType->WhatAmI() == AbstractType::AircraftType
+					&& static_cast<const AircraftTypeClass*>(pUnitType)->AirportBound)
+				{
+					const int neededDocks = spawnedAirportBound[sideRole] + count;
+
+					if (spawnedAirDocks[sideRole] < neededDocks)
+					{
+						if (BuildingTypeClass* pPadType = ResolveBuildingForRole(pOwner, RoleBldAirfield, ownerTechTree))
+						{
+							const int docksPerPad = std::max(1, pPadType->NumberOfDocks);
+							const int missingDocks = neededDocks - spawnedAirDocks[sideRole];
+							const int padCount = (missingDocks + docksPerPad - 1) / docksPerPad;
+
+							for (int pi = 0; pi < padCount; ++pi)
+							{
+								if (SpawnBuildingAt(pOwner, pPadType, homeSelf, 0u, 100u))
+								{
+									spawnedCount++;
+									spawnedAirDocks[sideRole] += docksPerPad;
+								}
+							}
+						}
+					}
+				}
+
 				const int homeZone = MapClass::Instance.GetMovementZoneType(homeSelf, MovementZone::Normal, false);
 				const int reqGroundZone = (entry.AnchorZone <= 4u && homeZone > 1) ? homeZone : -1;
 
@@ -2402,9 +2861,75 @@ namespace NeuralAIv2
 					{
 						spawnedCount++;
 
+						if (pUnitType->WhatAmI() == AbstractType::AircraftType
+							&& static_cast<const AircraftTypeClass*>(pUnitType)->AirportBound)
+						{
+							spawnedAirportBound[sideRole]++;
+						}
+
+						if (pUnitType->Passengers > 0)
+							spawnedTransports[sideRole].push_back(pFoot);
+
+						if ((entry.Flags & SpawnFlagLoadedInTransport) != 0u && pFoot->WhatAmI() != AbstractType::Aircraft)
+							pendingLoadPassengers[sideRole].push_back(pFoot);
+
 						if (ctrl.ScenarioId == 1u && sideRole == 1 && (entry.Flags & SpawnFlagInitialAttackMove) != 0u)
 							ScenarioState.InitialRushUids.push_back(pFoot->UniqueID);
+
+						if (ctrl.ScenarioId == 9u && sideRole == 1)
+							ScenarioState.InitialStealthUids.push_back(pFoot->UniqueID);
 					}
+				}
+			}
+		}
+
+		// Load SpawnFlagLoadedInTransport passengers aboard spawned side transports when capacity permits
+		for (int sr = 0; sr < 2; ++sr)
+		{
+			for (FootClass* pPassenger : pendingLoadPassengers[sr])
+			{
+				if (!pPassenger || !pPassenger->IsAlive || pPassenger->InLimbo || pPassenger->Transporter)
+					continue;
+
+				auto const pPassType = pPassenger->GetTechnoType();
+
+				if (!pPassType)
+					continue;
+
+				const int passSize = std::max(1, static_cast<int>(pPassType->Size));
+
+				for (FootClass* pTrans : spawnedTransports[sr])
+				{
+					if (!pTrans || pTrans == pPassenger || !pTrans->IsAlive || pTrans->InLimbo)
+						continue;
+
+					auto const pTransType = pTrans->GetTechnoType();
+
+					if (!pTransType || pTransType->Passengers <= 0)
+						continue;
+
+					if (pTransType->SizeLimit > 0 && passSize > pTransType->SizeLimit)
+						continue;
+
+					if (pTrans->Passengers.GetTotalSize() + passSize > pTransType->Passengers)
+						continue;
+
+					pPassenger->SetTarget(nullptr);
+					pPassenger->SetArchiveTarget(nullptr);
+					pPassenger->Limbo();
+					pPassenger->OnBridge = false;
+					pPassenger->NextObject = nullptr;
+					pPassenger->SetDestination(nullptr, true);
+					pPassenger->QueueUpToEnter = nullptr;
+					pPassenger->FrozenStill = true;
+					pPassenger->SetSpeedPercentage(0.0);
+					pPassenger->Transporter = pTrans;
+					pTrans->AddPassenger(pPassenger);
+
+					if (pTransType->OpenTopped)
+						pTrans->EnteredOpenTopped(pPassenger);
+
+					break;
 				}
 			}
 		}
@@ -2412,7 +2937,7 @@ namespace NeuralAIv2
 		// Snapshot initial counts for objective progress and early-win checks
 		for (auto const pTechno : TechnoClass::Array)
 		{
-			if (!pTechno || !pTechno->IsAlive || pTechno->InLimbo || pTechno->Owner != pRoleB)
+			if (!pTechno || !pTechno->IsAlive || (pTechno->InLimbo && !pTechno->Transporter) || pTechno->Owner != pRoleB)
 				continue;
 
 			auto const pType = pTechno->GetTechnoType();
@@ -2525,6 +3050,12 @@ namespace NeuralAIv2
 		{
 			if (isRoleB && IsScenarioAirType(pVictim->WhatAmI(), pType))
 				ScenarioState.RoleBAirDestroyed++;
+
+			if (isRoleB && (pType->Cloakable || (pVictim->WhatAmI() == AbstractType::Infantry
+				&& static_cast<const InfantryTypeClass*>(pType)->Infiltrate)))
+			{
+				ScenarioState.RoleBStealthDestroyed++;
+			}
 
 			if (IsHarvesterOnlyType(pType))
 			{
@@ -2846,7 +3377,6 @@ namespace NeuralAIv2
 		{
 			int techA = 0;
 			int techB = 0;
-			int totalTech = 0;
 
 			for (auto const pBld : BuildingClass::Array)
 			{
@@ -2854,14 +3384,13 @@ namespace NeuralAIv2
 					continue;
 
 				const bool isTechBld = (pBld->Type->ProduceCashAmount > 0
+					|| pBld->Type->ProduceCashStartup > 0
 					|| pBld->Type->Hospital
 					|| pBld->Type->Armory
 					|| (pBld->Type->TechLevel < 0 && !pBld->Type->CanBeOccupied && !pBld->Type->ConstructionYard));
 
 				if (!isTechBld)
 					continue;
-
-				totalTech++;
 
 				if (pBld->Owner == pRoleA)
 					techA++;
@@ -2886,23 +3415,13 @@ namespace NeuralAIv2
 					ScenarioState.TechHoldFramesB = std::max(0, ScenarioState.TechHoldFramesB - 10);
 			}
 
-			if (totalTech > 0)
-			{
-				const int32_t holdA = std::clamp<int32_t>((ScenarioState.TechHoldFramesA * 65536) / 1200, 0, 65536);
-				const int32_t holdB = std::clamp<int32_t>((ScenarioState.TechHoldFramesB * 65536) / 1200, 0, 65536);
-				const int32_t ownA = std::clamp<int32_t>((techA * 65536) / totalTech, 0, 65536);
-				const int32_t ownB = std::clamp<int32_t>((techB * 65536) / totalTech, 0, 65536);
-				objA = std::clamp<int32_t>((holdA * 6 + ownA * 4) / 10, 0, 65536);
-				objB = std::clamp<int32_t>((holdB * 6 + ownB * 4) / 10, 0, 65536);
-			}
-			else
-			{
-				const int32_t nwA = ComputeHouseNetWorthInt(pRoleA);
-				const int32_t nwB = ComputeHouseNetWorthInt(pRoleB);
-				const int64_t sum = std::max<int64_t>(1LL, static_cast<int64_t>(nwA) + static_cast<int64_t>(nwB));
-				objA = std::clamp<int32_t>(static_cast<int32_t>((static_cast<int64_t>(nwA) * 65536LL) / sum), 0, 65536);
-				objB = 65536 - objA;
-			}
+			// Strictly zero-sum around 32768 without branching on totalTech == 0 so destroying neutral
+			// tech buildings never produces an instant +32768 reward spike
+			const int32_t techDeltaQ16 = (techA - techB) * 10000;
+			const int32_t holdDeltaQ16 = static_cast<int32_t>(
+				((static_cast<int64_t>(ScenarioState.TechHoldFramesA) - ScenarioState.TechHoldFramesB) * 12768LL) / 1200LL);
+			objA = std::clamp<int32_t>(32768 + techDeltaQ16 + holdDeltaQ16, 0, 65536);
+			objB = 65536 - objA;
 
 			if (earlyWinAllowed && ScenarioState.TechHoldFramesA >= 1200)
 			{
@@ -2959,6 +3478,112 @@ namespace NeuralAIv2
 				objB = 0;
 			}
 			else if (earlyWinAllowed && frame >= 450 && pRoleA->NumShipyards == 0 && CountHouseRefineries(pRoleA) == 0)
+			{
+				earlyWinnerIdx = idxB;
+				objA = 0;
+				objB = 65536;
+			}
+
+			break;
+		}
+
+		case 9: // Stealth & Detector Counter
+		{
+			int aliveStealth = 0;
+			int aliveStealthWave = 0;
+			int detectorsA = 0;
+
+			for (auto const pTechno : TechnoClass::Array)
+			{
+				if (!pTechno || !pTechno->IsAlive || (pTechno->InLimbo && !pTechno->Transporter))
+					continue;
+
+				auto const pType = pTechno->GetTechnoType();
+
+				if (!pType)
+					continue;
+
+				if (pTechno->Owner == pRoleB)
+				{
+					if (pType->Cloakable || (pTechno->WhatAmI() == AbstractType::Infantry
+						&& static_cast<const InfantryTypeClass*>(pType)->Infiltrate))
+					{
+						aliveStealth++;
+					}
+
+					if (std::find(ScenarioState.InitialStealthUids.begin(), ScenarioState.InitialStealthUids.end(),
+						pTechno->UniqueID) != ScenarioState.InitialStealthUids.end())
+					{
+						aliveStealthWave++;
+					}
+				}
+				else if (pTechno->Owner == pRoleA)
+				{
+					const bool isDetectorBld = pTechno->WhatAmI() == AbstractType::Building
+						&& (static_cast<const BuildingTypeClass*>(pType)->SensorArray
+							|| pType->Sensors || pType->DetectDisguise);
+					const bool isDetectorUnit = pTechno->WhatAmI() != AbstractType::Building
+						&& (pType->Sensors || pType->DetectDisguise
+							|| (pTechno->WhatAmI() == AbstractType::Infantry
+								&& static_cast<const InfantryTypeClass*>(pType)->Doggie));
+
+					if (isDetectorBld || isDetectorUnit)
+						detectorsA++;
+				}
+			}
+
+			const int32_t nwA = ComputeHouseNetWorthInt(pRoleA);
+			const int32_t nwB = ComputeHouseNetWorthInt(pRoleB);
+			const int64_t nwSum = std::max<int64_t>(1LL, static_cast<int64_t>(nwA) + static_cast<int64_t>(nwB));
+			const int32_t nwShareA = std::clamp<int32_t>(
+				static_cast<int32_t>((static_cast<int64_t>(nwA) * 65536LL) / nwSum), 0, 65536);
+
+			const bool hasTrueStealth = ScenarioState.InitialRoleBStealth > 0;
+			const int initTarget = hasTrueStealth
+				? ScenarioState.InitialRoleBStealth
+				: std::max(1, static_cast<int>(ScenarioState.InitialStealthUids.size()));
+			const int killedTarget = hasTrueStealth
+				? std::max(ScenarioState.RoleBStealthDestroyed, std::max(0, initTarget - aliveStealth))
+				: std::max(0, initTarget - aliveStealthWave);
+			const int32_t killQ16 = std::clamp<int32_t>(
+				static_cast<int32_t>((static_cast<int64_t>(killedTarget) * 65536LL) / std::max(1, initTarget)), 0, 65536);
+			const int32_t detQ16 = std::clamp<int32_t>(detectorsA * 21845, 0, 65536);
+
+			objA = std::clamp<int32_t>((killQ16 * 55 + detQ16 * 20 + nwShareA * 25) / 100, 0, 65536);
+			objB = 65536 - objA;
+
+			if (earlyWinAllowed && frame >= 600 && killedTarget >= initTarget && detectorsA >= 1
+				&& pRoleA->NumConYards > 0 && CountHouseRefineries(pRoleA) > 0)
+			{
+				earlyWinnerIdx = idxA;
+				objA = 65536;
+				objB = 0;
+			}
+			else if (earlyWinAllowed && frame >= 600 && pRoleA->NumConYards == 0 && pRoleA->NumWarFactories == 0)
+			{
+				earlyWinnerIdx = idxB;
+				objA = 0;
+				objB = 65536;
+			}
+
+			break;
+		}
+
+		case 11: // Multi-Front Pincer
+		{
+			const int32_t nwA = ComputeHouseNetWorthInt(pRoleA);
+			const int32_t nwB = ComputeHouseNetWorthInt(pRoleB);
+			const int64_t sum = std::max<int64_t>(1LL, static_cast<int64_t>(nwA) + static_cast<int64_t>(nwB));
+			objA = std::clamp<int32_t>(static_cast<int32_t>((static_cast<int64_t>(nwA) * 65536LL) / sum), 0, 65536);
+			objB = 65536 - objA;
+
+			if (earlyWinAllowed && frame >= 450 && pRoleB->NumConYards == 0 && pRoleB->NumWarFactories == 0)
+			{
+				earlyWinnerIdx = idxA;
+				objA = 65536;
+				objB = 0;
+			}
+			else if (earlyWinAllowed && frame >= 450 && pRoleA->NumConYards == 0 && pRoleA->NumWarFactories == 0)
 			{
 				earlyWinnerIdx = idxB;
 				objA = 0;
@@ -3360,11 +3985,21 @@ namespace NeuralAIv2
 			objA = std::clamp<int32_t>(static_cast<int32_t>((static_cast<int64_t>(nwA) * 65536LL) / sum), 0, 65536);
 			objB = 65536 - objA;
 
-			if (earlyWinAllowed && frame >= 450 && (ScenarioState.ScenarioId == 2u || ScenarioState.ScenarioId == 11u)
+			if (earlyWinAllowed && frame >= 450 && ScenarioState.ScenarioId != 13u
 				&& pRoleB->NumConYards == 0 && pRoleB->NumWarFactories == 0)
 			{
 				earlyWinnerIdx = idxA;
+				objA = 65536;
+				objB = 0;
 			}
+			else if (earlyWinAllowed && frame >= 450 && ScenarioState.ScenarioId != 13u
+				&& pRoleA->NumConYards == 0 && pRoleA->NumWarFactories == 0)
+			{
+				earlyWinnerIdx = idxB;
+				objA = 0;
+				objB = 65536;
+			}
+
 			break;
 		}
 		}

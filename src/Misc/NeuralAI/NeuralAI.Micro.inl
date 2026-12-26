@@ -6548,6 +6548,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// while aboard, so deploy them onto solid ground as soon as the APC reaches ground combat range
 		// (<= 9 cells of a ground enemy/defense) or takes fire away from base, then keep fighting.
 		if (pUnit->Passengers.NumPassengers > 0 && IsGroundCombatAPCType(pType) && !pUnit->OnBridge
+			&& (!useV2 || NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pUnit))
 			&& !IsPlanMember(pHouse, pUnit->UniqueID) && !GetMacroState(pHouse).PassengerFillHolds.contains(pUnit->UniqueID))
 		{
 			if (auto const pUC = pUnit->GetCell(); pUC && pUC->LandType != LandType::Water && pUnit->CurrentMission != Mission::Unload)
@@ -6590,7 +6591,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 					});
 				}
 
-				if (groundContactNear)
+				if (groundContactNear && MayOrderUnit(pUnit, uc, __FILE__, __LINE__))
 				{
 					GetMacroState(pHouse).PassengerFillDone[pUnit->UniqueID] = Unsorted::CurrentFrame;
 					pUnit->QueueMission(Mission::Unload, true);
@@ -10931,7 +10932,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				pEscorted = pOwnI;
 			}
 
-			if (pEscorted && escortDist > 4 * Unsorted::LeptonsPerCell && pInf->Destination != pEscorted)
+			if (pEscorted && escortDist > 4 * Unsorted::LeptonsPerCell && pInf->Destination != pEscorted
+				&& MayOrderUnit(pInf, pEscorted->GetMapCoords(), __FILE__, __LINE__))
 			{
 				pInf->ClearMegaMissionData();
 				pInf->SetTarget(nullptr);
@@ -20685,7 +20687,10 @@ v2AfterWavesAndTransports:
 		// says the pickup was dropped. A vehicle that moved off its cell before the landing makes the engine
 		// ask again, and it turns down a vehicle tethered to the carryall: a pickup the engine had taken is
 		// sent again (CarryallPickupRetries) while the vehicle stands still.
-		if (pAir->Type->Carryall)
+		if (useV2 && pAir->Type->Carryall)
+			continue;
+
+		if (!useV2 && pAir->Type->Carryall)
 		{
 			if (auto const itJob = AirliftJobs.find(pAir->UniqueID); itJob != AirliftJobs.end())
 			{
@@ -20883,7 +20888,7 @@ v2AfterWavesAndTransports:
 			airLastCarryCargo.clear();
 		}
 
-		if (pAir->Type->Carryall && pAir->Passengers.NumPassengers > 0)
+		if (!useV2 && pAir->Type->Carryall && pAir->Passengers.NumPassengers > 0)
 		{
 			FootClass* pCarriedFoot = pAir->Passengers.GetFirstPassenger();
 
@@ -21141,7 +21146,7 @@ v2AfterWavesAndTransports:
 		}
 
 		// Empty carryall still flying the safe detour toward its pickup.
-		if (pAir->Type->Carryall && pAir->Passengers.NumPassengers == 0)
+		if (!useV2 && pAir->Type->Carryall && pAir->Passengers.NumPassengers == 0)
 		{
 			auto& airCleanMacro = GetMacroState(pHouse);
 
@@ -21193,7 +21198,7 @@ v2AfterWavesAndTransports:
 		// engine gives the ride (CarryallRideAccepted), that no other carryall of ours goes for, and whose
 		// pickup did not go wrong lately (IsAirliftRefused), so a vehicle the engine turns down is not sent
 		// for again at every tick.
-		if (pAir->Type->Carryall && isAirIdle && pAir->Passengers.NumPassengers == 0
+		if (!useV2 && pAir->Type->Carryall && isAirIdle && pAir->Passengers.NumPassengers == 0
 			&& (IsAITickWindow(90, carryallWindow)))
 		{
 			const bool islandLiftsPaused = Unsorted::CurrentFrame - GetMacroState(pHouse).LastAirDropAbortFrame < 1800;

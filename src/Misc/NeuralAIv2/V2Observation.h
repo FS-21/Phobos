@@ -24,6 +24,7 @@ namespace NeuralAIv2
 		uint8_t RepeatCount { 0u };
 		uint8_t LifecycleFlags { 0u };
 		int16_t TypeIndex { -1 };
+		CellStruct TargetCell { CellStruct::Empty };
 		int32_t MoneyAtPick { 0 };
 		int32_t KillsValue { 0 };
 		int16_t CompactTraits[16] {};
@@ -67,6 +68,7 @@ namespace NeuralAIv2
 	// Records a production or tactical pick into the house's 8-slot cross-queue history buffer
 	void NoteHistoryPick(const HouseClass* pHouse, uint8_t queueOrAction, const TechnoTypeClass* pType,
 		int16_t typeIndex, bool isWaitSave, uint8_t targetNodeIdx = INVALID_NODE) noexcept;
+	void RemapObservationHistoryNodes(const HouseClass* pHouse, const V2SpatialGraph& graph) noexcept;
 
 	// Tracks income rate and placement failures fed from lifecycle/production hooks
 	void NoteObservationIncome(const HouseClass* pHouse, int32_t money) noexcept;

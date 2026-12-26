@@ -284,6 +284,9 @@ namespace NeuralAIv2
 		if (loadedBrainFnv1a64 == 0ULL)
 			return;
 
+		if (SessionClass::Instance.GameMode != GameMode::Skirmish)
+			return;
+
 		const bool testHeadlessBpk = headlessMode && ReadEnvBool("PHOBOS_V2_TEST_BACKPACK");
 
 		if (headlessMode && !testHeadlessBpk)
@@ -297,15 +300,15 @@ namespace NeuralAIv2
 		else if (LoadBackpackFromDisk(BackpackMirrorPath, loadedBrainFnv1a64, rulesSignature, *pFile))
 			loadedPath = BackpackMirrorPath;
 
-		const bool isSkirmish = (!headlessMode && SessionClass::Instance.GameMode == GameMode::Skirmish);
+		const bool learnSkirmish = !headlessMode;
 
 		if (loadedPath)
 		{
 			BpkState.Data = std::move(pFile);
 			BpkState.Active = true;
-			BpkState.LearningEnabled = isSkirmish;
+			BpkState.LearningEnabled = learnSkirmish;
 
-			if (isSkirmish)
+			if (learnSkirmish)
 				BpkState.Picks = std::make_unique<std::array<HouseBackpackPicks, MAX_HOUSES>>();
 
 			if (testHeadlessBpk)
@@ -321,20 +324,19 @@ namespace NeuralAIv2
 			}
 			else
 			{
-				Debug::Log("[NeuralAIv2] Backpack loaded: matches=%u W/L/D=%u/%u/%u baseFnv=%016llX bpkFnv=%016llX (%s)\n",
+				Debug::Log("[NeuralAIv2] Backpack loaded: matches=%u W/L/D=%u/%u/%u baseFnv=%016llX bpkFnv=%016llX (Skirmish learn)\n",
 					BpkState.Data->MatchesCount,
 					BpkState.Data->WinsCount,
 					BpkState.Data->LossesCount,
 					BpkState.Data->DrawsCount,
 					static_cast<unsigned long long>(BpkState.Data->BaseBrainFnv1a64),
-					static_cast<unsigned long long>(BpkState.Data->BackpackFnv1a64),
-					isSkirmish ? "Skirmish learn" : "Multiplayer read-only");
+					static_cast<unsigned long long>(BpkState.Data->BackpackFnv1a64));
 			}
 
 			return;
 		}
 
-		if (isSkirmish)
+		if (learnSkirmish)
 		{
 			InitZeroBackpack(*pFile, loadedBrainFnv1a64, loadedBrainGen, rulesSignature);
 			BpkState.Data = std::move(pFile);

@@ -1,5 +1,6 @@
 #include "V2SpatialGraph.h"
 #include "V2ForceSummary.h"
+#include "V2Observation.h"
 #include "../NeuralAI/NeuralAI.h"
 
 #include <AircraftClass.h>
@@ -101,9 +102,20 @@ namespace NeuralAIv2
 		{
 			CellStruct Center { CellStruct::Empty };
 			CellStruct HutCell { CellStruct::Empty };
+			CellStruct OtherHutCell { CellStruct::Empty };
 			CellStruct BankA { CellStruct::Empty };
 			CellStruct BankB { CellStruct::Empty };
 			bool Low { false };
+			bool ChartedFromDeck { false };
+		};
+
+		struct V2SeenEnemyBuilding
+		{
+			const BuildingTypeClass* Type { nullptr };
+			CellStruct LastCell { CellStruct::Empty };
+			int8_t OwnerIndex { -1 };
+			uint8_t OnBridge { 0u };
+			int32_t LastSeenFrame { -1 };
 		};
 
 		struct V2EnemySighting
@@ -136,7 +148,7 @@ namespace NeuralAIv2
 		struct V2HouseMemory
 		{
 			int32_t MatchSerial { -1 };
-			std::unordered_set<DWORD> SeenEnemyBuildings;
+			std::map<DWORD, V2SeenEnemyBuilding> SeenEnemyBuildings;
 			std::unordered_map<DWORD, V2EnemySighting> EnemySightings;
 			std::map<int32_t, V2RouteBucket> RouteBuckets;
 			std::map<int32_t, V2PathDeadEntry> PathDead;
@@ -686,9 +698,23 @@ namespace NeuralAIv2
 			}
 		}
 
-		int32_t GetFogFairOreValue(const V2OreBlock& block) noexcept
+		bool IsOreBlockExploredByV2(const HouseClass* pHouse, const V2OreBlock& block) noexcept
 		{
-			return block.LastSeenFrame >= 0 ? block.LastSeenOreVal : block.InitialOreVal;
+			if (block.LastSeenFrame >= 0)
+				return true;
+
+			return IsCellExploredByV2(pHouse, block.AnchorCell);
+		}
+
+		int32_t GetFogFairOreValue(const HouseClass* pHouse, const V2OreBlock& block) noexcept
+		{
+			if (block.LastSeenFrame >= 0)
+				return block.LastSeenOreVal;
+
+			if (IsCellExploredByV2(pHouse, block.AnchorCell))
+				return block.InitialOreVal;
+
+			return 0;
 		}
 
 		bool IsLowBridgeOverlayV2(int32_t ovl) noexcept
@@ -696,80 +722,662 @@ namespace NeuralAIv2
 			return (ovl >= 74 && ovl <= 101) || (ovl >= 205 && ovl <= 232);
 		}
 
-		void EnsureBridgeCatalog() noexcept
+		int32_t BridgeCellKeyV2(CellStruct c) noexcept
 		{
-			if (BridgeCatalogSerial == SpatialMatchSerial)
-				return;
+			return (static_cast<int32_t>(c.Y) << 9) + static_cast<int32_t>(c.X);
+		}
 
-			BridgeCatalogSerial = SpatialMatchSerial;
-			BridgeCatalog.clear();
+		int32_t GetBridgeDeckKindV2(const CellClass* pCell) noexcept
+		{
+			if (!pCell)
+				return 0;
 
-			for (const auto* pBld : BuildingClass::Array)
+			if (IsLowBridgeOverlayV2(pCell->OverlayTypeIndex))
+				return 1;
+
+			if (pCell->ContainsBridgeEx())
+				return 2;
+
+			return 0;
+		}
+
+		bool IsPassableLandBankCellV2(CellStruct c, const std::unordered_set<int32_t>* pDeckSet = nullptr) noexcept
+		{
+			if (!MapClass::Instance.CoordinatesLegal(c))
+				return false;
+
+			if (pDeckSet && pDeckSet->contains(BridgeCellKeyV2(c)))
+				return false;
+
+			const auto* pCell = MapClass::Instance.TryGetCellAt(c);
+
+			if (!pCell || pCell->LandType == LandType::Water || GetBridgeDeckKindV2(pCell) != 0)
+				return false;
+
+			return MapClass::Instance.GetMovementZoneType(c, MovementZone::Normal, false) > 1;
+		}
+
+		CellStruct ResolveNearestLandBankV2(
+			CellStruct origin,
+			CellStruct awayFrom,
+			const std::unordered_set<int32_t>* pDeckSet,
+			int32_t maxRadius = 6) noexcept
+		{
+			if (origin == CellStruct::Empty)
+				return CellStruct::Empty;
+
+			if (IsPassableLandBankCellV2(origin, pDeckSet))
+				return origin;
+
+			CellStruct best = CellStruct::Empty;
+			int32_t bestScore = INT32_MIN;
+
+			for (int32_t r = 1; r <= maxRadius; ++r)
 			{
-				if (!pBld || !pBld->Type || !pBld->Type->BridgeRepairHut)
-					continue;
-
-				const CellStruct hut = pBld->GetMapCoords();
-				bool merged = false;
-
-				for (const auto& existing : BridgeCatalog)
+				for (int32_t dy = -r; dy <= r; ++dy)
 				{
-					if (DistSqCells(existing.HutCell, hut) <= 196)
+					for (int32_t dx = -r; dx <= r; ++dx)
 					{
-						merged = true;
-						break;
-					}
-				}
-
-				if (merged)
-					continue;
-
-				CellStruct center = hut;
-				CellStruct bankA = hut;
-				CellStruct bankB = hut;
-				bool isLow = false;
-				int32_t deckSumX = 0;
-				int32_t deckSumY = 0;
-				int32_t deckCount = 0;
-				int32_t bestSpanDist = -1;
-
-				for (int32_t dy = -12; dy <= 12; ++dy)
-				{
-					for (int32_t dx = -12; dx <= 12; ++dx)
-					{
-						const CellStruct c { static_cast<short>(hut.X + dx), static_cast<short>(hut.Y + dy) };
-						const auto* pCell = MapClass::Instance.TryGetCellAt(c);
-
-						if (!pCell)
+						if (std::abs(dx) != r && std::abs(dy) != r)
 							continue;
 
-						const bool lowHere = IsLowBridgeOverlayV2(pCell->OverlayTypeIndex);
-						const bool highHere = pCell->ContainsBridgeEx();
+						const CellStruct c {
+							static_cast<short>(origin.X + dx),
+							static_cast<short>(origin.Y + dy)
+						};
 
-						if (!lowHere && !highHere)
+						if (!IsPassableLandBankCellV2(c, pDeckSet))
 							continue;
 
-						if (lowHere)
-							isLow = true;
+						int32_t score = -(dx * dx + dy * dy) * 16;
 
-						deckSumX += c.X;
-						deckSumY += c.Y;
-						deckCount++;
+						if (awayFrom != CellStruct::Empty)
+							score += std::min<int32_t>(4096, DistSqCells(c, awayFrom));
 
-						const int32_t d2 = dx * dx + dy * dy;
-
-						if (d2 > bestSpanDist)
+						if (score > bestScore)
 						{
-							bestSpanDist = d2;
-							bankB = c;
+							bestScore = score;
+							best = c;
 						}
 					}
 				}
 
-				if (deckCount > 0)
-					center = CellStruct { static_cast<short>(deckSumX / deckCount), static_cast<short>(deckSumY / deckCount) };
+				if (best != CellStruct::Empty)
+					return best;
+			}
 
-				BridgeCatalog.push_back({ center, hut, bankA, bankB, isLow });
+			return best;
+		}
+
+		CellStruct PickRepresentativeBankCellV2(const std::vector<CellStruct>& cells) noexcept
+		{
+			if (cells.empty())
+				return CellStruct::Empty;
+
+			int64_t sumX = 0;
+			int64_t sumY = 0;
+
+			for (const auto& c : cells)
+			{
+				sumX += c.X;
+				sumY += c.Y;
+			}
+
+			const CellStruct avg {
+				static_cast<short>(sumX / static_cast<int64_t>(cells.size())),
+				static_cast<short>(sumY / static_cast<int64_t>(cells.size()))
+			};
+
+			CellStruct best = cells[0];
+			int32_t bestD2 = DistSqCells(best, avg);
+
+			for (size_t i = 1u; i < cells.size(); ++i)
+			{
+				const int32_t d2 = DistSqCells(cells[i], avg);
+
+				if (d2 < bestD2)
+				{
+					bestD2 = d2;
+					best = cells[i];
+				}
+			}
+
+			return best;
+		}
+
+		bool TryChartDeckSpanFromHutV2(
+			CellStruct hut,
+			const std::vector<CellStruct>& allHuts,
+			std::vector<uint8_t>* pUsedHuts,
+			std::unordered_set<int32_t>* pClaimedDeck,
+			V2BridgeCatalogEntry& ioEntry,
+			bool& outDuplicate) noexcept
+		{
+			outDuplicate = false;
+			CellStruct anchor = CellStruct::Empty;
+			int32_t anchorKind = 0;
+			int32_t bestDistSq = INT32_MAX;
+
+			for (int32_t dy = -4; dy <= 4; ++dy)
+			{
+				for (int32_t dx = -4; dx <= 4; ++dx)
+				{
+					const CellStruct c { static_cast<short>(hut.X + dx), static_cast<short>(hut.Y + dy) };
+					const int32_t kind = GetBridgeDeckKindV2(MapClass::Instance.TryGetCellAt(c));
+					const int32_t d2 = dx * dx + dy * dy;
+
+					if (kind != 0 && d2 < bestDistSq)
+					{
+						bestDistSq = d2;
+						anchor = c;
+						anchorKind = kind;
+					}
+				}
+			}
+
+			if (anchorKind == 0)
+				return false;
+
+			if (pClaimedDeck && pClaimedDeck->contains(BridgeCellKeyV2(anchor)))
+			{
+				outDuplicate = true;
+				return true;
+			}
+
+			std::vector<CellStruct> deck;
+			deck.reserve(64u);
+			std::unordered_set<int32_t> localDeck;
+			localDeck.insert(BridgeCellKeyV2(anchor));
+			deck.push_back(anchor);
+			bool anyLow = (anchorKind == 1);
+
+			static constexpr int32_t StepX[4] = { 1, -1, 0, 0 };
+			static constexpr int32_t StepY[4] = { 0, 0, 1, -1 };
+
+			for (size_t i = 0u; i < deck.size() && deck.size() < 160u; ++i)
+			{
+				const CellStruct cur = deck[i];
+
+				for (int32_t dir = 0; dir < 4; ++dir)
+				{
+					const CellStruct next {
+						static_cast<short>(cur.X + StepX[dir]),
+						static_cast<short>(cur.Y + StepY[dir])
+					};
+					const int32_t nk = BridgeCellKeyV2(next);
+
+					if (localDeck.contains(nk))
+						continue;
+
+					const int32_t nextKind = GetBridgeDeckKindV2(MapClass::Instance.TryGetCellAt(next));
+
+					if (nextKind == anchorKind)
+					{
+						localDeck.insert(nk);
+						deck.push_back(next);
+
+						if (nextKind == 1)
+							anyLow = true;
+					}
+				}
+			}
+
+			if (pClaimedDeck)
+			{
+				for (const auto& dc : deck)
+					pClaimedDeck->insert(BridgeCellKeyV2(dc));
+			}
+
+			CellStruct otherHut = ioEntry.OtherHutCell;
+
+			for (size_t hi = 0u; hi < allHuts.size(); ++hi)
+			{
+				if (allHuts[hi] == hut)
+					continue;
+
+				for (const auto& dc : deck)
+				{
+					if (ChebDistCells(allHuts[hi], dc) <= 4)
+					{
+						if (pUsedHuts && hi < pUsedHuts->size())
+							(*pUsedHuts)[hi] = 1u;
+
+						if (otherHut == CellStruct::Empty)
+							otherHut = allHuts[hi];
+
+						break;
+					}
+				}
+			}
+
+			short minX = SHRT_MAX;
+			short maxX = SHRT_MIN;
+			short minY = SHRT_MAX;
+			short maxY = SHRT_MIN;
+			int64_t sumX = 0;
+			int64_t sumY = 0;
+
+			for (const auto& dc : deck)
+			{
+				minX = std::min(minX, dc.X);
+				maxX = std::max(maxX, dc.X);
+				minY = std::min(minY, dc.Y);
+				maxY = std::max(maxY, dc.Y);
+				sumX += dc.X;
+				sumY += dc.Y;
+			}
+
+			const int32_t count = static_cast<int32_t>(deck.size());
+			const CellStruct center {
+				static_cast<short>(sumX / count),
+				static_cast<short>(sumY / count)
+			};
+			const bool alongX = (maxX - minX) >= (maxY - minY);
+			const int32_t alongMin = alongX ? minX : minY;
+			const int32_t alongMax = alongX ? maxX : maxY;
+
+			std::vector<CellStruct> bankACells;
+			std::vector<CellStruct> bankBCells;
+			std::unordered_set<int32_t> inspected;
+
+			for (int32_t pass = 0; pass < 4; ++pass)
+			{
+				if (pass > 0 && !bankACells.empty() && !bankBCells.empty())
+					break;
+
+				const int32_t rad = 1 + pass;
+
+				for (const auto& dc : deck)
+				{
+					for (int32_t dy = -rad; dy <= rad; ++dy)
+					{
+						for (int32_t dx = -rad; dx <= rad; ++dx)
+						{
+							const CellStruct nearCell {
+								static_cast<short>(dc.X + dx),
+								static_cast<short>(dc.Y + dy)
+							};
+							const int32_t key = BridgeCellKeyV2(nearCell);
+
+							if (localDeck.contains(key) || !inspected.insert(key).second)
+								continue;
+
+							if (!IsPassableLandBankCellV2(nearCell, &localDeck))
+								continue;
+
+							const int32_t along = alongX ? nearCell.X : nearCell.Y;
+
+							if (along < alongMin)
+								bankACells.push_back(nearCell);
+							else if (along > alongMax)
+								bankBCells.push_back(nearCell);
+						}
+					}
+				}
+			}
+
+			CellStruct bankA = PickRepresentativeBankCellV2(bankACells);
+			CellStruct bankB = PickRepresentativeBankCellV2(bankBCells);
+
+			const CellStruct endMin = alongX
+				? CellStruct { minX, center.Y }
+				: CellStruct { center.X, minY };
+			const CellStruct endMax = alongX
+				? CellStruct { maxX, center.Y }
+				: CellStruct { center.X, maxY };
+
+			if (bankA == CellStruct::Empty)
+			{
+				for (int32_t step = 1; step <= 8 && bankA == CellStruct::Empty; ++step)
+				{
+					for (int32_t perp = -2; perp <= 2 && bankA == CellStruct::Empty; ++perp)
+					{
+						const CellStruct c = alongX
+							? CellStruct { static_cast<short>(minX - step), static_cast<short>(center.Y + perp) }
+							: CellStruct { static_cast<short>(center.X + perp), static_cast<short>(minY - step) };
+
+						if (IsPassableLandBankCellV2(c, &localDeck))
+							bankA = c;
+					}
+				}
+			}
+
+			if (bankB == CellStruct::Empty)
+			{
+				for (int32_t step = 1; step <= 8 && bankB == CellStruct::Empty; ++step)
+				{
+					for (int32_t perp = -2; perp <= 2 && bankB == CellStruct::Empty; ++perp)
+					{
+						const CellStruct c = alongX
+							? CellStruct { static_cast<short>(maxX + step), static_cast<short>(center.Y + perp) }
+							: CellStruct { static_cast<short>(center.X + perp), static_cast<short>(maxY + step) };
+
+						if (IsPassableLandBankCellV2(c, &localDeck))
+							bankB = c;
+					}
+				}
+			}
+
+			if (bankA == CellStruct::Empty)
+			{
+				const CellStruct seedA = (otherHut != CellStruct::Empty && DistSqCells(otherHut, endMin) < DistSqCells(hut, endMin))
+					? otherHut
+					: hut;
+				bankA = ResolveNearestLandBankV2(seedA, endMax, &localDeck, 6);
+			}
+
+			if (bankB == CellStruct::Empty)
+			{
+				const CellStruct seedB = (otherHut != CellStruct::Empty && DistSqCells(otherHut, endMax) < DistSqCells(hut, endMax))
+					? otherHut
+					: endMax;
+				bankB = ResolveNearestLandBankV2(seedB, endMin, &localDeck, 6);
+			}
+
+			ioEntry.Center = center;
+			ioEntry.HutCell = hut;
+			ioEntry.OtherHutCell = otherHut;
+
+			if (bankA != CellStruct::Empty)
+				ioEntry.BankA = bankA;
+
+			if (bankB != CellStruct::Empty)
+				ioEntry.BankB = bankB;
+
+			ioEntry.Low = anyLow;
+			ioEntry.ChartedFromDeck = true;
+			return true;
+		}
+
+		void EnsureBridgeCatalog() noexcept
+		{
+			if (BridgeCatalogSerial == SpatialMatchSerial)
+			{
+				// Re-chart any bridge that started broken once its deck is repaired
+				std::vector<CellStruct> emptyHuts;
+
+				for (auto& span : BridgeCatalog)
+				{
+					if (span.ChartedFromDeck)
+						continue;
+
+					if (MapClass::Instance.IsLinkedBridgeDestroyed(span.HutCell))
+						continue;
+
+					bool dup = false;
+					TryChartDeckSpanFromHutV2(span.HutCell, emptyHuts, nullptr, nullptr, span, dup);
+				}
+
+				return;
+			}
+
+			BridgeCatalogSerial = SpatialMatchSerial;
+			BridgeCatalog.clear();
+
+			std::vector<CellStruct> allHuts;
+
+			for (const auto* pBld : BuildingClass::Array)
+			{
+				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type || !pBld->Type->BridgeRepairHut)
+					continue;
+
+				allHuts.push_back(pBld->GetMapCoords());
+			}
+
+			std::sort(allHuts.begin(), allHuts.end(), [](const CellStruct& a, const CellStruct& b)
+			{
+				if (a.Y != b.Y)
+					return a.Y < b.Y;
+
+				return a.X < b.X;
+			});
+
+			std::vector<uint8_t> usedHuts(allHuts.size(), 0u);
+			std::unordered_set<int32_t> claimedDeck;
+
+			// First pass: chart all intact bridges by flood-filling up to 160 deck cells
+			for (size_t hi = 0u; hi < allHuts.size(); ++hi)
+			{
+				if (usedHuts[hi] != 0u)
+					continue;
+
+				V2BridgeCatalogEntry entry {};
+				entry.HutCell = allHuts[hi];
+				bool duplicate = false;
+
+				if (TryChartDeckSpanFromHutV2(allHuts[hi], allHuts, &usedHuts, &claimedDeck, entry, duplicate))
+				{
+					usedHuts[hi] = 1u;
+
+					if (!duplicate)
+						BridgeCatalog.push_back(entry);
+				}
+			}
+
+			// Second pass: resolve pre-broken bridges via ZoneConnections, aligned repair-hut pairs, or gap ray-cast
+			for (size_t hi = 0u; hi < allHuts.size(); ++hi)
+			{
+				if (usedHuts[hi] != 0u)
+					continue;
+
+				const CellStruct hut = allHuts[hi];
+				usedHuts[hi] = 1u;
+
+				V2BridgeCatalogEntry entry {};
+				entry.HutCell = hut;
+				entry.Center = hut;
+				entry.ChartedFromDeck = false;
+				bool resolved = false;
+
+				// Check engine ZoneConnections near this repair hut
+				for (int zc = 0; zc < MapClass::Instance.ZoneConnections.Count; ++zc)
+				{
+					const auto& conn = MapClass::Instance.ZoneConnections.GetItem(zc);
+					const bool nearFrom = ChebDistCells(conn.FromMapCoords, hut) <= 6;
+					const bool nearTo = ChebDistCells(conn.ToMapCoords, hut) <= 6;
+
+					if (!nearFrom && !nearTo)
+						continue;
+
+					const CellStruct epA = nearFrom ? conn.FromMapCoords : conn.ToMapCoords;
+					const CellStruct epB = nearFrom ? conn.ToMapCoords : conn.FromMapCoords;
+					const int32_t spanD2 = DistSqCells(epA, epB);
+
+					if (spanD2 < 9 || spanD2 > 160 * 160)
+						continue;
+
+					for (size_t hj = hi + 1u; hj < allHuts.size(); ++hj)
+					{
+						if (usedHuts[hj] == 0u && ChebDistCells(allHuts[hj], epB) <= 6)
+						{
+							usedHuts[hj] = 1u;
+							entry.OtherHutCell = allHuts[hj];
+							break;
+						}
+					}
+
+					entry.Center = CellStruct {
+						static_cast<short>((epA.X + epB.X) / 2),
+						static_cast<short>((epA.Y + epB.Y) / 2)
+					};
+					entry.BankA = ResolveNearestLandBankV2(epA, epB, nullptr, 6);
+					entry.BankB = ResolveNearestLandBankV2(epB, epA, nullptr, 6);
+					const auto* pMid = MapClass::Instance.TryGetCellAt(entry.Center);
+					const auto* pHutCell = MapClass::Instance.TryGetCellAt(hut);
+					entry.Low = pMid && pMid->LandType == LandType::Water
+						&& (!pHutCell || std::abs(static_cast<int>(pHutCell->Level) - static_cast<int>(pMid->Level)) <= 1);
+					resolved = (entry.BankA != CellStruct::Empty && entry.BankB != CellStruct::Empty);
+					break;
+				}
+
+				// Check aligned repair-hut pairs spanning water or canyon up to 160 cells
+				if (!resolved)
+				{
+					size_t bestPairIdx = allHuts.size();
+					int32_t bestSpanLen = INT32_MAX;
+					int32_t bestWaterCount = 0;
+
+					for (size_t hj = hi + 1u; hj < allHuts.size(); ++hj)
+					{
+						if (usedHuts[hj] != 0u)
+							continue;
+
+						const CellStruct other = allHuts[hj];
+						const int32_t adx = std::abs(static_cast<int32_t>(other.X) - static_cast<int32_t>(hut.X));
+						const int32_t ady = std::abs(static_cast<int32_t>(other.Y) - static_cast<int32_t>(hut.Y));
+						const int32_t spanLen = std::max(adx, ady);
+						const int32_t perpOff = std::min(adx, ady);
+
+						if (perpOff > 4 || spanLen < 4 || spanLen > 160 || spanLen >= bestSpanLen)
+							continue;
+
+						int32_t gapCells = 0;
+						int32_t waterCells = 0;
+						int32_t maxLandRun = 0;
+						int32_t curLandRun = 0;
+
+						for (int32_t t = 1; t < spanLen; ++t)
+						{
+							const CellStruct seg {
+								static_cast<short>(hut.X + (static_cast<int32_t>(other.X) - hut.X) * t / spanLen),
+								static_cast<short>(hut.Y + (static_cast<int32_t>(other.Y) - hut.Y) * t / spanLen)
+							};
+							const auto* pSeg = MapClass::Instance.TryGetCellAt(seg);
+
+							if (!pSeg)
+								continue;
+
+							const bool isWater = pSeg->LandType == LandType::Water;
+							const bool isDeck = GetBridgeDeckKindV2(pSeg) != 0;
+							const bool isLand = !isWater && !isDeck
+								&& MapClass::Instance.GetMovementZoneType(seg, MovementZone::Normal, false) > 1;
+
+							if (isWater)
+								waterCells++;
+
+							if (!isLand)
+							{
+								gapCells++;
+								curLandRun = 0;
+							}
+							else
+							{
+								curLandRun++;
+								maxLandRun = std::max(maxLandRun, curLandRun);
+							}
+						}
+
+						if (gapCells >= 2 && maxLandRun <= 4)
+						{
+							bestSpanLen = spanLen;
+							bestPairIdx = hj;
+							bestWaterCount = waterCells;
+						}
+					}
+
+					if (bestPairIdx < allHuts.size())
+					{
+						const CellStruct other = allHuts[bestPairIdx];
+						usedHuts[bestPairIdx] = 1u;
+						entry.OtherHutCell = other;
+						entry.Center = CellStruct {
+							static_cast<short>((hut.X + other.X) / 2),
+							static_cast<short>((hut.Y + other.Y) / 2)
+						};
+						entry.BankA = ResolveNearestLandBankV2(hut, other, nullptr, 6);
+						entry.BankB = ResolveNearestLandBankV2(other, hut, nullptr, 6);
+						const auto* pMid = MapClass::Instance.TryGetCellAt(entry.Center);
+						const auto* pHutCell = MapClass::Instance.TryGetCellAt(hut);
+						entry.Low = bestWaterCount > 0 && pMid && pHutCell
+							&& std::abs(static_cast<int>(pHutCell->Level) - static_cast<int>(pMid->Level)) <= 1;
+						resolved = (entry.BankA != CellStruct::Empty && entry.BankB != CellStruct::Empty);
+					}
+				}
+
+				// Fallback for single-hut pre-broken bridge: cast cardinal rays across water/canyon up to 160 cells
+				if (!resolved)
+				{
+					static constexpr int32_t RayDirs[4][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } };
+					int32_t bestGapLen = INT32_MAX;
+
+					for (const auto& rd : RayDirs)
+					{
+						int32_t gapStart = -1;
+						int32_t waterSeen = 0;
+
+						for (int32_t step = 1; step <= 4; ++step)
+						{
+							const CellStruct c {
+								static_cast<short>(hut.X + rd[0] * step),
+								static_cast<short>(hut.Y + rd[1] * step)
+							};
+							const auto* pC = MapClass::Instance.TryGetCellAt(c);
+
+							if (!pC)
+								break;
+
+							if (pC->LandType == LandType::Water || !IsPassableLandBankCellV2(c))
+							{
+								gapStart = step;
+
+								if (pC->LandType == LandType::Water)
+									waterSeen++;
+
+								break;
+							}
+						}
+
+						if (gapStart < 0)
+							continue;
+
+						for (int32_t step = gapStart + 1; step <= 160; ++step)
+						{
+							const CellStruct c {
+								static_cast<short>(hut.X + rd[0] * step),
+								static_cast<short>(hut.Y + rd[1] * step)
+							};
+
+							if (!MapClass::Instance.CoordinatesLegal(c))
+								break;
+
+							const auto* pC = MapClass::Instance.TryGetCellAt(c);
+
+							if (!pC)
+								break;
+
+							if (pC->LandType == LandType::Water)
+								waterSeen++;
+
+							if (step >= gapStart + 2 && IsPassableLandBankCellV2(c))
+							{
+								if (step < bestGapLen)
+								{
+									bestGapLen = step;
+									entry.BankB = c;
+									entry.BankA = ResolveNearestLandBankV2(hut, c, nullptr, 6);
+									entry.Center = CellStruct {
+										static_cast<short>((hut.X + c.X) / 2),
+										static_cast<short>((hut.Y + c.Y) / 2)
+									};
+									const auto* pHutCell = MapClass::Instance.TryGetCellAt(hut);
+									entry.Low = waterSeen > 0 && pHutCell
+										&& std::abs(static_cast<int>(pHutCell->Level) - static_cast<int>(pC->Level)) <= 1;
+									resolved = (entry.BankA != CellStruct::Empty);
+								}
+
+								break;
+							}
+						}
+					}
+				}
+
+				if (entry.BankA == CellStruct::Empty)
+					entry.BankA = ResolveNearestLandBankV2(hut, entry.BankB, nullptr, 6);
+
+				if (entry.BankB == CellStruct::Empty)
+					entry.BankB = entry.BankA;
+
+				BridgeCatalog.push_back(entry);
 			}
 
 			std::sort(BridgeCatalog.begin(), BridgeCatalog.end(), [](const V2BridgeCatalogEntry& a, const V2BridgeCatalogEntry& b)
@@ -1060,11 +1668,15 @@ namespace NeuralAIv2
 			for (size_t s = 0; s < BridgeCatalog.size(); ++s)
 			{
 				const auto& span = BridgeCatalog[s];
-				const bool seen = IsCellKnownToV2(pHouse, span.HutCell) || IsCellKnownToV2(pHouse, span.Center);
+				const bool seen = IsCellKnownToV2(pHouse, span.HutCell)
+					|| (span.OtherHutCell != CellStruct::Empty && IsCellKnownToV2(pHouse, span.OtherHutCell))
+					|| IsCellKnownToV2(pHouse, span.Center);
 
 				if (seen)
 				{
-					const int8_t nextState = MapClass::Instance.IsLinkedBridgeDestroyed(span.HutCell) ? 1 : 0;
+					const bool destroyed = MapClass::Instance.IsLinkedBridgeDestroyed(span.HutCell)
+						|| (span.OtherHutCell != CellStruct::Empty && MapClass::Instance.IsLinkedBridgeDestroyed(span.OtherHutCell));
+					const int8_t nextState = destroyed ? 1 : 0;
 
 					if (mem.BridgeKnown[s] >= 0 && mem.BridgeKnown[s] != nextState)
 					{
@@ -1087,6 +1699,7 @@ namespace NeuralAIv2
 
 			// Refresh fog-fair sightings and known buildings in one scan
 			std::unordered_set<DWORD> seenNow;
+			std::unordered_set<DWORD> seenBldsNow;
 			bool anyNavalEnemy = false;
 			bool anyAirEnemy = false;
 			bool bridgeContested = false;
@@ -1110,7 +1723,13 @@ namespace NeuralAIv2
 
 					if (cellKnown && pBldTech->Type && !IsPhantomLogicBuildingTypeV2(pBldTech->Type))
 					{
-						mem.SeenEnemyBuildings.insert(pTech->UniqueID);
+						seenBldsNow.insert(pTech->UniqueID);
+						auto& eb = mem.SeenEnemyBuildings[pTech->UniqueID];
+						eb.Type = pBldTech->Type;
+						eb.LastCell = cell;
+						eb.OwnerIndex = static_cast<int8_t>(std::clamp(pOwner->ArrayIndex, -1, 31));
+						eb.OnBridge = pBldTech->OnBridge ? 1u : 0u;
+						eb.LastSeenFrame = now;
 
 						if (pOwner->ArrayIndex >= 0 && pOwner->ArrayIndex < 32)
 							graph.Intel.ScoutedEnemyMask |= (1u << pOwner->ArrayIndex);
@@ -1164,6 +1783,31 @@ namespace NeuralAIv2
 					const int32_t heatWeight = std::clamp(pType ? pType->Cost / 10 : 10, 5, 250);
 					DepositRouteHeat(mem, cell, heatWeight, now);
 				}
+			}
+
+			// Evict cached enemy buildings ONLY when LastCell is currently visible and the hostile building
+			// is gone, when LastCell has been reshrouded, or when the cached owner house is eliminated/allied.
+			for (auto it = mem.SeenEnemyBuildings.begin(); it != mem.SeenEnemyBuildings.end();)
+			{
+				if (seenBldsNow.contains(it->first))
+				{
+					++it;
+					continue;
+				}
+
+				const auto& eb = it->second;
+				const HouseClass* pCachedOwner = (eb.OwnerIndex >= 0 && eb.OwnerIndex < HouseClass::Array.Count)
+					? HouseClass::Array.GetItem(eb.OwnerIndex)
+					: nullptr;
+				const bool ownerInvalid = !pCachedOwner || pCachedOwner->Defeated
+					|| pCachedOwner == pHouse || pHouse->IsAlliedWith(pCachedOwner) || pCachedOwner->IsNeutral();
+				const bool verifiedGone = IsCellKnownToV2(pHouse, eb.LastCell);
+				const bool reshrouded = !IsCellExploredByV2(pHouse, eb.LastCell);
+
+				if (!eb.Type || ownerInvalid || verifiedGone || reshrouded)
+					it = mem.SeenEnemyBuildings.erase(it);
+				else
+					++it;
 			}
 
 			// Retire sightings ONLY by age or when LastCoords is currently known and a non-aircraft unit is absent.
@@ -1252,32 +1896,25 @@ namespace NeuralAIv2
 			int32_t knownDefs = 0;
 			int32_t knownAADefs = 0;
 
-			for (const auto* pBld : BuildingClass::Array)
+			for (const auto& [uid, eb] : mem.SeenEnemyBuildings)
 			{
-				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type || !pBld->Owner
-					|| IsPhantomLogicBuildingTypeV2(pBld->Type))
-				{
-					continue;
-				}
+				(void)uid;
 
-				if (pBld->Owner == pHouse || pHouse->IsAlliedWith(pBld->Owner) || pBld->Owner->IsNeutral())
-					continue;
-
-				if (!mem.SeenEnemyBuildings.contains(pBld->UniqueID))
+				if (!eb.Type || IsPhantomLogicBuildingTypeV2(eb.Type))
 					continue;
 
 				knownBlds++;
 
-				if (pBld->Type->IsBaseDefense)
+				if (eb.Type->IsBaseDefense)
 				{
 					knownDefs++;
 
-					if (GetCombatValueV2(pBld->Type, true) > 0)
+					if (GetCombatValueV2(eb.Type, true) > 0)
 						knownAADefs++;
 				}
 
-				if (pBld->Owner->ArrayIndex >= 0 && pBld->Owner->ArrayIndex < static_cast<int>(MAX_HOUSES))
-					houseArmy[static_cast<size_t>(pBld->Owner->ArrayIndex)] += 20;
+				if (eb.OwnerIndex >= 0 && eb.OwnerIndex < static_cast<int8_t>(MAX_HOUSES))
+					houseArmy[static_cast<size_t>(eb.OwnerIndex)] += 20;
 			}
 
 			int32_t bestEnemyVal = 0;
@@ -1348,30 +1985,22 @@ namespace NeuralAIv2
 				}
 			};
 
-			for (const auto* pBld : BuildingClass::Array)
+			for (const auto& [uid, eb] : mem.SeenEnemyBuildings)
 			{
-				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type || !pBld->Owner
-					|| IsPhantomLogicBuildingTypeV2(pBld->Type))
-				{
-					continue;
-				}
+				(void)uid;
 
-				if (pBld->Owner == pHouse || pHouse->IsAlliedWith(pBld->Owner) || pBld->Owner->IsNeutral())
-					continue;
-
-				if (!mem.SeenEnemyBuildings.contains(pBld->UniqueID))
+				if (!eb.Type || IsPhantomLogicBuildingTypeV2(eb.Type))
 					continue;
 
 				int32_t gReach = 0;
 				int32_t aReach = 0;
-				GetWeaponReaches(pBld->Type, gReach, aReach);
-				const CellStruct bc = pBld->GetMapCoords();
+				GetWeaponReaches(eb.Type, gReach, aReach);
 
 				if (gReach > 0)
-					splat(bc, gReach + 2, 6, grid.GroundDanger);
+					splat(eb.LastCell, gReach + 2, 6, grid.GroundDanger);
 
 				if (aReach > 0)
-					splat(bc, aReach + 2, 6, grid.AirDanger);
+					splat(eb.LastCell, aReach + 2, 6, grid.AirDanger);
 			}
 
 			const int32_t now = Unsorted::CurrentFrame;
@@ -1529,6 +2158,25 @@ namespace NeuralAIv2
 
 		void RebuildGraphAnchorsAndEdges(const HouseClass* pHouse, V2SpatialGraph& graph, const V2HouseMemory& mem) noexcept
 		{
+			struct OldNodeCarryover
+			{
+				CellStruct Cell { CellStruct::Empty };
+				int32_t UnderAttackUrgency { 0 };
+				int32_t ActiveTaskPower { 0 };
+				int32_t ActiveTaskCount { 0 };
+			};
+
+			std::array<OldNodeCarryover, MAX_SPATIAL_NODES> prevCarry {};
+			const uint8_t prevNodeCount = std::min<uint8_t>(graph.NodeCount, MAX_SPATIAL_NODES);
+
+			for (uint8_t i = 0u; i < prevNodeCount; ++i)
+			{
+				prevCarry[i].Cell = CellStruct { graph.NodeMeta[i].CellX, graph.NodeMeta[i].CellY };
+				prevCarry[i].UnderAttackUrgency = graph.NodeStats[i].OwnUnderAttackUrgency;
+				prevCarry[i].ActiveTaskPower = graph.NodeStats[i].ActiveTaskPower;
+				prevCarry[i].ActiveTaskCount = graph.NodeStats[i].ActiveTaskCount;
+			}
+
 			SetupCanonicalFrame(pHouse, graph);
 			EnsureBridgeCatalog();
 			EnsureWaterCatalog();
@@ -1591,35 +2239,28 @@ namespace NeuralAIv2
 				}
 			}
 
-			// Tier 2: Fog-fair known enemy bases and expansion clusters
+			// Tier 2: Fog-fair known enemy bases and expansion clusters from cached last-seen intel
 			std::array<int64_t, MAX_HOUSES> eSumX {};
 			std::array<int64_t, MAX_HOUSES> eSumY {};
 			std::array<int32_t, MAX_HOUSES> eCnt {};
-			std::vector<const BuildingClass*> knownEnemyBlds;
+			std::vector<const V2SeenEnemyBuilding*> knownEnemyBlds;
+			knownEnemyBlds.reserve(mem.SeenEnemyBuildings.size());
 
-			for (const auto* pBld : BuildingClass::Array)
+			for (const auto& [uid, eb] : mem.SeenEnemyBuildings)
 			{
-				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type || !pBld->Owner
-					|| IsPhantomLogicBuildingTypeV2(pBld->Type))
+				(void)uid;
+
+				if (!eb.Type || IsPhantomLogicBuildingTypeV2(eb.Type))
+					continue;
+
+				knownEnemyBlds.push_back(&eb);
+
+				if (eb.OwnerIndex >= 0 && eb.OwnerIndex < static_cast<int8_t>(MAX_HOUSES))
 				{
-					continue;
-				}
-
-				if (pBld->Owner == pHouse || pHouse->IsAlliedWith(pBld->Owner) || pBld->Owner->IsNeutral())
-					continue;
-
-				if (!mem.SeenEnemyBuildings.contains(pBld->UniqueID))
-					continue;
-
-				knownEnemyBlds.push_back(pBld);
-				const int32_t oi = ClampHouseIdx(pBld->Owner);
-
-				if (oi >= 0)
-				{
-					const CellStruct bc = pBld->GetMapCoords();
-					eSumX[static_cast<size_t>(oi)] += bc.X;
-					eSumY[static_cast<size_t>(oi)] += bc.Y;
-					eCnt[static_cast<size_t>(oi)]++;
+					const size_t oi = static_cast<size_t>(eb.OwnerIndex);
+					eSumX[oi] += eb.LastCell.X;
+					eSumY[oi] += eb.LastCell.Y;
+					eCnt[oi]++;
 				}
 			}
 
@@ -1639,22 +2280,21 @@ namespace NeuralAIv2
 
 			const bool exposeAllKnownEnemyBlds = knownEnemyBlds.size() <= 4u;
 
-			for (const auto* pBld : knownEnemyBlds)
+			for (const auto* pEb : knownEnemyBlds)
 			{
-				const CellStruct bc = pBld->GetMapCoords();
+				const CellStruct bc = pEb->LastCell;
 				auto const pBldCell = MapClass::Instance.TryGetCellAt(bc);
-				const bool inWater = pBld->Type->Naval || (pBldCell && pBldCell->LandType == LandType::Water);
+				const bool inWater = pEb->Type->Naval || (pBldCell && pBldCell->LandType == LandType::Water);
 
 				if (exposeAllKnownEnemyBlds || inWater
-					|| pBld->Type->ConstructionYard || pBld->Type->Refinery || pBld->Type->Factory != AbstractType::None)
+					|| pEb->Type->ConstructionYard || pEb->Type->Refinery || pEb->Type->Factory != AbstractType::None)
 				{
-					const int32_t oi = ClampHouseIdx(pBld->Owner);
 					const int32_t sc = (exposeAllKnownEnemyBlds ? 4200 : 3800)
-						+ (pBld->Type->ConstructionYard ? 600 : (inWater ? 400 : 200));
+						+ (pEb->Type->ConstructionYard ? 600 : (inWater ? 400 : 200));
 					const uint16_t flags = inWater
 						? static_cast<uint16_t>(AnchorEnemyBase | AnchorNavalOrIsland)
 						: AnchorEnemyBase;
-					raw.push_back({ bc, flags, 2u, sc, static_cast<int8_t>(oi), -1, -1 });
+					raw.push_back({ bc, flags, 2u, sc, pEb->OwnerIndex, -1, -1 });
 				}
 			}
 
@@ -1815,10 +2455,13 @@ namespace NeuralAIv2
 				raw.push_back({ span.Center, AnchorBridge, 4u, sc, -1, static_cast<int16_t>(s), -1 });
 			}
 
-			// Tier 5: Fog-fair ore fields
+			// Tier 5: Fog-fair explored ore fields
 			for (const auto& block : oreMem.Blocks)
 			{
-				const int32_t val = GetFogFairOreValue(block);
+				if (!IsOreBlockExploredByV2(pHouse, block))
+					continue;
+
+				const int32_t val = GetFogFairOreValue(pHouse, block);
 
 				if (val <= 0 && !block.HasSpawnerTree)
 					continue;
@@ -1830,22 +2473,15 @@ namespace NeuralAIv2
 				raw.push_back({ block.AnchorCell, AnchorOreField, 5u, sc, -1, -1, block.BlockKey });
 			}
 
-			// Tier 6: Known capturable tech structures
-			for (const auto* pBld : BuildingClass::Array)
+			// Tier 6: Fog-fair explored neutral/own capturable tech structures + cached known enemy tech structures
+			auto emitCapturableTechAnchor = [&](const BuildingTypeClass* pBldType, CellStruct bc, bool onBridge, bool isNeutral, int8_t ownerIdx)
 			{
-				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type || !pBld->Type->Capturable || !pBld->Owner)
-					continue;
-
-				if (!pBld->Owner->IsNeutral() && pBld->Owner != pHouse && !mem.SeenEnemyBuildings.contains(pBld->UniqueID))
-					continue;
-
-				const CellStruct bc = pBld->GetMapCoords();
-				int32_t bz = MapClass::Instance.GetMovementZoneType(bc, MovementZone::Normal, pBld->OnBridge);
+				int32_t bz = MapClass::Instance.GetMovementZoneType(bc, MovementZone::Normal, onBridge);
 
 				if (bz <= 1)
 				{
-					const int w = std::max<int>(1, pBld->Type->GetFoundationWidth());
-					const int h = std::max<int>(1, pBld->Type->GetFoundationHeight(false));
+					const int w = std::max<int>(1, pBldType->GetFoundationWidth());
+					const int h = std::max<int>(1, pBldType->GetFoundationHeight(false));
 
 					for (int dy = -1; dy <= h && bz <= 1; ++dy)
 					{
@@ -1871,11 +2507,39 @@ namespace NeuralAIv2
 				}
 
 				const bool sameLand = graph.HomeGroundZone > 1 && bz == graph.HomeGroundZone;
-				const bool isCash = pBld->Type->ProduceCashAmount > 0 || pBld->Type->ProduceCashStartup > 0;
-				const int32_t sc = 1600 + (isCash ? 800 : 200) + (pBld->Owner->IsNeutral() ? 500 : 0)
+				const bool isCash = pBldType->ProduceCashAmount > 0 || pBldType->ProduceCashStartup > 0;
+				const int32_t sc = 1600 + (isCash ? 800 : 200) + (isNeutral ? 500 : 0)
 					+ (sameLand ? 550 : 0) - ChebDistCells(bc, graph.HomeAnchor) * 4;
-				const int8_t ownerIdx = pBld->Owner->IsNeutral() ? static_cast<int8_t>(-1) : static_cast<int8_t>(ClampHouseIdx(pBld->Owner));
 				raw.push_back({ bc, AnchorTechBuilding, 6u, sc, ownerIdx, -1, -1 });
+			};
+
+			for (const auto* pBld : BuildingClass::Array)
+			{
+				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type || !pBld->Type->Capturable || !pBld->Owner)
+					continue;
+
+				if (!pBld->Owner->IsNeutral() && pBld->Owner != pHouse)
+					continue;
+
+				const CellStruct bc = pBld->GetMapCoords();
+
+				if (pBld->Owner->IsNeutral() && !IsCellExploredByV2(pHouse, bc))
+					continue;
+
+				const int8_t ownerIdx = pBld->Owner->IsNeutral()
+					? static_cast<int8_t>(-1)
+					: static_cast<int8_t>(ClampHouseIdx(pBld->Owner));
+				emitCapturableTechAnchor(pBld->Type, bc, pBld->OnBridge, pBld->Owner->IsNeutral(), ownerIdx);
+			}
+
+			for (const auto& [uid, eb] : mem.SeenEnemyBuildings)
+			{
+				(void)uid;
+
+				if (!eb.Type || !eb.Type->Capturable)
+					continue;
+
+				emitCapturableTechAnchor(eb.Type, eb.LastCell, eb.OnBridge != 0u, false, eb.OwnerIndex);
 			}
 
 			// Tier 7: RouteHeat defense and ambush chokes
@@ -1895,7 +2559,7 @@ namespace NeuralAIv2
 					raw.push_back({ bucket.RepCell, AnchorRouteAmbush, 7u, 1200 + heat, -1, -1, -1 });
 			}
 
-			// Tier 8: Urban occupiable clusters
+			// Tier 8: Fog-fair explored urban occupiable clusters
 			for (const auto* pBld : BuildingClass::Array)
 			{
 				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type || !pBld->Type->CanBeOccupied)
@@ -1905,6 +2569,10 @@ namespace NeuralAIv2
 					continue;
 
 				const CellStruct bc = pBld->GetMapCoords();
+
+				if (!IsCellExploredByV2(pHouse, bc))
+					continue;
+
 				const int32_t sc = 1100 + pBld->Type->MaxNumberOccupants * 40 - ChebDistCells(bc, graph.HomeAnchor) * 3;
 				raw.push_back({ bc, AnchorUrbanCluster, 8u, sc, -1, -1, -1 });
 			}
@@ -2088,6 +2756,30 @@ namespace NeuralAIv2
 					});
 			}
 
+			// Remap decaying raid urgency and active task presence onto sorted nodes by cell proximity (<= 8 cells)
+			graph.NodeStats.fill(V2NodeRuntimeStats {});
+
+			for (uint8_t oldIdx = 0u; oldIdx < prevNodeCount; ++oldIdx)
+			{
+				const auto& oldCarry = prevCarry[oldIdx];
+
+				if (oldCarry.Cell == CellStruct::Empty)
+					continue;
+
+				if (oldCarry.UnderAttackUrgency <= 0 && oldCarry.ActiveTaskPower <= 0 && oldCarry.ActiveTaskCount <= 0)
+					continue;
+
+				const uint8_t newIdx = FindNearestSpatialNode(graph, oldCarry.Cell, 64);
+
+				if (newIdx < graph.NodeCount)
+				{
+					graph.NodeStats[newIdx].OwnUnderAttackUrgency = std::max(
+						graph.NodeStats[newIdx].OwnUnderAttackUrgency, oldCarry.UnderAttackUrgency);
+					graph.NodeStats[newIdx].ActiveTaskPower += oldCarry.ActiveTaskPower;
+					graph.NodeStats[newIdx].ActiveTaskCount += oldCarry.ActiveTaskCount;
+				}
+			}
+
 			// Precompute path-dead and choke scores per node
 			std::array<bool, MAX_SPATIAL_NODES> nodePathDead {};
 			std::array<int32_t, MAX_SPATIAL_NODES> bridgeBankZA {};
@@ -2102,7 +2794,8 @@ namespace NeuralAIv2
 				graph.NodeStats[i].ChokeScoreQ10 = MeasureChokeScoreQ10(c);
 
 				if (graph.NodeMeta[i].BridgeSpanIdx >= 0
-					&& static_cast<size_t>(graph.NodeMeta[i].BridgeSpanIdx) < BridgeCatalog.size())
+					&& static_cast<size_t>(graph.NodeMeta[i].BridgeSpanIdx) < BridgeCatalog.size()
+					&& (graph.NodeMeta[i].AnchorFlags & (AnchorOwnBase | AnchorEnemyBase)) == 0u)
 				{
 					const auto& span = BridgeCatalog[static_cast<size_t>(graph.NodeMeta[i].BridgeSpanIdx)];
 					bridgeBankZA[i] = MapClass::Instance.GetMovementZoneType(span.BankA, MovementZone::Normal, false);
@@ -2160,11 +2853,36 @@ namespace NeuralAIv2
 
 					for (size_t s = 0; s < BridgeCatalog.size(); ++s)
 					{
-						const int32_t ba = MapClass::Instance.GetMovementZoneType(BridgeCatalog[s].BankA, MovementZone::Normal, false);
-						const int32_t bb = MapClass::Instance.GetMovementZoneType(BridgeCatalog[s].BankB, MovementZone::Normal, false);
-						const bool linksZones = (zi == ba && zj == bb) || (zi == bb && zj == ba)
-							|| (graph.NodeMeta[i].BridgeSpanIdx == static_cast<int16_t>(s) && (zj == ba || zj == bb))
-							|| (graph.NodeMeta[j].BridgeSpanIdx == static_cast<int16_t>(s) && (zi == ba || zi == bb));
+						const auto& span = BridgeCatalog[s];
+						const int32_t ba = MapClass::Instance.GetMovementZoneType(span.BankA, MovementZone::Normal, false);
+						const int32_t bb = MapClass::Instance.GetMovementZoneType(span.BankB, MovementZone::Normal, false);
+						const bool validA = IsGroundZone(ba);
+						const bool validB = IsGroundZone(bb);
+						bool spansAcross = false;
+
+						if (validA && validB)
+						{
+							if (ba != bb)
+							{
+								spansAcross = (zi == ba && zj == bb) || (zi == bb && zj == ba);
+							}
+							else if (zi == ba && zj == bb)
+							{
+								const int32_t axisX = static_cast<int32_t>(span.BankB.X) - static_cast<int32_t>(span.BankA.X);
+								const int32_t axisY = static_cast<int32_t>(span.BankB.Y) - static_cast<int32_t>(span.BankA.Y);
+								const int32_t sideI = (static_cast<int32_t>(ci.X) - span.Center.X) * axisX
+									+ (static_cast<int32_t>(ci.Y) - span.Center.Y) * axisY;
+								const int32_t sideJ = (static_cast<int32_t>(cj.X) - span.Center.X) * axisX
+									+ (static_cast<int32_t>(cj.Y) - span.Center.Y) * axisY;
+								spansAcross = (sideI < 0 && sideJ > 0) || (sideI > 0 && sideJ < 0);
+							}
+						}
+
+						const bool linksZones = spansAcross
+							|| (graph.NodeMeta[i].BridgeSpanIdx == static_cast<int16_t>(s)
+								&& ((validA && zj == ba) || (validB && zj == bb)))
+							|| (graph.NodeMeta[j].BridgeSpanIdx == static_cast<int16_t>(s)
+								&& ((validA && zi == ba) || (validB && zi == bb)));
 
 						if (!linksZones)
 							continue;
@@ -2258,6 +2976,7 @@ namespace NeuralAIv2
 			graph.LastScoutedMask = graph.Intel.ScoutedEnemyMask;
 
 			RemapEventRingNodes(pHouse, graph);
+			RemapObservationHistoryNodes(pHouse, graph);
 		}
 
 		void RefreshPerNodeDynamicStats(const HouseClass* pHouse, V2SpatialGraph& graph, const V2HouseMemory& mem) noexcept
@@ -2352,36 +3071,38 @@ namespace NeuralAIv2
 
 					continue;
 				}
+			}
 
-				if (pBld->Owner == pHouse || pHouse->IsAlliedWith(pBld->Owner) || pBld->Owner->IsNeutral())
+			for (const auto& [uid, eb] : mem.SeenEnemyBuildings)
+			{
+				(void)uid;
+
+				if (!eb.Type || IsPhantomLogicBuildingTypeV2(eb.Type))
 					continue;
 
-				if (!mem.SeenEnemyBuildings.contains(pBld->UniqueID))
-					continue;
+				const uint8_t n = FindNearestSpatialNode(graph, eb.LastCell, 256);
 
-				const uint8_t n = FindNearestSpatialNode(graph, bc, 256);
-
-				if (pBld->Type->IsBaseDefense)
-					enemyDefCells.push_back(bc);
+				if (eb.Type->IsBaseDefense)
+					enemyDefCells.push_back(eb.LastCell);
 
 				if (n < graph.NodeCount)
 				{
 					auto& st = graph.NodeStats[n];
-					st.EnemyBuildingCost += std::max<int32_t>(0, pBld->Type->Cost);
+					st.EnemyBuildingCost += std::max<int32_t>(0, eb.Type->Cost);
 
-					if (pBld->Type->ConstructionYard || pBld->Type->Factory != AbstractType::None
-						|| pBld->Type->TechLevel >= 6 || pBld->Type->SuperWeapon != -1)
+					if (eb.Type->ConstructionYard || eb.Type->Factory != AbstractType::None
+						|| eb.Type->TechLevel >= 6 || eb.Type->SuperWeapon != -1)
 					{
 						st.EnemyKeyBuildingCount++;
 					}
 
-					if (pBld->Type->Refinery || pBld->Type->ResourceDestination)
-						st.EnemyEcoVal += std::max<int32_t>(500, pBld->Type->Cost);
+					if (eb.Type->Refinery || eb.Type->ResourceDestination)
+						st.EnemyEcoVal += std::max<int32_t>(500, eb.Type->Cost);
 
-					if (pBld->Type->IsBaseDefense)
+					if (eb.Type->IsBaseDefense)
 					{
-						st.EnemyGroundDefVal += GetCombatValueV2(pBld->Type, false);
-						st.EnemyAADefVal += GetCombatValueV2(pBld->Type, true);
+						st.EnemyGroundDefVal += GetCombatValueV2(eb.Type, false);
+						st.EnemyAADefVal += GetCombatValueV2(eb.Type, true);
 					}
 				}
 			}
@@ -2434,7 +3155,10 @@ namespace NeuralAIv2
 
 			for (const auto& block : oreMem.Blocks)
 			{
-				const int32_t val = GetFogFairOreValue(block);
+				if (!IsOreBlockExploredByV2(pHouse, block))
+					continue;
+
+				const int32_t val = GetFogFairOreValue(pHouse, block);
 
 				if (val <= 0 && !block.HasSpawnerTree)
 					continue;
@@ -2664,6 +3388,10 @@ namespace NeuralAIv2
 				continue;
 
 			MapShroudStates[static_cast<size_t>(i)].ReshroudPending = true;
+			HouseMemories[static_cast<size_t>(i)].SeenEnemyBuildings.clear();
+
+			for (auto& blk : HouseOreMemories[static_cast<size_t>(i)].Blocks)
+				blk.LastSeenFrame = -1;
 
 			if (only >= 0)
 				MapShroudStates[static_cast<size_t>(i)].Revealed = false;

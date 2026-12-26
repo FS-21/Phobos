@@ -1,6 +1,11 @@
 // NeuralAI.Tactics.inl: Watchdogs (air losses, stuck units, idle harvesters, offensive stones) and match tactics.
 // Part of NeuralAI.cpp (included in order; one translation unit).
 
+namespace NeuralAIv2
+{
+	void OnUnitStuckReleased(HouseClass* pHouse, DWORD uid, CellStruct failedDest) noexcept;
+}
+
 namespace
 {
 	// Air danger memory: every AI tick, our flying units in the air are remembered; one that
@@ -2270,6 +2275,10 @@ namespace
 				pFoot->ClearMegaMissionData();
 				pFoot->SetDestination(nullptr, true);
 				pFoot->QueueMission(Mission::Guard, true);
+
+				if (NeuralAIv2::UseV2Commander(pHouse))
+					NeuralAIv2::OnUnitStuckReleased(pHouse, pFoot->UniqueID, destCell);
+
 				CountDecision(unreachable ? NeuralDecision::UnreachableOrderDropped
 					: (stalledAttackMove ? NeuralDecision::AttackMoveStalled : NeuralDecision::StuckUnitReleased),
 					pHouse->ArrayIndex);

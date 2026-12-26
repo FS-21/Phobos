@@ -10,6 +10,11 @@
 // those left behind. Its units and transports take orders from it alone: the rest of the AI leaves
 // them out, and an order found on one of them is logged and overridden (last word and log, user).
 
+namespace NeuralAIv2
+{
+	int GetTaskMemberCount(const HouseClass* pHouse, uint16_t taskId) noexcept;
+}
+
 namespace
 {
 	// Defined in NeuralAI.Micro.inl and NeuralAI.Scouting.inl.
@@ -2119,6 +2124,72 @@ namespace
 	// false when it needs none (it walks there or crosses on its own), cannot have one (no ground
 	// at either end, no transport of ours or that we can build makes that crossing) or gave up on it
 	// lately (OpRetryFrames).
+	bool ShouldThrottleSmallCommanderTransportOp(const HouseClass* pHouse, const FootClass* pFoot,
+		int originZone, uint16_t v2TaskId)
+	{
+		if (!pHouse || !pFoot)
+			return false;
+
+		if (pFoot->WhatAmI() == AbstractType::Unit)
+		{
+			auto const pUT = static_cast<const UnitClass*>(pFoot)->Type;
+
+			if (pUT && pUT->DeploysInto != nullptr && !pUT->Harvester && !pUT->ResourceGatherer)
+				return false;
+		}
+		else if (pFoot->WhatAmI() == AbstractType::Infantry)
+		{
+			auto const pIT = static_cast<const InfantryClass*>(pFoot)->Type;
+
+			if (pIT && (pIT->Engineer || pIT->Infiltrate || pIT->C4 || pIT->VehicleThief))
+				return false;
+		}
+
+		const int taskMembers = (v2TaskId != 0u) ? NeuralAIv2::GetTaskMemberCount(pHouse, v2TaskId) : 1;
+
+		if (taskMembers > 2)
+			return false;
+
+		auto const& ops = GetMacroState(pHouse).TransportOps;
+		int activeCmdOps = 0;
+
+		for (size_t oi = 0u; oi < ops.size(); ++oi)
+		{
+			auto const& existingOp = ops[oi];
+
+			if (!existingOp.Over
+				&& existingOp.Client == NeuralOpClient::CommanderTask
+				&& !existingOp.V2SameLandDrop)
+			{
+				++activeCmdOps;
+			}
+		}
+
+		if (activeCmdOps >= 2)
+			return true;
+
+		if (pHouse->ConYards.Count >= 1)
+		{
+			for (int ui = 0; ui < UnitClass::Array.Count; ++ui)
+			{
+				UnitClass* const pCandU = UnitClass::Array.GetItem(ui);
+
+				if (!pCandU || pCandU->Owner != pHouse || !pCandU->IsAlive || pCandU->InLimbo
+					|| pCandU->IsDeploying || pCandU->CurrentMission == Mission::Unload
+					|| !pCandU->Type || !pCandU->Type->DeploysInto
+					|| !pCandU->Type->DeploysInto->ConstructionYard)
+				{
+					continue;
+				}
+
+				if (OpFootGroundZone(pCandU, nullptr) == originZone)
+					return true;
+			}
+		}
+
+		return false;
+	}
+
 	bool RequestTransportOperationEx(HouseClass* pHouse, NeuralOpClient client, FootClass* pFoot, const CellStruct& target,
 		uint16_t v2TaskId, uint8_t v2TargetNode, uint8_t v2Posture, DWORD v2TargetUid)
 	{
@@ -2255,6 +2326,12 @@ namespace
 
 		if (!pOp)
 		{
+			if (client == NeuralOpClient::CommanderTask
+				&& ShouldThrottleSmallCommanderTransportOp(pHouse, pFoot, footZone, v2TaskId))
+			{
+				return false;
+			}
+
 			auto& op = macro.TransportOps.emplace_back();
 			op.Id = macro.NextTransportOpId++;
 			op.Client = client;
@@ -2375,6 +2452,13 @@ namespace
 
 		if (!pOp)
 		{
+			if (client == NeuralOpClient::CommanderTask
+				&& footZone != landingZone
+				&& ShouldThrottleSmallCommanderTransportOp(pHouse, pFoot, footZone, v2TaskId))
+			{
+				return false;
+			}
+
 			auto& op = macro.TransportOps.emplace_back();
 			op.Id = macro.NextTransportOpId++;
 			op.Client = client;
@@ -2869,11 +2953,20 @@ namespace
 				auto const pFoot = find(member.UniqueID);
 
 				if (!pFoot)
+				{
+					if (member.Client == NeuralOpClient::CommanderTask)
+						NeuralAIv2::OnTransportMemberReleased(pHouse, member.V2TaskId, member.UniqueID, reason);
+
 					continue;
+				}
 
 				if (pFoot->InLimbo)
 				{
 					aboard++;
+
+					if (member.Client == NeuralOpClient::CommanderTask)
+						NeuralAIv2::OnTransportMemberReleased(pHouse, member.V2TaskId, member.UniqueID, reason);
+
 					continue;
 				}
 
@@ -3346,6 +3439,10 @@ namespace
 					op.Released++;
 					op.Interferences++;
 					macro.TransportOpOf.erase(member.UniqueID);
+
+					if (member.Client == NeuralOpClient::CommanderTask)
+						NeuralAIv2::OnTransportMemberReleased(pHouse, member.V2TaskId, member.UniqueID, "in limbo");
+
 					return true;
 				}
 
@@ -3396,6 +3493,10 @@ namespace
 					pFoot->SetDestination(nullptr, true);
 					pFoot->QueueMission(Mission::Guard, false);
 					macro.TransportOpOf.erase(member.UniqueID);
+
+					if (member.Client == NeuralOpClient::CommanderTask)
+						NeuralAIv2::OnTransportMemberReleased(pHouse, member.V2TaskId, member.UniqueID, "wrong zone");
+
 					return true;
 				}
 
@@ -3428,6 +3529,10 @@ namespace
 						wake(pFoot);
 						pFoot->SetDestination(nullptr, true);
 						pFoot->QueueMission(Mission::Guard, false);
+
+						if (member.Client == NeuralOpClient::CommanderTask)
+							NeuralAIv2::OnTransportMemberReleased(pHouse, member.V2TaskId, member.UniqueID, "short set-downs");
+
 						return true;
 					}
 				}
@@ -3482,6 +3587,10 @@ namespace
 						wake(pFoot);
 						pFoot->SetDestination(nullptr, true);
 						pFoot->QueueMission(Mission::Guard, false);
+
+						if (member.Client == NeuralOpClient::CommanderTask)
+							NeuralAIv2::OnTransportMemberReleased(pHouse, member.V2TaskId, member.UniqueID, "stuck to pickup");
+
 						return true;
 					}
 				}
@@ -3856,8 +3965,21 @@ namespace
 		for (auto const pMember : unseated)
 		{
 			auto const pFoot = find(pMember->UniqueID);
-			seatStep[pMember->UniqueID] = pFoot
+			int step = pFoot
 				? static_cast<int>(pFoot->GetMapCoords().DistanceFrom(op.Staging) / OpSeatNearStepCells) : INT_MAX;
+
+			// A v2 colonization MCV takes the first seat wherever it waits: the island waits for it, not
+			// for the escorts that joined later and stand nearer (S22 seed 2201: the first hover sailed
+			// full of escorts while the MCV waited 17 cells off the beach).
+			if (pFoot && pMember->Client == NeuralOpClient::CommanderTask && pFoot->WhatAmI() == AbstractType::Unit)
+			{
+				auto const pMemberUnitType = static_cast<UnitClass*>(pFoot)->Type;
+
+				if (pMemberUnitType && pMemberUnitType->DeploysInto && pMemberUnitType->DeploysInto->ConstructionYard)
+					step = -1;
+			}
+
+			seatStep[pMember->UniqueID] = step;
 		}
 
 		std::stable_sort(unseated.begin(), unseated.end(), [&seatStep](const NeuralOpMember* a, const NeuralOpMember* b)
@@ -6497,5 +6619,27 @@ namespace
 				" %d charging, frame %d.\n", pHouse->ArrayIndex, static_cast<int>(toSell.size()), units, toCrates, static_cast<int>(crates.size()),
 				charging, Unsorted::CurrentFrame);
 		}
+	}
+}
+
+namespace NeuralAIv1Muscles
+{
+	int CountActiveCommanderTransportOpsForV2(const HouseClass* pHouse) noexcept
+	{
+		if (!pHouse)
+			return 0;
+
+		auto const& ops = GetMacroState(pHouse).TransportOps;
+		int count = 0;
+
+		for (size_t i = 0u; i < ops.size(); ++i)
+		{
+			auto const& op = ops[i];
+
+			if (!op.Over && op.Client == NeuralOpClient::CommanderTask && !op.V2SameLandDrop)
+				++count;
+		}
+
+		return count;
 	}
 }

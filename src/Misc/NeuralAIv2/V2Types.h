@@ -3,6 +3,7 @@
 #include <GeneralStructures.h>
 
 #include <array>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <unordered_map>
@@ -456,6 +457,7 @@ namespace NeuralAIv2
 		uint8_t Flags { 0u };
 		CellStruct AnchorCell { CellStruct::Empty };
 		CellStruct GoalCell { CellStruct::Empty };
+		CellStruct RouteHopCell { CellStruct::Empty };
 		int32_t AssignedFrame { -1 };
 		int32_t LastOrderFrame { -1 };
 		int32_t CommitValue { 0 };
@@ -499,6 +501,7 @@ namespace NeuralAIv2
 		int32_t StateEnteredFrame { 0 };
 		int32_t MaxDurationFrames { 3600 };
 		int32_t LastProgressFrame { 0 };
+		int32_t BestMinDistToAnchor { INT32_MAX };
 		int32_t InitialMemberCount { 0 };
 		int32_t LandedCount { 0 };
 		int32_t StuckAborts { 0 };

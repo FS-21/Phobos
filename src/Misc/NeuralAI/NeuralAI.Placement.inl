@@ -1,6 +1,12 @@
 // NeuralAI.Placement.inl: Building placement, base crawl and placement completion.
 // Part of NeuralAI.cpp (included in order; one translation unit).
 
+namespace NeuralAIv2
+{
+	bool QueryActiveNavalYardDirectiveForPlacement(HouseClass* pHouse,
+		CellStruct& outAnchor, int& outGroundZone) noexcept;
+}
+
 namespace
 {
 	// Compact per-frame snapshot of every live building footprint. Deploy-site and placement
@@ -2664,6 +2670,7 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 	// What set the attack vector (TEMP placement diagnostic).
 	const char* directionalSource = "none";
 	CellStruct undefendedKeyAssetCell = CellStruct::Empty;
+	bool undefendedKeyAssetIsNaval = false;
 	int totalOwnedDefensesCount = 0;
 	std::vector<CellStruct> ownMatchingDefCells;
 
@@ -2759,6 +2766,7 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 		std::vector<CellStruct> priorityAssetCells;
 		// The reach within which the defenses of each of them count (GroundCoverCellsFor; 10 for guns that shoot up).
 		std::vector<int> priorityAssetReach;
+		std::vector<uint8_t> priorityAssetNaval;
 		auto const& offensiveStones = GetMacroState(pHouse).OffensiveStones;
 
 		for (auto const pOwnBld : pHouse->Buildings)
@@ -2785,16 +2793,22 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 				powerPlantCells.push_back(bc);
 			}
 
+			const bool isNavalYardAsset = (pOT->Factory == AbstractType::UnitType && pOT->Naval);
+			const int assetCoverReach = isNavalYardAsset
+				? std::max(14, isPureAA ? CoverageDefenseCells : GroundCoverCellsFor(pOT))
+				: (isPureAA ? CoverageDefenseCells : GroundCoverCellsFor(pOT));
 			const bool isCapturedTechOrCash = (pOT->ProduceCashAmount > 0 || pOT->ProduceCashStartup > 0
 				|| pOT->ToProtect || (pOT->Capturable && pOT->NeedsEngineer));
 			const bool isRemoteAsset = (std::max(std::abs(bc.X - center.X), std::abs(bc.Y - center.Y)) > 15);
 			if (isCapturedTechOrCash
+				|| (useV2Placement && isNavalYardAsset)
 				|| (isRemoteAsset && (pOT->Refinery || pOT->ConstructionYard || pOT->Factory != AbstractType::None)))
 			{
 				priorityAssetCells.insert(priorityAssetCells.begin(),
-					bc); // Highest priority: defend remote Oil Derricks, Tech Outposts
-						// & Expansion Refineries!
-				priorityAssetReach.insert(priorityAssetReach.begin(), isPureAA ? CoverageDefenseCells : GroundCoverCellsFor(pOT));
+					bc); // Highest priority: defend remote Oil Derricks, Tech Outposts,
+						// Naval Yard beachheads & Expansion Refineries!
+				priorityAssetReach.insert(priorityAssetReach.begin(), assetCoverReach);
+				priorityAssetNaval.insert(priorityAssetNaval.begin(), isNavalYardAsset ? 1u : 0u);
 			}
 			else if (pOT->ConstructionYard || pOT->Factory == AbstractType::UnitType || pOT->SuperWeapon != -1
 				|| pOT->Refinery || std::find(offensiveStones.begin(), offensiveStones.end(), pOwnBld->UniqueID) != offensiveStones.end()
@@ -2803,7 +2817,8 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 				// A stone of the offensive crawl is a key asset too (user): the front it holds. A gun
 				// that shoots up covers every building a raid goes for (IsAirCoverAssetType).
 				priorityAssetCells.push_back(bc);
-				priorityAssetReach.push_back(isPureAA ? CoverageDefenseCells : GroundCoverCellsFor(pOT));
+				priorityAssetReach.push_back(assetCoverReach);
+				priorityAssetNaval.push_back(isNavalYardAsset ? 1u : 0u);
 			}
 		}
 
@@ -2822,6 +2837,7 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 			{
 				priorityAssetCells.push_back(ppc);
 				priorityAssetReach.push_back(CoverageDefenseCells);
+				priorityAssetNaval.push_back(0u);
 			}
 		}
 
@@ -2832,14 +2848,22 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 		// towers as placement kept doubling the first assets, match #10523). A gun that shoots up
 		// counts AirCoverGunsPerAsset per asset and a ground tower GroundCoverTowersPerAsset against
 		// the enemy forces that came at us (at least 2 once 3 stand), as production asks for them.
-		const int minDefsPerKeyAsset = isPureAA
+		const int baseMinDefsPerKeyAsset = isPureAA
 			? AirCoverGunsPerAsset(CalculateEnemyAircraftValue(pHouse))
 			: std::max(ownMatchingDefCells.size() >= 3 ? 2 : 1, GroundCoverTowersPerAsset(EnemyGroundThreatValue(pHouse)));
+		const int minDefsPerKeyAsset = (useV2Placement && pHouse->NumShipyards > 0)
+			? std::max(2, baseMinDefsPerKeyAsset)
+			: baseMinDefsPerKeyAsset;
 
 		for (int wantedDefs = 1; wantedDefs <= minDefsPerKeyAsset && undefendedKeyAssetCell == CellStruct::Empty; ++wantedDefs)
 		{
 			for (size_t ai = 0; ai < priorityAssetCells.size(); ++ai)
 			{
+				const bool assetIsNaval = ai < priorityAssetNaval.size() && priorityAssetNaval[ai] != 0u;
+
+				if (!assetIsNaval && wantedDefs > baseMinDefsPerKeyAsset)
+					continue;
+
 				const CellStruct& ac = priorityAssetCells[ai];
 				const int reach = priorityAssetReach[ai];
 				int localDefsNearAsset = 0;
@@ -2853,6 +2877,7 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 				if (localDefsNearAsset < wantedDefs)
 				{
 					undefendedKeyAssetCell = ac;
+					undefendedKeyAssetIsNaval = assetIsNaval;
 
 					break;
 				}
@@ -2956,6 +2981,10 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 	if (isCombatDefense && directionalAttackedBld != CellStruct::Empty)
 	{
 		center = directionalAttackedBld;
+	}
+	else if (useV2Placement && isCombatDefense && undefendedKeyAssetIsNaval && undefendedKeyAssetCell != CellStruct::Empty)
+	{
+		center = undefendedKeyAssetCell;
 	}
 	else if (enableBaseCrawl && isCombatDefense && (totalOwnedDefensesCount >= 2 || turretCreepBias > 40))
 	{
@@ -3155,9 +3184,220 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 	CellStruct v2DirectiveAnchor = CellStruct::Empty;
 	int v2DirectiveZone = -1;
 	uint8_t v2DirectiveKind = 0u;
-	const bool hasV2Directive = useV2Placement
+	bool hasV2Directive = useV2Placement
 		&& NeuralAIv2::QueryZoneBuildDirective(pHouse, pBuildingType, v2DirectiveAnchor, v2DirectiveZone, v2DirectiveKind)
 		&& v2DirectiveAnchor != CellStruct::Empty;
+	bool v2CoastalCrawlActive = false;
+
+	// Off-home colony ConYard bootstrap: develop newly landed island/off-home ConYards (< 5 local structures)
+	// with Refineries, Power, Barracks, War Factories, and initial local defense even after any tactical directive expires
+	if (useV2Placement && !hasV2Directive && !isNavalBld && !pBuildingType->ConstructionYard)
+	{
+		const bool isColonyEcoOrProdBld = isRefineryOrSlaveMiner
+			|| (pBuildingType->PowerBonus > pBuildingType->PowerDrain && !pBuildingType->IsBaseDefense)
+			|| pBuildingType->Factory == AbstractType::InfantryType
+			|| (pBuildingType->Factory == AbstractType::UnitType && !pBuildingType->Naval)
+			|| pBuildingType->WeaponsFactory
+			|| pBuildingType->IsBaseDefense;
+
+		if (isColonyEcoOrProdBld && pHouse->ConYards.Count > 0)
+		{
+			CellStruct homeRef = homeSpawnRef;
+			int homeZone = homeSpawnZone;
+
+			if (homeZone <= 1 && pHouse->ConYards.GetItem(0) && pHouse->ConYards.GetItem(0)->IsAlive
+				&& !pHouse->ConYards.GetItem(0)->InLimbo)
+			{
+				homeRef = pHouse->ConYards.GetItem(0)->GetMapCoords();
+				homeZone = MapClass::Instance.GetMovementZoneType(homeRef, MovementZone::Normal, pHouse->ConYards.GetItem(0)->OnBridge);
+			}
+
+			if (homeZone > 1)
+			{
+				int homeRefs = 0;
+				int homePower = 0;
+				int homeDefs = 0;
+
+				for (auto const pHB : pHouse->Buildings)
+				{
+					if (!pHB || pHB->InLimbo || !pHB->IsAlive || !pHB->Type
+						|| pHB->Type->Insignificant || pHB->Type->InvisibleInGame
+						|| pHB->CurrentMission == Mission::Selling || pHB->QueuedMission == Mission::Selling)
+					{
+						continue;
+					}
+
+					const CellStruct hbc = pHB->GetMapCoords();
+
+					if (MapClass::Instance.GetMovementZoneType(hbc, MovementZone::Normal, pHB->OnBridge) != homeZone)
+						continue;
+
+					if (pHB->Type->Refinery || pHB->Type->ResourceDestination || pHB->Type->ResourceGatherer)
+						homeRefs++;
+
+					if (pHB->Type->PowerBonus > pHB->Type->PowerDrain && !pHB->Type->IsBaseDefense)
+						homePower++;
+
+					if (pHB->Type->IsBaseDefense && !IsTunnelNetworkBuilding(pHB->Type))
+						homeDefs++;
+				}
+
+				const bool homeUnderAttack = directionalAttackedBld != CellStruct::Empty
+					&& MapClass::Instance.GetMovementZoneType(directionalAttackedBld, MovementZone::Normal, false) == homeZone;
+				const bool homeAcuteNoDef = homeUnderAttack && homeDefs == 0;
+
+				if (homeRefs >= 1 && homePower >= 1 && !(pBuildingType->IsBaseDefense && homeAcuteNoDef))
+				{
+					CellStruct bestColonyCell = CellStruct::Empty;
+					int bestColonyZone = -1;
+					int bestColonyStructCount = 5;
+
+					for (int yi = 0; yi < pHouse->ConYards.Count; ++yi)
+					{
+						auto const pCY = pHouse->ConYards.GetItem(yi);
+
+						if (!pCY || pCY->InLimbo || !pCY->IsAlive || !pCY->Type
+							|| pCY->CurrentMission == Mission::Selling || pCY->QueuedMission == Mission::Selling)
+						{
+							continue;
+						}
+
+						const CellStruct cyCell = pCY->GetMapCoords();
+						const int cyZone = MapClass::Instance.GetMovementZoneType(cyCell, MovementZone::Normal, pCY->OnBridge);
+
+						if (cyZone <= 1 || cyZone == homeZone)
+							continue;
+
+						int cyNonCyBlds = 0;
+						int cyRefs = 0;
+						int cyDefs = 0;
+
+						for (auto const pCB : pHouse->Buildings)
+						{
+							if (!pCB || pCB == pCY || pCB->InLimbo || !pCB->IsAlive || !pCB->Type
+								|| pCB->Type->Insignificant || pCB->Type->InvisibleInGame || pCB->Type->Wall
+								|| pCB->CurrentMission == Mission::Selling || pCB->QueuedMission == Mission::Selling)
+							{
+								continue;
+							}
+
+							const CellStruct cbc = pCB->GetMapCoords();
+
+							if (MapClass::Instance.GetMovementZoneType(cbc, MovementZone::Normal, pCB->OnBridge) != cyZone)
+								continue;
+
+							if (!pCB->Type->ConstructionYard)
+								cyNonCyBlds++;
+
+							if (pCB->Type->Refinery || pCB->Type->ResourceDestination || pCB->Type->ResourceGatherer)
+								cyRefs++;
+
+							if (pCB->Type->IsBaseDefense && !IsTunnelNetworkBuilding(pCB->Type))
+								cyDefs++;
+						}
+
+						if (cyNonCyBlds >= bestColonyStructCount)
+							continue;
+
+						if (pBuildingType->IsBaseDefense && cyDefs > 0 && (homeUnderAttack || cyDefs >= 2))
+							continue;
+
+						if (pBuildingType->Refinery && cyRefs >= 1)
+						{
+							bool hasLocalOre = false;
+
+							for (int dy = -24; dy <= 24 && !hasLocalOre; dy += 2)
+							{
+								for (int dx = -24; dx <= 24; dx += 2)
+								{
+									if (dx * dx + dy * dy > 24 * 24)
+										continue;
+
+									const CellStruct oc { static_cast<short>(cyCell.X + dx), static_cast<short>(cyCell.Y + dy) };
+									auto const pOC = MapClass::Instance.TryGetCellAt(oc);
+
+									if (!pOC)
+										continue;
+
+									if (MapClass::Instance.GetMovementZoneType(oc, MovementZone::Normal, false) != cyZone)
+										continue;
+
+									const auto* const pTerr = pOC->GetTerrain(false);
+									const bool hasTree = pTerr && pTerr->IsAlive && pTerr->Type && pTerr->Type->SpawnsTiberium;
+
+									if (pOC->GetContainedTiberiumValue() > 0 || hasTree)
+									{
+										hasLocalOre = true;
+										break;
+									}
+								}
+							}
+
+							if (!hasLocalOre)
+								continue;
+						}
+
+						bestColonyStructCount = cyNonCyBlds;
+						bestColonyCell = cyCell;
+						bestColonyZone = cyZone;
+					}
+
+					if (bestColonyCell != CellStruct::Empty && bestColonyZone > 1)
+					{
+						v2DirectiveAnchor = bestColonyCell;
+						v2DirectiveZone = bestColonyZone;
+						hasV2Directive = true;
+					}
+				}
+			}
+		}
+	}
+
+	static bool checkingCoastalShipyardFit = false;
+
+	if (!checkingCoastalShipyardFit && useV2Placement && !hasV2Directive && !isNavalBld && !pBuildingType->ConstructionYard
+		&& pHouse->NumShipyards == 0
+		&& (pBuildingType->BaseNormal || pBuildingType->IsBaseDefense || BuildingTypeExt::IsAIBaseNormal(pBuildingType)))
+	{
+		CellStruct coastalAnchor = CellStruct::Empty;
+		int coastalZone = -1;
+
+		if (NeuralAIv2::QueryActiveNavalYardDirectiveForPlacement(pHouse, coastalAnchor, coastalZone)
+			&& coastalAnchor != CellStruct::Empty)
+		{
+			bool waterWithinShipyardAdj = false;
+			checkingCoastalShipyardFit = true;
+
+			for (auto const pBT : BuildingTypeClass::Array)
+			{
+				if (!pBT || !pBT->Selectable || pBT->Factory != AbstractType::UnitType || !pBT->Naval)
+					continue;
+
+				if (HouseExt::IsDisabledFromShell(pHouse, pBT)
+					|| NeuralAI::PracticeRefusesFactoryType(pHouse, pBT)
+					|| !CanBuildUnderHumanRules(pHouse, pBT))
+				{
+					continue;
+				}
+
+				if (NeuralAI::FindSpatialTetrisBuildCell(pHouse, pBT) != CellStruct::Empty)
+				{
+					waterWithinShipyardAdj = true;
+					break;
+				}
+			}
+
+			checkingCoastalShipyardFit = false;
+
+			if (!waterWithinShipyardAdj)
+			{
+				hasV2Directive = true;
+				v2CoastalCrawlActive = true;
+				v2DirectiveAnchor = coastalAnchor;
+				v2DirectiveZone = coastalZone;
+			}
+		}
+	}
 	const bool holdingIsland = !useV2Placement && isCombatDefense && IslandHoldWants(pHouse, pBuildingType)
 		&& (macroState.AllySiteUntilFrame <= Unsorted::CurrentFrame || macroState.AllySiteBuildType != pBuildingType->ArrayIndex);
 	const CellStruct islandHoldYardCell = holdingIsland ? macroState.IslandHoldCell : CellStruct::Empty;
@@ -3272,7 +3512,8 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 			// anchor stepping stones (Power Plants, Factories, Defenses) at our most forward owned structure
 			// toward v2DirectiveAnchor and base-crawl step-by-step. Refineries wait for the crawl to reach
 			// <= 14 cells so they place on reachable ore without killing the directive mid-crawl.
-			if (!v2PlacingAtAllyHub && !isNavalBld && bestV2OwnAnchor != CellStruct::Empty && bestV2OwnDist > 14)
+			if (!v2PlacingAtAllyHub && !isNavalBld && bestV2OwnAnchor != CellStruct::Empty
+				&& (bestV2OwnDist > 14 || (v2CoastalCrawlActive && bestV2OwnDist > 6)))
 			{
 				if (!pBuildingType->Refinery)
 				{
@@ -3282,7 +3523,11 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 			}
 			else
 			{
-				center = v2DirectiveAnchor;
+				if (!pBuildingType->Refinery || !v2CoastalCrawlActive)
+					center = v2DirectiveAnchor;
+
+				if (v2CoastalCrawlActive && !pBuildingType->Refinery)
+					v2CrawlGoal = v2DirectiveAnchor;
 			}
 
 			if (directionalAttackedBld != CellStruct::Empty && directionalAttackedBld.DistanceFrom(center) > 16.0)
@@ -3293,6 +3538,106 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 
 			if (undefendedKeyAssetCell != CellStruct::Empty && undefendedKeyAssetCell.DistanceFrom(center) > 16.0)
 				undefendedKeyAssetCell = CellStruct::Empty;
+
+			if (!isNavalBld && v2DirectiveZone > 1 && v2DirectiveZone != centerZone)
+			{
+				anchoredAtMissingRefineryHub = false;
+				refinerySlotCell = CellStruct::Empty;
+
+				if (pBuildingType->Refinery)
+				{
+					ownRefineryCells.clear();
+					nearbyOreCells.clear();
+					nearestOreCell = CellStruct::Empty;
+					oreTreeCell = CellStruct::Empty;
+
+					for (auto const pOwnB : pHouse->Buildings)
+					{
+						if (!pOwnB || pOwnB->InLimbo || !pOwnB->IsAlive || !pOwnB->Type
+							|| pOwnB->Type->Insignificant || pOwnB->Type->InvisibleInGame)
+						{
+							continue;
+						}
+
+						if (!pOwnB->Type->Refinery && !pOwnB->Type->ResourceGatherer && !pOwnB->Type->ResourceDestination)
+							continue;
+
+						const CellStruct rbc = pOwnB->GetMapCoords();
+
+						if (MapClass::Instance.GetMovementZoneType(rbc, MovementZone::Normal, pOwnB->OnBridge) == v2DirectiveZone)
+							ownRefineryCells.push_back(rbc);
+					}
+
+					int bestColonyOreDist = INT_MAX;
+
+					for (int dy = -44; dy <= 44; dy += 2)
+					{
+						for (int dx = -44; dx <= 44; dx += 2)
+						{
+							const CellStruct tc { static_cast<short>(center.X + dx), static_cast<short>(center.Y + dy) };
+							auto const pTC = MapClass::Instance.TryGetCellAt(tc);
+
+							if (!pTC || pTC->GetContainedTiberiumValue() <= 0)
+								continue;
+
+							if (MapClass::Instance.GetMovementZoneType(tc, MovementZone::Normal, false) != v2DirectiveZone)
+								continue;
+
+							nearbyOreCells.push_back(tc);
+
+							bool tooCloseToIslandRef = false;
+
+							for (size_t ri = 0; ri < ownRefineryCells.size(); ++ri)
+							{
+								const CellStruct rc = ownRefineryCells[ri];
+
+								if (std::max(std::abs(tc.X - rc.X), std::abs(tc.Y - rc.Y)) < 12)
+								{
+									tooCloseToIslandRef = true;
+									break;
+								}
+							}
+
+							const int dMan = std::abs(dx) + std::abs(dy) + (tooCloseToIslandRef ? 200 : 0);
+
+							if (dMan < bestColonyOreDist)
+							{
+								bestColonyOreDist = dMan;
+								nearestOreCell = tc;
+							}
+						}
+					}
+
+					if (nearestOreCell != CellStruct::Empty)
+					{
+						int bestTreeDist = INT_MAX;
+
+						for (int ty = -6; ty <= 6; ++ty)
+						{
+							for (int tx = -6; tx <= 6; ++tx)
+							{
+								const CellStruct treeCell {
+									static_cast<short>(nearestOreCell.X + tx),
+									static_cast<short>(nearestOreCell.Y + ty)
+								};
+								auto const pTreeCell = MapClass::Instance.TryGetCellAt(treeCell);
+
+								if (!pTreeCell)
+									continue;
+
+								auto const pTerr = pTreeCell->GetTerrain(false);
+
+								if (pTerr && pTerr->IsAlive && pTerr->Type && pTerr->Type->SpawnsTiberium
+									&& std::abs(tx) + std::abs(ty) < bestTreeDist)
+								{
+									bestTreeDist = std::abs(tx) + std::abs(ty);
+									oreTreeCell = treeCell;
+								}
+							}
+						}
+					}
+				}
+			}
 		}
 		else if (holdingIsland)
 		{
@@ -3766,7 +4111,7 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 			}
 
 			if (pOT->Refinery || pOT->ResourceDestination || pOT->ConstructionYard
-				|| ((pOT->Factory == AbstractType::UnitType || pOT->Factory == AbstractType::InfantryType) && !pOT->Naval))
+				|| (pOT->Factory == AbstractType::UnitType || (pOT->Factory == AbstractType::InfantryType && !pOT->Naval)))
 			{
 				architectCoverAssets.push_back(mid);
 			}
@@ -4277,8 +4622,8 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 						continue;
 				}
 
-				// Neural AI v2 zone directive: stay on the directive's movement zone when set.
-				if (hasV2Directive && v2DirectiveZone >= 0
+				// Neural AI v2 zone directive: stay on the directive's land movement zone when set.
+				if (!isNavalBld && hasV2Directive && v2DirectiveZone > 1
 					&& MapClass::Instance.GetMovementZoneType(candidate, MovementZone::Normal, false) != v2DirectiveZone)
 				{
 					continue;
@@ -4894,6 +5239,9 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 						}
 					}
 
+					if (v2CoastalCrawlActive && pBuildingType->Refinery && v2DirectiveAnchor != CellStruct::Empty)
+						spatialScore -= (std::abs(candidate.X - v2DirectiveAnchor.X) + std::abs(candidate.Y - v2DirectiveAnchor.Y)) * 18;
+
 					if (enableBaseCrawl && radius >= 2 && radius <= 12)
 						spatialScore += 220 + std::clamp(crawlBias / 3, 0, 180);
 				}
@@ -4911,9 +5259,25 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 							spatialScore += 140; // Interlocking crossfire battery bonus!
 					}
 
+					if (v2CrawlGoal != CellStruct::Empty)
+					{
+						const int distToV2Crawl = std::abs(candidate.X - v2CrawlGoal.X) + std::abs(candidate.Y - v2CrawlGoal.Y);
+						spatialScore -= distToV2Crawl * 75;
+
+						if (radius >= 2 && radius <= 12)
+							spatialScore += 220;
+					}
+					else if (hasV2Directive && v2DirectiveAnchor != CellStruct::Empty)
+					{
+						const int distToDir = std::abs(candidate.X - v2DirectiveAnchor.X) + std::abs(candidate.Y - v2DirectiveAnchor.Y);
+						spatialScore -= distToDir * 45;
+
+						if (distToDir >= 2 && distToDir <= 14)
+							spatialScore += 300;
+					}
 					// Priority 1: Directional Defense Placement along active attack
 					// vector (B -> A)
-					if (directionalAttackedBld != CellStruct::Empty && directionalAttacker != CellStruct::Empty)
+					else if (directionalAttackedBld != CellStruct::Empty && directionalAttacker != CellStruct::Empty)
 					{
 						const double dxA = static_cast<double>(directionalAttacker.X - directionalAttackedBld.X);
 						const double dyA = static_cast<double>(directionalAttacker.Y - directionalAttackedBld.Y);
@@ -4952,7 +5316,7 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 
 						spatialScore -= distToAsset * 42;
 
-						if (distToAsset >= 4 && distToAsset <= 9)
+						if (distToAsset >= 3 && distToAsset <= (undefendedKeyAssetIsNaval ? 14 : 9))
 							spatialScore += 280;
 
 						// A gun that shoots up leans toward the side the enemy aircraft come from.
@@ -5067,7 +5431,7 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 						spatialScore -= minDistUncovered * 40;
 					}
 				}
-				else if (isRearProtected && enemyTargetCell != CellStruct::Empty)
+				else if (isRearProtected && (v2CrawlGoal == CellStruct::Empty || isPreciousBld) && enemyTargetCell != CellStruct::Empty)
 				{
 					// Expert 1: Tuck Power Plants, Tech Centers & Superweapons safely
 					// into the rear perimeter away from enemy attacks
@@ -5275,7 +5639,7 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 
 					// Power plants grouped behind the core, in its shadow from the threat side, and
 					// never trailing far out of the base (a raid there blacks the base out).
-					if (isPowerPlantBld && !isSteppingStoneExpander && !isCombatDefense)
+					if (isPowerPlantBld && !isSteppingStoneExpander && (v2CrawlGoal == CellStruct::Empty || isPreciousBld) && !isCombatDefense)
 					{
 						if (architectThreatCell != CellStruct::Empty)
 						{
@@ -6160,6 +6524,7 @@ int NeuralAI::PlaceCompletedBuilding(BuildingClass* pFactory, BuildingClass* pBu
 
 		if (!pBuildingType->Refinery && !supportCopyFoundNoCover)
 			st.BuildingPlacementCooldownUntilFrame[pBuildingType->ArrayIndex] = cdUntil;
+
 		if (pBuildingType->PowerBonus > pBuildingType->PowerDrain && !pBuildingType->IsBaseDefense
 			&& !pHouse->HasLowPower())
 		{
@@ -6169,15 +6534,24 @@ int NeuralAI::PlaceCompletedBuilding(BuildingClass* pFactory, BuildingClass* pBu
 					st.BuildingPlacementCooldownUntilFrame[pOtherBld->ArrayIndex] = cdUntil;
 			}
 		}
-
-		if (FactoryClass* pBldFac
-			= pHouse->GetPrimaryFactory(AbstractType::BuildingType, pBuildingType->Naval, pBuildingType->BuildCat))
+		else if (!pBuildingType->Refinery && !supportCopyFoundNoCover && pBuildingType->IsBaseDefense
+			&& !IsTunnelNetworkBuilding(pBuildingType) && !pHouse->HasLowPower())
 		{
-			if (auto const pCancelled = abstract_cast<BuildingClass*>(pBldFac->Object))
-				NoteBuildingCancel(pHouse->ArrayIndex, pCancelled->Type);
+			const int failedW = pBuildingType->GetFoundationWidth();
+			const int failedH = pBuildingType->GetFoundationHeight(false);
 
-			pBldFac->AbandonProduction();
+			for (auto const pOtherBld : BuildingTypeClass::Array)
+			{
+				if (pOtherBld && pOtherBld->IsBaseDefense && !IsTunnelNetworkBuilding(pOtherBld)
+					&& pOtherBld->GetFoundationWidth() >= failedW
+					&& pOtherBld->GetFoundationHeight(false) >= failedH)
+				{
+					st.BuildingPlacementCooldownUntilFrame[pOtherBld->ArrayIndex] = cdUntil;
+				}
+			}
 		}
+
+		NoteBuildingCancel(pHouse->ArrayIndex, pBuildingType);
 
 		return 0;
 	};
@@ -7656,11 +8030,79 @@ namespace NeuralAIv1Muscles
 			return true;
 
 		std::vector<CellStruct> anchors;
+		anchors.reserve(24);
 
 		for (auto const pCy : pHouse->ConYards)
 		{
-			if (pCy && pCy->IsAlive && !pCy->InLimbo)
-				anchors.push_back(pCy->GetMapCoords());
+			if (!pCy || !pCy->IsAlive || pCy->InLimbo)
+				continue;
+
+			const CellStruct bc = pCy->GetMapCoords();
+			bool tooClose = false;
+
+			for (size_t i = 0; i < anchors.size(); ++i)
+			{
+				if (std::abs(anchors[i].X - bc.X) + std::abs(anchors[i].Y - bc.Y) < 8)
+				{
+					tooClose = true;
+					break;
+				}
+			}
+
+			if (!tooClose)
+				anchors.push_back(bc);
+		}
+
+		for (size_t ai = 0; ai < anchors.size(); ++ai)
+		{
+			const CellStruct anchor = anchors[ai];
+
+			for (int dy = -22; dy <= 22; dy += 2)
+			{
+				for (int dx = -22; dx <= 22; dx += 2)
+				{
+					if (dx * dx + dy * dy > 22 * 22)
+						continue;
+
+					const CellStruct wc { static_cast<short>(anchor.X + dx), static_cast<short>(anchor.Y + dy) };
+					auto const pCell = MapClass::Instance.TryGetCellAt(wc);
+
+					if (pCell && pCell->LandType == LandType::Water && ::IsUsefulWaterCell(wc))
+						return true;
+				}
+			}
+		}
+
+		const size_t firstExtraIdx = anchors.size();
+
+		for (auto const pBld : pHouse->Buildings)
+		{
+			if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type
+				|| pBld->Type->Insignificant || pBld->Type->InvisibleInGame)
+			{
+				continue;
+			}
+
+			if (!pBld->Type->BaseNormal && !pBld->Type->ConstructionYard
+				&& !BuildingTypeExt::IsAIBaseNormal(pBld->Type))
+			{
+				continue;
+			}
+
+			const CellStruct bc = pBld->GetMapCoords();
+			bool tooClose = false;
+
+			for (size_t i = 0; i < anchors.size(); ++i)
+			{
+				if (std::abs(anchors[i].X - bc.X) + std::abs(anchors[i].Y - bc.Y) < 8)
+				{
+					tooClose = true;
+					break;
+				}
+			}
+
+			if (!tooClose)
+				anchors.push_back(bc);
 		}
 
 		if (anchors.empty())
@@ -7671,8 +8113,10 @@ namespace NeuralAIv1Muscles
 				anchors.push_back(fallback);
 		}
 
-		for (auto const& anchor : anchors)
+		for (size_t ai = firstExtraIdx; ai < anchors.size(); ++ai)
 		{
+			const CellStruct anchor = anchors[ai];
+
 			for (int dy = -22; dy <= 22; dy += 2)
 			{
 				for (int dx = -22; dx <= 22; dx += 2)
@@ -7690,6 +8134,251 @@ namespace NeuralAIv1Muscles
 		}
 
 		return false;
+	}
+
+	CellStruct FindNearestCoastalBeachheadAnchorForV2(HouseClass* pHouse) noexcept
+	{
+		if (!pHouse)
+			return CellStruct::Empty;
+
+		CellStruct primaryOrigin = CellStruct::Empty;
+		int primaryZone = -1;
+
+		for (auto const pCy : pHouse->ConYards)
+		{
+			if (!pCy || !pCy->IsAlive || pCy->InLimbo)
+				continue;
+
+			const CellStruct cyc = pCy->GetMapCoords();
+			const int z = MapClass::Instance.GetMovementZoneType(cyc, MovementZone::Normal, pCy->OnBridge);
+
+			if (z > 1)
+			{
+				primaryOrigin = cyc;
+				primaryZone = z;
+				break;
+			}
+		}
+
+		if (primaryZone <= 1)
+		{
+			const CellStruct baseCenter = pHouse->GetBaseCenter();
+
+			if (baseCenter != CellStruct::Empty && MapClass::Instance.CoordinatesLegal(baseCenter))
+			{
+				const int z = MapClass::Instance.GetMovementZoneType(baseCenter, MovementZone::Normal, false);
+
+				if (z > 1)
+				{
+					primaryOrigin = baseCenter;
+					primaryZone = z;
+				}
+			}
+		}
+
+		if (primaryZone <= 1)
+		{
+			for (auto const pBld : pHouse->Buildings)
+			{
+				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type
+					|| pBld->Type->Insignificant || pBld->Type->InvisibleInGame)
+				{
+					continue;
+				}
+
+				if (!pBld->Type->BaseNormal && !pBld->Type->ConstructionYard
+					&& !BuildingTypeExt::IsAIBaseNormal(pBld->Type))
+				{
+					continue;
+				}
+
+				const CellStruct bc = pBld->GetMapCoords();
+				const int z = MapClass::Instance.GetMovementZoneType(bc, MovementZone::Normal, pBld->OnBridge);
+
+				if (z > 1)
+				{
+					primaryOrigin = bc;
+					primaryZone = z;
+					break;
+				}
+			}
+		}
+
+		if (primaryOrigin == CellStruct::Empty || primaryZone <= 1)
+			return CellStruct::Empty;
+
+		std::vector<CellStruct> ownAnchors;
+		ownAnchors.reserve(32);
+		ownAnchors.push_back(primaryOrigin);
+		int minX = primaryOrigin.X;
+		int maxX = primaryOrigin.X;
+		int minY = primaryOrigin.Y;
+		int maxY = primaryOrigin.Y;
+
+		for (auto const pBld : pHouse->Buildings)
+		{
+			if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type
+				|| pBld->Type->Insignificant || pBld->Type->InvisibleInGame)
+			{
+				continue;
+			}
+
+			if (!pBld->Type->BaseNormal && !pBld->Type->ConstructionYard
+				&& !BuildingTypeExt::IsAIBaseNormal(pBld->Type))
+			{
+				continue;
+			}
+
+			const CellStruct bc = pBld->GetMapCoords();
+
+			if (MapClass::Instance.GetMovementZoneType(bc, MovementZone::Normal, pBld->OnBridge) != primaryZone)
+				continue;
+
+			bool tooClose = false;
+
+			for (size_t i = 0; i < ownAnchors.size(); ++i)
+			{
+				if (std::abs(ownAnchors[i].X - bc.X) + std::abs(ownAnchors[i].Y - bc.Y) < 6)
+				{
+					tooClose = true;
+					break;
+				}
+			}
+
+			if (!tooClose)
+			{
+				ownAnchors.push_back(bc);
+
+				if (bc.X < minX)
+					minX = bc.X;
+
+				if (bc.X > maxX)
+					maxX = bc.X;
+
+				if (bc.Y < minY)
+					minY = bc.Y;
+
+				if (bc.Y > maxY)
+					maxY = bc.Y;
+			}
+		}
+
+		constexpr int ScanMargin = 112;
+		const int yStart = std::max(2, minY - ScanMargin);
+		const int yEnd = maxY + ScanMargin;
+		const int xStart = std::max(2, minX - ScanMargin);
+		const int xEnd = maxX + ScanMargin;
+
+		CellStruct bestCell = CellStruct::Empty;
+		int bestCost = INT_MAX;
+
+		for (int cy = yStart; cy <= yEnd; cy += 2)
+		{
+			for (int cx = xStart; cx <= xEnd; cx += 2)
+			{
+				const CellStruct cand { static_cast<short>(cx), static_cast<short>(cy) };
+
+				if (!MapClass::Instance.CoordinatesLegal(cand))
+					continue;
+
+				auto const pCell = MapClass::Instance.TryGetCellAt(cand);
+
+				if (!pCell || pCell->GetBuilding() != nullptr || pCell->GetTerrain(false) != nullptr
+					|| pCell->LandType == LandType::Water || pCell->LandType == LandType::Beach
+					|| pCell->LandType == LandType::Rock || pCell->LandType == LandType::Wall
+					|| pCell->ContainsBridge())
+				{
+					continue;
+				}
+
+				if (MapClass::Instance.GetMovementZoneType(cand, MovementZone::Normal, false) != primaryZone)
+					continue;
+
+				if (!pCell->IsClearToMove(SpeedType::Track, true, true, -1, MovementZone::Normal, -1, false))
+					continue;
+
+				int minOwnDist = INT_MAX;
+
+				for (size_t i = 0; i < ownAnchors.size(); ++i)
+				{
+					const int d = std::abs(cx - ownAnchors[i].X) + std::abs(cy - ownAnchors[i].Y);
+
+					if (d < minOwnDist)
+						minOwnDist = d;
+				}
+
+				bool clear2x2 = true;
+
+				for (int fy = 0; fy <= 1 && clear2x2; ++fy)
+				{
+					for (int fx = 0; fx <= 1; ++fx)
+					{
+						if (fx == 0 && fy == 0)
+							continue;
+
+						const CellStruct fc { static_cast<short>(cx + fx), static_cast<short>(cy + fy) };
+
+						if (!MapClass::Instance.CoordinatesLegal(fc))
+						{
+							clear2x2 = false;
+							break;
+						}
+
+						auto const pFC = MapClass::Instance.TryGetCellAt(fc);
+
+						if (!pFC || pFC->GetBuilding() != nullptr || pFC->GetTerrain(false) != nullptr
+							|| pFC->LandType == LandType::Water || pFC->LandType == LandType::Beach
+							|| pFC->LandType == LandType::Rock || pFC->LandType == LandType::Wall
+							|| pFC->ContainsBridge()
+							|| MapClass::Instance.GetMovementZoneType(fc, MovementZone::Normal, false) != primaryZone)
+						{
+							clear2x2 = false;
+							break;
+						}
+					}
+				}
+
+				const int baseCost = minOwnDist * 12 + (clear2x2 ? 0 : 120);
+
+				if (baseCost >= bestCost)
+					continue;
+
+				bool hasNearbyUsefulWater = false;
+
+				for (int dy = -6; dy <= 6 && !hasNearbyUsefulWater; ++dy)
+				{
+					for (int dx = -6; dx <= 6; ++dx)
+					{
+						if (dx * dx + dy * dy > 36)
+							continue;
+
+						const CellStruct wc { static_cast<short>(cx + dx), static_cast<short>(cy + dy) };
+						auto const pWC = MapClass::Instance.TryGetCellAt(wc);
+
+						if (pWC && pWC->LandType == LandType::Water && ::IsUsefulWaterCell(wc))
+						{
+							hasNearbyUsefulWater = true;
+							break;
+						}
+					}
+				}
+
+				if (!hasNearbyUsefulWater)
+					continue;
+
+				const int threat = std::max(0, ::VisibleEnemyThreatNear(pHouse, cand, 10));
+				const int totalCost = baseCost + threat;
+
+				if (totalCost < bestCost
+					|| (totalCost == bestCost && (cand.Y < bestCell.Y || (cand.Y == bestCell.Y && cand.X < bestCell.X))))
+				{
+					bestCost = totalCost;
+					bestCell = cand;
+				}
+			}
+		}
+
+		return bestCell;
 	}
 
 	bool IsUsefulWaterCellForV2(CellStruct cell) noexcept
@@ -7745,3 +8434,16 @@ namespace NeuralAIv1Muscles
 		return ::SellFactoriesOverDifficultyCap(pHouse, CellStruct::Empty, noStones);
 	}
 } // namespace NeuralAIv1Muscles
+
+namespace NeuralAIv2
+{
+	bool IsBuildingPlacementOnCooldownForV2(const HouseClass* pHouse, int bldTypeIdx) noexcept
+	{
+		if (!pHouse || bldTypeIdx < 0)
+			return false;
+
+		auto const& cooldownMap = ::GetMacroState(const_cast<HouseClass*>(pHouse)).BuildingPlacementCooldownUntilFrame;
+		auto const it = cooldownMap.find(bldTypeIdx);
+		return it != cooldownMap.end() && Unsorted::CurrentFrame < it->second;
+	}
+} // namespace NeuralAIv2
