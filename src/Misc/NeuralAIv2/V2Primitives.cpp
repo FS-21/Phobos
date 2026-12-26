@@ -199,6 +199,42 @@ namespace NeuralAIv2
 			return IsSelfWaterCrosser(pType) || GetConvertSelfWaterCrosserTypeV2(pType) != nullptr;
 		}
 
+		inline bool HasUndefeatedHostileV2(const HouseClass* pHouse) noexcept
+		{
+			if (!pHouse)
+				return false;
+
+			for (auto const pOther : HouseClass::Array)
+			{
+				if (!pOther || pOther == pHouse || pOther->Defeated || pOther->IsNeutral()
+					|| pHouse->IsAlliedWith(pOther) || NeuralAI::IsSpectatorHouse(pOther)
+					|| pOther->IsObserver() || pOther->IsInitiallyObserver())
+				{
+					continue;
+				}
+
+				return true;
+			}
+
+			return false;
+		}
+
+		inline bool IsRemnantHuntActiveV2(const HouseClass* pHouse, const V2SpatialGraph& graph) noexcept
+		{
+			if (!pHouse || pHouse->Buildings.Count < 3 || !HasUndefeatedHostileV2(pHouse))
+				return false;
+
+			const uint8_t nCount = std::min<uint8_t>(graph.NodeCount, static_cast<uint8_t>(MAX_SPATIAL_NODES));
+
+			for (uint8_t n = 0u; n < nCount; ++n)
+			{
+				if (graph.NodeStats[n].EnemyBuildingCost > 0)
+					return false;
+			}
+
+			return true;
+		}
+
 		inline bool IsDeployerVehicle(const FootClass* pFoot) noexcept
 		{
 			if (!pFoot || pFoot->WhatAmI() != AbstractType::Unit)
@@ -2683,8 +2719,13 @@ namespace NeuralAIv2
 
 			if (primitive == V2PrimitiveId::ScoutZone)
 			{
+				const bool remnantHunt = IsRemnantHuntActiveV2(pHouse, graph);
 				static constexpr size_t kMaxScoutsByFrac[4] = { 1u, 2u, 4u, 6u };
-				const size_t maxScouts = kMaxScoutsByFrac[std::clamp(static_cast<int>(forceFrac), 0, 3)];
+				static constexpr size_t kMaxRemnantScoutsByFrac[4] = { 4u, 8u, 14u, 24u };
+				const size_t fracIdx = static_cast<size_t>(std::clamp(static_cast<int>(forceFrac), 0, 3));
+				const size_t maxScouts = remnantHunt
+					? kMaxRemnantScoutsByFrac[fracIdx]
+					: kMaxScoutsByFrac[fracIdx];
 
 				if (keepCount > maxScouts)
 					keepCount = maxScouts;
@@ -5225,17 +5266,28 @@ namespace NeuralAIv2
 		}
 
 		bool anyKnownEnemyBuilding = false;
+		bool anyKnownEnemyOnHomeLand = false;
 
 		for (uint8_t n = 0u; n < nCount; ++n)
 		{
 			if (graph.NodeStats[n].EnemyBuildingCost > 0)
 			{
 				anyKnownEnemyBuilding = true;
-				break;
+
+				if ((graph.EdgeMatrix[0][n] & (EdgeBit::SameGroundZone | EdgeBit::IntactBridge)) != 0u)
+					anyKnownEnemyOnHomeLand = true;
 			}
 		}
 
-		const int maxSimultaneousScouts = anyKnownEnemyBuilding ? 2 : 4;
+		const bool hasUndefeatedHostile = HasUndefeatedHostileV2(pHouse);
+		const bool remnantHuntMode = !anyKnownEnemyBuilding && hasUndefeatedHostile && pHouse->Buildings.Count >= 3;
+		const bool homeClearedEnemyRemains = hasUndefeatedHostile && !anyKnownEnemyOnHomeLand && pHouse->Buildings.Count >= 3;
+		const int maxSimultaneousScouts = remnantHuntMode
+			? 8
+			: (anyKnownEnemyBuilding ? (homeClearedEnemyRemains ? 4 : 2) : 4);
+		const int maxSimultaneousAmphib = homeClearedEnemyRemains ? 3 : 2;
+		const int maxSimultaneousAir = homeClearedEnemyRemains ? 3 : 2;
+		const int maxSimultaneousNaval = remnantHuntMode ? 4 : (homeClearedEnemyRemains ? 3 : 2);
 		BuildingClass* const pNomadMaskCy = !hasEligibleMcv
 			? FindPackableNomadConYardV2(const_cast<HouseClass*>(pHouse), pTaskState, graph, CellStruct::Empty, -1, false)
 			: nullptr;
@@ -5336,6 +5388,9 @@ namespace NeuralAIv2
 			{
 				if (hasEnemy)
 					attackNodes |= bit;
+				else if (remnantHuntMode && (stats.VisionStateQ10 < 1024 || stats.IntelStalenessQ10 >= 128
+					|| (meta.AnchorFlags & AnchorUnscoutedSt) != 0u))
+					attackNodes |= bit;
 				else if (!exploredEmptyOrOwn && (meta.AnchorFlags & (AnchorFrontline | AnchorBridge | AnchorOreField)) != 0u)
 					probeAttackNodes |= bit;
 			}
@@ -5376,7 +5431,7 @@ namespace NeuralAIv2
 			}
 
 			if (n > 0u && activeScoutCount < maxSimultaneousScouts && (activeScoutNodeMask & bit) == 0u
-				&& (stats.IntelStalenessQ10 >= 256 || stats.VisionStateQ10 < 1024
+				&& (stats.IntelStalenessQ10 >= (remnantHuntMode ? 128 : 256) || stats.VisionStateQ10 < 1024
 					|| (meta.AnchorFlags & AnchorUnscoutedSt) != 0u))
 			{
 				scoutNodes |= bit;
@@ -5398,10 +5453,11 @@ namespace NeuralAIv2
 				|| (meta.AnchorFlags & AnchorEnemyBase) != 0u;
 			const bool hasNeutralTech = stats.NeutralTechScore > 0 || (meta.AnchorFlags & AnchorTechBuilding) != 0u;
 			const bool deferBareIslandForHomeOre = pHouse->ConYards.Count < 2
-				&& graph.Intel.FreeOreHomeCount > 0
 				&& !outMasks.HasAnyTransport
 				&& !hasEligibleSelfWaterDeployer
-				&& !hasNomadSelfWaterCy;
+				&& !hasNomadSelfWaterCy
+				&& (graph.Intel.FreeOreHomeCount > 0
+					|| (Unsorted::CurrentFrame < 2700 && graph.Intel.ExploredPctQ10 < 512));
 			const bool islandColonizeOrTech = isUnownedIslandLand
 				&& ((canDeployerCrossWater && !enemyOccupiedForMcv && !deferBareIslandForHomeOre)
 					|| (hasNeutralTech && canFerryReachNode));
@@ -5413,20 +5469,20 @@ namespace NeuralAIv2
 				&& hasEnemy
 				&& (meta.AnchorFlags & AnchorEnemyBase) != 0u;
 
-			if (n > 0u && activeAmphibCount < 2 && (activeAmphibNodeMask & bit) == 0u
+			if (n > 0u && activeAmphibCount < maxSimultaneousAmphib && (activeAmphibNodeMask & bit) == 0u
 				&& meta.GroundZone > 1 && (!exploredEmptyOrOwn || islandColonizeOrTech)
 				&& (crossWaterAssaultLegal || sameLandAirBackdoorLegal))
 			{
 				assaultNodes |= bit;
 			}
 
-			if (activeAirCount < 2 && (activeAirNodeMask & bit) == 0u
+			if (activeAirCount < maxSimultaneousAir && (activeAirNodeMask & bit) == 0u
 				&& (hasEnemy || stats.OwnUnderAttackUrgency > 0))
 			{
 				airNodes |= bit;
 			}
 
-			if (activeNavalCount < 2 && (activeNavalNodeMask & bit) == 0u
+			if (activeNavalCount < maxSimultaneousNaval && (activeNavalNodeMask & bit) == 0u
 				&& (meta.WaterZone > 0 || (meta.AnchorFlags & AnchorNavalOrIsland) != 0u
 					|| stats.EnemyNavalVal > 0 || (n > 0u && hasEnemy)))
 			{
@@ -5498,21 +5554,22 @@ namespace NeuralAIv2
 			const bool expandSlotOpen = activeExpandCount < maxSimultaneousExpands || mcvExpandSlotOpen;
 			const bool waterDeployNode = hasEligibleWaterBldDeployer && meta.WaterZone > 0
 				&& !enemyOccupiedForMcv;
+			const bool allowOffHomeMcvExpand = canDeployerCrossWater && !enemyOccupiedForMcv && !deferBareIslandForHomeOre;
 			const bool validExpandTarget = !excludeHomeExpand
 				&& (!macroSaturated || stats.OwnBuildingCost == 0)
 				&& (stats.OwnBuildingCost > 0
 					|| allyBuildOffNode
 					|| waterDeployNode
 					|| ((meta.AnchorFlags & (AnchorOreField | AnchorNavalOrIsland | AnchorFrontline | AnchorTechBuilding)) != 0u
-						&& (groundReach || stats.OwnBuildingCost > 0 || !enemyOccupiedForMcv))
-					|| (isUnownedIslandLand && canDeployerCrossWater && !enemyOccupiedForMcv));
+						&& (groundReach || stats.OwnBuildingCost > 0 || allowOffHomeMcvExpand))
+					|| (isUnownedIslandLand && allowOffHomeMcvExpand));
 
 			if (expandSlotOpen && validExpandTarget)
 			{
 				const bool canReachExpand = groundReach || stats.OwnBuildingCost > 0
 					|| allyBuildOffNode
 					|| waterDeployNode
-					|| (canDeployerCrossWater && !enemyOccupiedForMcv);
+					|| allowOffHomeMcvExpand;
 
 				if (canReachExpand)
 				{
@@ -5599,10 +5656,11 @@ namespace NeuralAIv2
 		}
 
 		const bool deferMcvAssaultForHomeOre = pHouse->ConYards.Count < 2
-			&& graph.Intel.FreeOreHomeCount > 0
 			&& !outMasks.HasAnyTransport
 			&& !hasEligibleSelfWaterDeployer
-			&& !hasNomadSelfWaterCy;
+			&& !hasNomadSelfWaterCy
+			&& (graph.Intel.FreeOreHomeCount > 0
+				|| (Unsorted::CurrentFrame < 2700 && graph.Intel.ExploredPctQ10 < 512));
 		const uint16_t amphibEligibleMask = deferMcvAssaultForHomeOre
 			? AssaultRoles
 			: static_cast<uint16_t>(AssaultRoles | RoleBit(V2RoleId::HarvesterMCV));
@@ -7263,13 +7321,18 @@ namespace NeuralAIv2
 
 				if (task.Primitive == V2PrimitiveId::ScoutZone)
 				{
+					const bool remnantHunt = IsRemnantHuntActiveV2(pHouse, graph);
+
 					if (distToAnchor <= 6 || IsCellInSightOfV2(pHouse, task.AnchorCell))
 					{
 						task.OutcomeFlags |= OutcomeIntelRevealed | OutcomeSuccess;
-						NeuralAIv1Muscles::SendScoutHome(pHouse, pFoot);
+
+						if (!remnantHunt)
+							NeuralAIv1Muscles::SendScoutHome(pHouse, pFoot);
+
 						task.State = V2TaskState::Completed;
 					}
-					else if (task.Posture == static_cast<uint8_t>(V2Posture::Cautious) && HealthBelowPercent(pFoot, 55))
+					else if (!remnantHunt && task.Posture == static_cast<uint8_t>(V2Posture::Cautious) && HealthBelowPercent(pFoot, 55))
 					{
 						NeuralAIv1Muscles::SendScoutHome(pHouse, pFoot);
 						task.State = V2TaskState::Aborted;
@@ -7699,7 +7762,7 @@ namespace NeuralAIv2
 					{
 						const bool moveOnly = task.Primitive == V2PrimitiveId::RetreatAndRegroup
 							|| task.Primitive == V2PrimitiveId::SpecOpsZone
-							|| task.Primitive == V2PrimitiveId::ScoutZone;
+							|| (task.Primitive == V2PrimitiveId::ScoutZone && !IsRemnantHuntActiveV2(pHouse, graph));
 						const bool sameLandAirborne = task.Primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone
 							&& task.TargetNodeId < graph.NodeCount
 							&& (graph.EdgeMatrix[0][task.TargetNodeId] & (EdgeBit::SameGroundZone | EdgeBit::IntactBridge)) != 0u;
@@ -10422,7 +10485,9 @@ namespace NeuralAIv2
 
 		if (CellClass* const pCell = MapClass::Instance.TryGetCellAt(inlandGoal))
 		{
-			const bool safeMoveOnly = pTask->Primitive == V2PrimitiveId::ScoutZone
+			const bool scoutRemnantHunt = pTask->Primitive == V2PrimitiveId::ScoutZone
+				&& IsRemnantHuntActiveV2(pHouse, GetSpatialGraph(pHouse));
+			const bool safeMoveOnly = (pTask->Primitive == V2PrimitiveId::ScoutZone && !scoutRemnantHunt)
 				|| pTask->Primitive == V2PrimitiveId::RetreatAndRegroup
 				|| isSpecEnterInf;
 

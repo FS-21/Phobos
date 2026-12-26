@@ -2556,6 +2556,7 @@ namespace NeuralAIv2
 
 		uint8_t poolCursor = 0u;
 		int blackoutPowerReserve = 0;
+		int minWarFactoryCost = INT32_MAX;
 
 		// Q0: Buildings
 		if (pHouse->ConYards.Count > 0)
@@ -2629,7 +2630,10 @@ namespace NeuralAIv2
 						}
 
 						hasLegalWarFactory = true;
-						break;
+						const int wfCost = std::max(0, pWf->GetActualCost(pHouse));
+
+						if (wfCost < minWarFactoryCost)
+							minWarFactoryCost = wfCost;
 					}
 				}
 
@@ -3171,14 +3175,15 @@ namespace NeuralAIv2
 							|| (effectiveRefineries > 0 && ownedHarvesters == 0 && pHouse->NumWarFactories == 0
 								&& minAllCost <= money));
 					const bool openingNoWait = !outPool.InBlackout && minAllCost <= money
-						&& (pHouse->NumBarracks == 0 || pHouse->NumWarFactories == 0) && money >= 2500;
+						&& (pHouse->NumBarracks == 0 || pHouse->NumWarFactories == 0)
+						&& money >= std::max(1000, minAllCost);
 					const bool airEmergencyNoWait = severeAirDeficit && hasActiveIncome && !outPool.InBlackout
 						&& minAllCost <= money && ownedAntiAirCapableDefs < 8;
 					const bool firstShipyardNoWait = prioritizeFirstShipyardQ0
 						&& minLegalShipyardCost < INT32_MAX && money >= minLegalShipyardCost;
 					const bool floatingCashNoWait = hasCashOrIncome && !outPool.InBlackout
 						&& minAllCost <= money
-						&& (money >= 5000 || ((effectiveRefineries < 2 || pHouse->NumWarFactories < 2) && money >= 2000));
+						&& (money >= 5000 || ((effectiveRefineries < 2 || pHouse->NumWarFactories < 2) && money >= 1500));
 					const bool noWait = zeroIncNoWait || openingNoWait || airEmergencyNoWait
 						|| firstShipyardNoWait || floatingCashNoWait;
 
@@ -3219,12 +3224,18 @@ namespace NeuralAIv2
 			const bool needObjectiveEngineer = (hasKnownHostileImmuneCapturable && ownedEngineers == 0)
 				|| (knownUncapturedCashTechs > 0
 					&& ownedEngineers < (!hasLegalRefinery ? std::min(8, knownUncapturedCashTechs) : 1));
+			const bool savingForFirstWfQ0 = pHouse->NumWarFactories == 0
+				&& effectiveRefineries >= 1
+				&& minWarFactoryCost < INT32_MAX
+				&& ownedCombatInf >= 6
+				&& money < minWarFactoryCost;
 			const bool q0NeedsCashFromQ1 = !needObjectiveEngineer
 				&& !homeUnderUrgentAttack
-				&& q0BuildingEcoOrFirstWf
-				&& ownedHarvesters <= 2
-				&& (ownedCombatInf >= 4 || pHouse->NumWarFactories == 0)
-				&& money < 1200;
+				&& ((q0BuildingEcoOrFirstWf
+						&& ownedHarvesters <= 2
+						&& (ownedCombatInf >= 4 || pHouse->NumWarFactories == 0)
+						&& money < 1200)
+					|| savingForFirstWfQ0);
 			const bool starveTanksGuard = !needObjectiveEngineer
 				&& (pHouse->NumWarFactories > 0)
 				&& (ownedCombatInf >= 16)
