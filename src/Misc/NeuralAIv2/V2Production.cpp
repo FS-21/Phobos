@@ -1877,6 +1877,7 @@ namespace NeuralAIv2
 		}
 
 		int knownUncapturedTechs = 0;
+		int knownUncapturedCashTechs = 0;
 		bool hasKnownHostileImmuneCapturable = false;
 
 		for (auto const pBld : BuildingClass::Array)
@@ -1893,13 +1894,16 @@ namespace NeuralAIv2
 			if (!isNeutral && !(isHostile && IsEnemyBuildingKnownToV2(pHouse, pBld)))
 				continue;
 
+			if (isNeutral && !IsCellExploredByV2(pHouse, pBld->GetMapCoords()))
+				continue;
+
 			const bool isHostileImmuneObjective = isHostile && pBld->Type->Immune && pBld->Type->Capturable;
 
 			if (isHostileImmuneObjective)
 				hasKnownHostileImmuneCapturable = true;
 
-			const bool isTechLandmark = pBld->Type->ProduceCashAmount > 0
-				|| pBld->Type->ProduceCashStartup > 0
+			const bool isCashTech = pBld->Type->ProduceCashAmount > 0 || pBld->Type->ProduceCashStartup > 0;
+			const bool isTechLandmark = isCashTech
 				|| pBld->Type->Hospital
 				|| pBld->Type->Armory
 				|| (pBld->Type->TechLevel < 0 && !pBld->Type->CanBeOccupied && !pBld->Type->ConstructionYard)
@@ -1907,6 +1911,9 @@ namespace NeuralAIv2
 
 			if (isTechLandmark)
 				knownUncapturedTechs++;
+
+			if (isCashTech)
+				knownUncapturedCashTechs++;
 		}
 
 		int ownedDogs = 0;
@@ -3171,7 +3178,7 @@ namespace NeuralAIv2
 						&& minLegalShipyardCost < INT32_MAX && money >= minLegalShipyardCost;
 					const bool floatingCashNoWait = hasCashOrIncome && !outPool.InBlackout
 						&& minAllCost <= money
-						&& (money >= 5000 || ((effectiveRefineries < 2 || pHouse->NumWarFactories < 2) && money >= 2500));
+						&& (money >= 5000 || ((effectiveRefineries < 2 || pHouse->NumWarFactories < 2) && money >= 2000));
 					const bool noWait = zeroIncNoWait || openingNoWait || airEmergencyNoWait
 						|| firstShipyardNoWait || floatingCashNoWait;
 
@@ -3198,7 +3205,9 @@ namespace NeuralAIv2
 			auto& q1 = outPool.Queues[1];
 			q1.InProgressTypeIdx = inProg[1];
 
-			const bool needObjectiveEngineer = hasKnownHostileImmuneCapturable && ownedEngineers == 0;
+			const bool needObjectiveEngineer = (hasKnownHostileImmuneCapturable && ownedEngineers == 0)
+				|| (knownUncapturedCashTechs > 0
+					&& ownedEngineers < (!hasLegalRefinery ? std::min(8, knownUncapturedCashTechs) : 1));
 			const bool starveTanksGuard = !needObjectiveEngineer
 				&& (pHouse->NumWarFactories > 0)
 				&& (ownedCombatInf >= 16)
@@ -3208,8 +3217,8 @@ namespace NeuralAIv2
 				&& (pHouse->NumWarFactories > 0)
 				&& (inProg[2] < 0)
 				&& (ownedCombatInf >= 6)
-				&& (ownedCombatVehs < 8)
-				&& (money < 1200);
+				&& ((ownedCombatVehs < 8 && money < 1200)
+					|| (effectiveRefineries >= 1 && ownedHarvesters < 2 && money < 1400));
 			const bool shipyardIdleNeedsCash = !needObjectiveEngineer
 				&& (pHouse->NumWarFactories == 0)
 				&& (pHouse->NumShipyards > 0)
@@ -3259,9 +3268,11 @@ namespace NeuralAIv2
 						if (IsSuicideInfantryV2(pInf) && ownedSuicideInf >= 2)
 							continue;
 
-						// v1-parity Engineer cap: scale from 2 up to 5 when uncaptured tech landmarks or capturable
-						// immune objectives exist so V2 can contest multiple captures in parallel.
-						const int maxEngineers = std::clamp(2 + std::min(3, (knownUncapturedTechs + 1) / 2), 2, 5);
+						// Generous Engineer safety fuse (no rigid 2..5 ceiling): allow early engineer rushes,
+						// rapid multi-derrick captures in Oil Control / no-refinery modes, and parallel enemy steals.
+						const int maxEngineers = std::clamp(
+							8 + knownUncapturedTechs + pHouse->NumBarracks * 2 + (!hasLegalRefinery ? 4 : 0),
+							8, 24);
 
 						if (pInf->Engineer && ownedEngineers >= maxEngineers)
 							continue;
