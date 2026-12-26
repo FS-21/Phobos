@@ -5128,6 +5128,7 @@ namespace NeuralAIv2
 		uint32_t assaultNodes = 0u;
 		uint32_t airNodes = 0u;
 		uint32_t navalNodes = 0u;
+		uint32_t probeNavalNodes = 0u;
 		uint32_t specOpsNodes = 0u;
 		uint32_t expandNodes = 0u;
 		uint32_t swNodes = 0u;
@@ -5145,6 +5146,8 @@ namespace NeuralAIv2
 		uint32_t activeAmphibNodeMask = 0u;
 		int activeAirCount = 0;
 		uint32_t activeAirNodeMask = 0u;
+		int activeNavalCount = 0;
+		uint32_t activeNavalNodeMask = 0u;
 		int activeSpecOpsCount = 0;
 		uint32_t activeSpecOpsNodeMask = 0u;
 		int activeExpandCount = 0;
@@ -5206,6 +5209,10 @@ namespace NeuralAIv2
 				case V2PrimitiveId::AirStrikeZone:
 					++activeAirCount;
 					activeAirNodeMask |= nBit;
+					break;
+				case V2PrimitiveId::NavalStrikeZone:
+					++activeNavalCount;
+					activeNavalNodeMask |= nBit;
 					break;
 				case V2PrimitiveId::SpecOpsZone:
 					++activeSpecOpsCount;
@@ -5414,21 +5421,34 @@ namespace NeuralAIv2
 				airNodes |= bit;
 			}
 
-			if (meta.WaterZone > 0 || (meta.AnchorFlags & AnchorNavalOrIsland) != 0u || stats.EnemyNavalVal > 0)
+			if (activeNavalCount < 2 && (activeNavalNodeMask & bit) == 0u
+				&& (meta.WaterZone > 0 || (meta.AnchorFlags & AnchorNavalOrIsland) != 0u
+					|| stats.EnemyNavalVal > 0 || (n > 0u && hasEnemy)))
 			{
-				bool anyShipReaches = false;
+				const bool navalThreatAtHome = (n == 0u) && (stats.EnemyNavalVal > 0 || stats.OwnUnderAttackUrgency > 0);
+				const bool navalHasTargetOrFog = (n > 0u) && (hasEnemy || !exploredEmptyOrOwn);
 
-				for (auto const pShip : eligibleNavalUnits)
+				if (navalThreatAtHome || navalHasTargetOrFog || n > 0u)
 				{
-					if (!NeuralAIv1Muscles::IsOutOfNavalReach(pShip, nodeCell, INT32_MAX))
+					bool anyShipReaches = false;
+
+					for (auto const pShip : eligibleNavalUnits)
 					{
-						anyShipReaches = true;
-						break;
+						if (!NeuralAIv1Muscles::IsOutOfNavalReach(pShip, nodeCell, INT32_MAX))
+						{
+							anyShipReaches = true;
+							break;
+						}
+					}
+
+					if (anyShipReaches)
+					{
+						if (navalThreatAtHome || navalHasTargetOrFog)
+							navalNodes |= bit;
+						else
+							probeNavalNodes |= bit;
 					}
 				}
-
-				if (anyShipReaches)
-					navalNodes |= bit;
 			}
 
 			if (n > 0u && activeSpecOpsCount < 3 && (activeSpecOpsNodeMask & bit) == 0u
@@ -5529,6 +5549,9 @@ namespace NeuralAIv2
 
 		if (scoutNodes == 0u && activeScoutCount < maxSimultaneousScouts)
 			scoutNodes = nonHomeNodesMask & ~activeScoutNodeMask;
+
+		if (navalNodes == 0u)
+			navalNodes = probeNavalNodes;
 
 		if (hasGround && attackNodes != 0u)
 		{
@@ -6431,55 +6454,50 @@ namespace NeuralAIv2
 		}
 		case V2PrimitiveId::NavalStrikeZone:
 		{
-			const bool isHold = task.Posture == static_cast<uint8_t>(V2Posture::HoldOrSpecial);
-
 			TechnoClass* pNavalEnemy = nullptr;
 			int32_t bestNavalScore = INT32_MIN;
 			DWORD bestNavalUid = 0u;
 
-			if (!isHold)
+			for (auto const pTech : TechnoClass::Array)
 			{
-				for (auto const pTech : TechnoClass::Array)
+				if (!pTech || !pTech->IsAlive || pTech->InLimbo || !IsHostileHouse(pHouse, pTech->Owner))
+					continue;
+
+				const CellStruct tc = pTech->GetMapCoords();
+
+				if (ManhattanDist(tc, anchorCell) > 20)
+					continue;
+
+				bool isNavalAsset = false;
+
+				if (pTech->WhatAmI() == AbstractType::Unit)
 				{
-					if (!pTech || !pTech->IsAlive || pTech->InLimbo || !IsHostileHouse(pHouse, pTech->Owner))
-						continue;
+					auto const pU = static_cast<const UnitClass*>(pTech);
 
-					const CellStruct tc = pTech->GetMapCoords();
+					if (pU->Type && pU->Type->Naval && pU->CloakState != CloakState::Cloaked && IsCellKnownToV2(pHouse, tc))
+						isNavalAsset = true;
+				}
+				else if (pTech->WhatAmI() == AbstractType::Building)
+				{
+					auto const pB = static_cast<const BuildingClass*>(pTech);
 
-					if (ManhattanDist(tc, anchorCell) > 20)
-						continue;
+					if (pB->Type && pB->Type->Naval && IsEnemyBuildingKnownToV2(pHouse, pB))
+						isNavalAsset = true;
+				}
 
-					bool isNavalAsset = false;
+				if (!isNavalAsset)
+					continue;
 
-					if (pTech->WhatAmI() == AbstractType::Unit)
-					{
-						auto const pU = static_cast<const UnitClass*>(pTech);
+				int32_t sc = UnitValueEstimate(pTech->GetTechnoType()) - ManhattanDist(tc, anchorCell) * 24;
 
-						if (pU->Type && pU->Type->Naval && pU->CloakState != CloakState::Cloaked && IsCellKnownToV2(pHouse, tc))
-							isNavalAsset = true;
-					}
-					else if (pTech->WhatAmI() == AbstractType::Building)
-					{
-						auto const pB = static_cast<const BuildingClass*>(pTech);
+				if (pTech->WhatAmI() == AbstractType::Building)
+					sc += 1500;
 
-						if (pB->Type && pB->Type->Naval && IsEnemyBuildingKnownToV2(pHouse, pB))
-							isNavalAsset = true;
-					}
-
-					if (!isNavalAsset)
-						continue;
-
-					int32_t sc = UnitValueEstimate(pTech->GetTechnoType()) - ManhattanDist(tc, anchorCell) * 24;
-
-					if (pTech->WhatAmI() == AbstractType::Building)
-						sc += 1500;
-
-					if (!pNavalEnemy || sc > bestNavalScore || (sc == bestNavalScore && pTech->UniqueID < bestNavalUid))
-					{
-						pNavalEnemy = pTech;
-						bestNavalScore = sc;
-						bestNavalUid = pTech->UniqueID;
-					}
+				if (!pNavalEnemy || sc > bestNavalScore || (sc == bestNavalScore && pTech->UniqueID < bestNavalUid))
+				{
+					pNavalEnemy = pTech;
+					bestNavalScore = sc;
+					bestNavalUid = pTech->UniqueID;
 				}
 			}
 
@@ -6501,9 +6519,7 @@ namespace NeuralAIv2
 					}
 				}
 
-				BuildingClass* const pCoastalBld = !isHold
-					? FindNearestDamageableEnemyBuildingV2(pHouse, r.Foot, anchorCell, 18)
-					: nullptr;
+				BuildingClass* const pCoastalBld = FindNearestDamageableEnemyBuildingV2(pHouse, r.Foot, anchorCell, 18);
 
 				if (pCoastalBld && r.RoleId == static_cast<uint8_t>(V2RoleId::NavalSiege))
 				{
@@ -7532,12 +7548,13 @@ namespace NeuralAIv2
 				if (isCombatTask && !pFoot->Target
 					&& (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard))
 				{
+					const int selfBldRadius = (task.Primitive == V2PrimitiveId::NavalStrikeZone) ? 16 : 12;
 					BuildingClass* pTargetBld = (distToAnchor <= 20)
 						? FindNearestDamageableEnemyBuildingV2(pHouse, pFoot, task.AnchorCell, 18, isStandoffArty)
 						: nullptr;
 
 					if (!pTargetBld)
-						pTargetBld = FindNearestDamageableEnemyBuildingV2(pHouse, pFoot, pFoot->GetMapCoords(), 12, isStandoffArty);
+						pTargetBld = FindNearestDamageableEnemyBuildingV2(pHouse, pFoot, pFoot->GetMapCoords(), selfBldRadius, isStandoffArty);
 
 					if (pTargetBld)
 					{
@@ -7591,12 +7608,12 @@ namespace NeuralAIv2
 
 				// Transition arrived units into ZoneHold with synced ArchiveTarget (ZERO 3-cell lease expiry!)
 				// ExpandOrFortifyZone non-deployer escorts also enter ZoneHold so real combat tasks can recruit them.
+				// NavalStrikeZone never enters passive ZoneHold on HoldOrSpecial so fleets keep engaging coastal targets.
 				const bool isHoldPrimitive = task.Primitive == V2PrimitiveId::DefendOrInterceptZone
 					|| task.Primitive == V2PrimitiveId::RetreatAndRegroup
 					|| task.Primitive == V2PrimitiveId::ExpandOrFortifyZone
 					|| (task.Primitive == V2PrimitiveId::AttackZone && task.Posture == static_cast<uint8_t>(V2Posture::HoldOrSpecial))
-					|| (task.Primitive == V2PrimitiveId::HarassEcoZone && task.Posture == static_cast<uint8_t>(V2Posture::HoldOrSpecial))
-					|| (task.Primitive == V2PrimitiveId::NavalStrikeZone && task.Posture == static_cast<uint8_t>(V2Posture::HoldOrSpecial));
+					|| (task.Primitive == V2PrimitiveId::HarassEcoZone && task.Posture == static_cast<uint8_t>(V2Posture::HoldOrSpecial));
 
 				if (isHoldPrimitive && !waitingCrossWater && distToAnchor <= 10)
 				{
@@ -9960,6 +9977,143 @@ namespace NeuralAIv2
 							if (ExecuteTacticalAction(pHouse, mutGraph, force, surgeAction) != V2TaskNone)
 								++wavesLaunched;
 						}
+					}
+				}
+			}
+		}
+
+		// Autonomous naval fleet strike surge (100% fog-fair):
+		// when >= 4 idle combat warships sit unused while 0 NavalStrikeZone tasks are active,
+		// deploy them against the highest-priority reachable enemy naval/coastal node (or
+		// unscouted far water channel if enemy waters have not been spotted yet).
+		if (now >= 180 && (now + pHouse->ArrayIndex * 17) % 90 == 0
+			&& pState->ActiveTasks.size() < V2MaxActiveTasks)
+		{
+			int activeNavalTasks = 0;
+
+			for (auto const& t : pState->ActiveTasks)
+			{
+				if (t.State == V2TaskState::Completed || t.State == V2TaskState::Aborted || t.MemberUids.empty())
+					continue;
+
+				if (t.Primitive == V2PrimitiveId::NavalStrikeZone)
+					++activeNavalTasks;
+			}
+
+			if (activeNavalTasks == 0)
+			{
+				int idleNavalShips = 0;
+				FootClass* pSampleShip = nullptr;
+
+				for (auto const pFoot : FootClass::Array)
+				{
+					if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->InLimbo
+						|| pFoot->Health <= 0 || pFoot->Transporter
+						|| pFoot->Deactivated || pFoot->IsUnderEMP() || pFoot->Target != nullptr)
+					{
+						continue;
+					}
+
+					if (pFoot->CurrentMission != Mission::Guard && pFoot->CurrentMission != Mission::Area_Guard)
+						continue;
+
+					if (pFoot->WhatAmI() != AbstractType::Unit || IsFootLeavingFactory(pFoot)
+						|| IsHarvesterUnit(pFoot) || IsDeployerVehicle(pFoot))
+					{
+						continue;
+					}
+
+					auto const pType = pFoot->GetTechnoType();
+
+					if (!pType || !pType->Naval || pFoot->SlaveOwner != nullptr || pType->Slaved || pType->Insignificant)
+						continue;
+
+					if (pType->Passengers > 0 && !pType->OpenTopped && !pType->Gunner
+						&& !NeuralAIv1Muscles::HasNoManualTransportTags(pType))
+					{
+						continue;
+					}
+
+					const V2RoleId role = GetCachedRoleId(pType);
+
+					if ((RoleBit(role) & NavalRoles) == 0u)
+						continue;
+
+					auto const* const pLease = FindUnitLeaseConst(*pState, pFoot->UniqueID);
+
+					if (pLease && pLease->TaskId != V2TaskNone && !IsRoutineDefendOrZoneHoldV2(pLease))
+						continue;
+
+					++idleNavalShips;
+
+					if (!pSampleShip)
+						pSampleShip = pFoot;
+				}
+
+				if (idleNavalShips >= 4 && pSampleShip != nullptr)
+				{
+					uint8_t bestNavalNode = V2InvalidNode;
+					int32_t bestNavalScore = INT32_MIN;
+					uint8_t bestFogNode = V2InvalidNode;
+					int32_t bestFogDist = -1;
+
+					for (uint8_t ni = 1u; ni < graph.NodeCount && ni < MAX_SPATIAL_NODES; ++ni)
+					{
+						auto const& meta = graph.NodeMeta[ni];
+						auto const& stats = graph.NodeStats[ni];
+						const bool nodeHasEnemy = stats.EnemyNavalVal > 0 || stats.EnemyBuildingCost > 0
+							|| stats.EnemyGroundArmyVal > 0 || (meta.AnchorFlags & AnchorEnemyBase) != 0u;
+						const bool nodeIsWater = meta.WaterZone > 0 || (meta.AnchorFlags & AnchorNavalOrIsland) != 0u;
+
+						if (!nodeHasEnemy && !nodeIsWater)
+							continue;
+
+						const CellStruct nc = SafeNodeCell(graph, ni);
+
+						if (nc == CellStruct::Empty || NeuralAIv1Muscles::IsOutOfNavalReach(pSampleShip, nc, INT32_MAX))
+							continue;
+
+						const int dist = (homeAnchor != CellStruct::Empty) ? ManhattanDist(homeAnchor, nc) : 0;
+
+						if (nodeHasEnemy)
+						{
+							const int32_t sc = stats.EnemyNavalVal * 2 + stats.EnemyBuildingCost
+								+ ((meta.AnchorFlags & AnchorEnemyBase) != 0u ? 4000 : 0) - dist * 12;
+
+							if (bestNavalNode == V2InvalidNode || sc > bestNavalScore)
+							{
+								bestNavalScore = sc;
+								bestNavalNode = ni;
+							}
+						}
+						else if (stats.OwnBuildingCost == 0 && stats.VisionStateQ10 < 1024)
+						{
+							if (dist > bestFogDist)
+							{
+								bestFogDist = dist;
+								bestFogNode = ni;
+							}
+						}
+					}
+
+					const uint8_t chosenNode = (bestNavalNode != V2InvalidNode)
+						? bestNavalNode
+						: ((now >= 300) ? bestFogNode : V2InvalidNode);
+
+					if (chosenNode != V2InvalidNode)
+					{
+						V2SpatialGraph& mutGraph = GetSpatialGraphMutable(pHouse);
+						UpdateOwnForceSummary(pHouse, mutGraph);
+						const V2OwnForceSummary& force = GetForceSummary(pHouse);
+
+						V2TacticalAction navalSurge {};
+						navalSurge.PrimitiveId = static_cast<uint8_t>(V2PrimitiveId::NavalStrikeZone);
+						navalSurge.TargetNodeId = chosenNode;
+						navalSurge.RoleMask = NavalRoles;
+						navalSurge.ForceFrac = static_cast<uint8_t>(V2ForceFrac::Pct75);
+						navalSurge.Posture = static_cast<uint8_t>(V2Posture::Aggressive);
+						navalSurge.IssuedTaskId = V2TaskNone;
+						ExecuteTacticalAction(pHouse, mutGraph, force, navalSurge);
 					}
 				}
 			}

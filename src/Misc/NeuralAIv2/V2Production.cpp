@@ -1780,6 +1780,8 @@ namespace NeuralAIv2
 		knownEnemyAirVal = std::max(knownEnemyAirVal, nodeEnemyAirSum) + knownEnemyAirBases * 1000;
 		const int knownEnemyNavalVal = std::max(std::max<int>(0, graph.Intel.EnemyCategoryVal[3]), nodeEnemyNavalSum)
 			+ knownEnemyNavalBases * 800;
+		const bool enemyNavalIntelPresent = knownEnemyNavalVal > 0 || knownEnemyNavalBases > 0
+			|| !enemyNavalWaterZones.empty();
 		const bool severeAirDeficit = enemyAirPresent
 			&& knownEnemyAirVal >= 1200
 			&& force.OwnAACapacity < knownEnemyAirVal;
@@ -2504,6 +2506,7 @@ namespace NeuralAIv2
 		}
 
 		const bool hasLegalRefinery = minRefCost < INT32_MAX;
+		const bool hasCashOrIncome = hasActiveIncome || (!hasLegalRefinery && money >= 4000);
 		const int ecoReserveCost = (!hasActiveIncome && effectiveRefineries == 0 && minRefCost < INT32_MAX)
 			? minRefCost
 			: ((!hasActiveIncome && effectiveRefineries > 0 && ownedHarvesters == 0 && minHarvCost < INT32_MAX)
@@ -2567,9 +2570,10 @@ namespace NeuralAIv2
 				const bool inProgIsWfRecovery = pInProgBld && pInProgBld->Factory == AbstractType::UnitType && !pInProgBld->Naval;
 				const bool blackoutUnlock = outPool.InBlackout && !inProgPowerPos && !activeBldNearlyDone;
 				const bool refStarveUnlock = outPool.ZeroIncome && effectiveRefineries == 0
+					&& hasLegalRefinery && money < minRefCost
 					&& !inProgIsRefinery && !inProgIsRefPrereqPower && !activeBldNearlyDone;
 				const bool noWfHarvStarveUnlock = outPool.ZeroIncome && effectiveRefineries > 0 && ownedHarvesters == 0
-					&& pHouse->NumWarFactories == 0 && minHarvCost < INT32_MAX
+					&& pHouse->NumWarFactories == 0 && minHarvCost < INT32_MAX && money < minHarvCost
 					&& !inProgIsRefinery && !inProgIsWfRecovery && !inProgPowerPos && !activeBldNearlyDone;
 				zeroIncUnlockQ0 = refStarveUnlock || noWfHarvStarveUnlock;
 
@@ -2807,10 +2811,11 @@ namespace NeuralAIv2
 					}
 
 					// Pre-refinery & zero-harvester anti-softlock: block base defenses, tank bunkers, and non-income
-					// buildings until active income is restored (first refinery or War Factory / FreeUnit refinery).
+					// buildings until active income is restored (first refinery or War Factory / FreeUnit refinery),
+					// but never throttle No-Refinery / Oil-Control modes where no refinery is buildable and cash is ample.
 					if (!outPool.InBlackout && !hasActiveIncome && !isInProg)
 					{
-						if (effectiveRefineries == 0)
+						if (effectiveRefineries == 0 && (hasLegalRefinery || money < 2500))
 						{
 							if (!isCashBld && (pBld->IsBaseDefense || pBld->Bunker || pBld->HasSuperWeapon()))
 								continue;
@@ -2818,7 +2823,7 @@ namespace NeuralAIv2
 							if (cat >= 0 && facCatCounts[static_cast<size_t>(cat)] >= 1)
 								continue;
 						}
-						else if (ownedHarvesters == 0 && pHouse->NumWarFactories == 0 && !isIncomeRec)
+						else if (effectiveRefineries > 0 && ownedHarvesters == 0 && pHouse->NumWarFactories == 0 && !isIncomeRec)
 						{
 							continue;
 						}
@@ -3164,7 +3169,7 @@ namespace NeuralAIv2
 						&& minAllCost <= money && ownedAntiAirCapableDefs < 8;
 					const bool firstShipyardNoWait = prioritizeFirstShipyardQ0
 						&& minLegalShipyardCost < INT32_MAX && money >= minLegalShipyardCost;
-					const bool floatingCashNoWait = hasActiveIncome && !outPool.InBlackout
+					const bool floatingCashNoWait = hasCashOrIncome && !outPool.InBlackout
 						&& minAllCost <= money
 						&& (money >= 5000 || ((effectiveRefineries < 2 || pHouse->NumWarFactories < 2) && money >= 2500));
 					const bool noWait = zeroIncNoWait || openingNoWait || airEmergencyNoWait
@@ -3205,8 +3210,16 @@ namespace NeuralAIv2
 				&& (ownedCombatInf >= 6)
 				&& (ownedCombatVehs < 8)
 				&& (money < 1200);
+			const bool shipyardIdleNeedsCash = !needObjectiveEngineer
+				&& (pHouse->NumWarFactories == 0)
+				&& (pHouse->NumShipyards > 0)
+				&& (inProg[3] < 0)
+				&& anyShipyardUseful
+				&& (ownedCombatInf >= 10)
+				&& (ownedNavalCombatShips < 8)
+				&& (money < 1600);
 
-			if (savingForSoleMcv || savingForMcvFerry || starveTanksGuard || wfIdleNeedsCash)
+			if (savingForSoleMcv || savingForMcvFerry || starveTanksGuard || wfIdleNeedsCash || shipyardIdleNeedsCash)
 			{
 				q1.Open = false;
 				q1.LayerALocked = true;
@@ -3319,9 +3332,9 @@ namespace NeuralAIv2
 					}
 
 					const bool airEmergencyInfNoWait = severeAirDeficit && hasAAInfCand
-						&& hasActiveIncome && !outPool.InBlackout && !savingForSoleMcv && minInfCost <= money;
+						&& hasCashOrIncome && !outPool.InBlackout && !savingForSoleMcv && minInfCost <= money;
 					const bool floatingCashNoWait = airEmergencyInfNoWait
-						|| (hasActiveIncome && !outPool.InBlackout && !savingForSoleMcv
+						|| (hasCashOrIncome && !outPool.InBlackout && !savingForSoleMcv
 							&& money >= 1600 && minInfCost <= money);
 
 					if (floatingCashNoWait)
@@ -3351,7 +3364,8 @@ namespace NeuralAIv2
 				|| pInProgVeh->Weeder || pInProgVeh->Enslaves != nullptr);
 			const bool inProgIsMcv = pInProgVeh && pInProgVeh->DeploysInto && pInProgVeh->DeploysInto->ConstructionYard;
 			const bool harvStarveUnlockQ2 = outPool.ZeroIncome && effectiveRefineries > 0
-				&& ownedHarvesters == 0 && !inProgIsHarvester && !inProgVehNearlyDone;
+				&& ownedHarvesters == 0 && minHarvCost < INT32_MAX && money < minHarvCost
+				&& !inProgIsHarvester && !inProgVehNearlyDone;
 			const bool soleMcvUnlockQ2 = (savingForSoleMcv || needSoleMcv) && !inProgIsMcv && !inProgVehNearlyDone;
 			const bool lockBusyQ2 = pHouse->NumWarFactories > 0 && inProg[2] >= 0
 				&& !soleMcvUnlockQ2 && !harvStarveUnlockQ2;
@@ -3564,8 +3578,10 @@ namespace NeuralAIv2
 								const int landRange = GetLandBombardRangeCellsV2(pUnit);
 								const bool canShellEnemy = landRange > 0 && bestShipyardMinEnemyBldDist <= landRange + 1;
 								const bool allowDefensiveAA = enemyAirPresent && CanUnitShootAirV2(pUnit) && ownedNavalAABoats < 3;
+								const bool allowCoastalEscort = (anyShipyardReachesEnemyShore || enemyNavalIntelPresent)
+									&& ownedNavalCombatShips < 4;
 
-								if (!canShellEnemy && !allowDefensiveAA)
+								if (!canShellEnemy && !allowDefensiveAA && !allowCoastalEscort)
 									continue;
 							}
 						}
@@ -3673,8 +3689,8 @@ namespace NeuralAIv2
 						const bool harvRecNoWait = !hasActiveIncome && effectiveRefineries > 0 && ownedHarvesters == 0
 							&& hasHarvInVehLegal && minHarvCost < INT32_MAX && money >= minHarvCost;
 						const bool airEmergencyVehNoWait = severeAirDeficit && hasAAVehCand
-							&& hasActiveIncome && !outPool.InBlackout && !savingForSoleMcv && minVehCost <= money;
-						const bool floatingCashNoWait = hasActiveIncome && !outPool.InBlackout && !savingForSoleMcv
+							&& hasCashOrIncome && !outPool.InBlackout && !savingForSoleMcv && minVehCost <= money;
+						const bool floatingCashNoWait = hasCashOrIncome && !outPool.InBlackout && !savingForSoleMcv
 							&& money >= 1000 && minVehCost <= money;
 						const bool noWait = soleMcvNow || harvRecNoWait || airEmergencyVehNoWait || floatingCashNoWait;
 
@@ -3741,10 +3757,17 @@ namespace NeuralAIv2
 						}
 					}
 
-					// When enemy subs/ships blockade our coast and outnumber our fleet > 2:1,
-					// cap unarmed surface ferries at 1 while armed warships/ASW vessels are legal in Q3.
-					if (hasArmedNavalCombatInQ3 && ownNavalPower * 2 < knownEnemyNavalVal
-						&& ownedWaterSurfaceTrans >= 1)
+					// When enemy subs/ships blockade our coast and outnumber our fleet > 2:1, OR when contesting
+					// naval waters with < 4 combat warships and no urgent crossing ferry need, keep unarmed
+					// surface ferries capped so Q3 builds warships before extra transports.
+					const bool urgentCrossingForShipCap = !crossingNeedTypes.empty()
+						|| (waitingWaterTotalSize > 0 && idleWaterAirTransTotal == 0);
+					const bool suppressExtraUnarmedFerries = hasArmedNavalCombatInQ3
+						&& ((ownNavalPower * 2 < knownEnemyNavalVal && ownedWaterSurfaceTrans >= 1)
+							|| (!urgentCrossingForShipCap && !mapNeedsWaterTransport && ownedNavalCombatShips < 4)
+							|| (!urgentCrossingForShipCap && ownedNavalCombatShips < 4 && ownedWaterSurfaceTrans >= 1));
+
+					if (suppressExtraUnarmedFerries)
 					{
 						std::erase_if(shipLegal, [](const V2CandEntry& e)
 						{
@@ -3789,21 +3812,23 @@ namespace NeuralAIv2
 					}
 
 					// Suppress idle WAIT immediately when urgent wave ferries or counter-blockade warships are needed and affordable,
-					// while still letting Q3 save for capital ships during pure naval combat when our fleet already leads.
+					// and keep naval shipyards actively producing warships whenever our combat fleet is still below 8 vessels.
 					const bool urgentShipFerryDemand = hasShipTransportCand
 						&& ((mapNeedsWaterTransport && ownedWaterSurfaceTrans == 0 && ownedAirTransports == 0)
 							|| (waitingWaterTotalSize > 0 && idleWaterAirTransTotal == 0)
 							|| !crossingNeedTypes.empty());
-					const bool urgentFerryNoWait = urgentShipFerryDemand && hasActiveIncome
+					const bool urgentFerryNoWait = urgentShipFerryDemand && hasCashOrIncome
 						&& !outPool.InBlackout && !savingForSoleMcv && money >= minShipTransportCost;
 					const bool counterFleetNoWait = (knownEnemyNavalVal > ownNavalPower)
 						&& minArmedWarshipCost < INT32_MAX
-						&& hasActiveIncome && !outPool.InBlackout && !savingForSoleMcv
+						&& hasCashOrIncome && !outPool.InBlackout && !savingForSoleMcv
 						&& money >= minArmedWarshipCost;
-					const int q3NoWaitFloor = std::max(2400, maxShipCost + 400);
+					const int q3NoWaitFloor = (ownedNavalCombatShips < 8 && minArmedWarshipCost < INT32_MAX)
+						? std::max(1200, minArmedWarshipCost)
+						: std::max(2400, maxShipCost + 400);
 					const bool q3NeedsActiveBuild = anyShipyardUseful
-						&& (anyShipyardReachesEnemyNavy || (anyShipyardReachesEnemyShore && ownedNavalCombatShips < 6));
-					const bool floatingCashNoWait = q3NeedsActiveBuild && hasActiveIncome && !outPool.InBlackout
+						&& (anyShipyardReachesEnemyNavy || anyShipyardReachesEnemyShore || enemyNavalIntelPresent);
+					const bool floatingCashNoWait = q3NeedsActiveBuild && hasCashOrIncome && !outPool.InBlackout
 						&& !savingForSoleMcv && money >= q3NoWaitFloor && minShipCost <= money;
 					const bool noWait = urgentFerryNoWait || counterFleetNoWait || floatingCashNoWait;
 
@@ -3937,7 +3962,7 @@ namespace NeuralAIv2
 						&& ((mapNeedsWaterTransport && ownedWaterSurfaceTrans == 0 && ownedAirTransports == 0)
 							|| (waitingWaterTotalSize > 0 && idleWaterAirTransTotal == 0));
 					const bool q4HasActiveDemand = hasCombatAirInQ4 || pendingCarryallDemand > 0 || urgentAirFerryDemand;
-					const bool floatingCashNoWait = hasActiveIncome && !outPool.InBlackout && !savingForSoleMcv
+					const bool floatingCashNoWait = hasCashOrIncome && !outPool.InBlackout && !savingForSoleMcv
 						&& q4HasActiveDemand && money >= 1600 && minAirCost <= money;
 
 					if (floatingCashNoWait)
@@ -4066,8 +4091,10 @@ namespace NeuralAIv2
 
 		int minPowerCost = INT32_MAX;
 		int minRefCost = INT32_MAX;
+		int minHarvRecoveryCost = INT32_MAX;
 
-		if (pHouse->ConYards.Count > 0 && (genuineLowPower || (zeroIncome && effectiveRefineries == 0)))
+		if (pHouse->ConYards.Count > 0 && (genuineLowPower || (zeroIncome && effectiveRefineries == 0)
+			|| (zeroIncome && effectiveRefineries > 0 && ownedHarvesters == 0 && pHouse->NumWarFactories == 0)))
 		{
 			for (auto const pBT : BuildingTypeClass::Array)
 			{
@@ -4091,6 +4118,39 @@ namespace NeuralAIv2
 
 				if (IsRefineryOrMinerBldV2(pBT) && c < minRefCost)
 					minRefCost = c;
+
+				if (zeroIncome && effectiveRefineries > 0 && ownedHarvesters == 0 && pHouse->NumWarFactories == 0)
+				{
+					const bool isWfBld = pBT->Factory == AbstractType::UnitType && !pBT->Naval;
+					const bool isFreeHarvRef = IsRefineryOrMinerBldV2(pBT)
+						&& (pBT->FreeUnit != nullptr || pBT->Enslaves != nullptr || pBT->ResourceGatherer);
+
+					if ((isWfBld || isFreeHarvRef) && c < minHarvRecoveryCost)
+						minHarvRecoveryCost = c;
+				}
+			}
+		}
+
+		if (zeroIncome && effectiveRefineries > 0 && ownedHarvesters == 0 && pHouse->NumWarFactories > 0)
+		{
+			for (auto const pUT : UnitTypeClass::Array)
+			{
+				if (!pUT || pUT->Naval)
+					continue;
+
+				if (!pUT->Harvester && !pUT->ResourceGatherer && !pUT->Weeder && pUT->Enslaves == nullptr)
+					continue;
+
+				if (!NeuralAIv1Muscles::CanBuildUnderHumanRules(pHouse, pUT)
+					|| NeuralAI::PracticeRefusesFactoryType(pHouse, pUT))
+				{
+					continue;
+				}
+
+				const int c = std::max(0, pUT->GetActualCost(pHouse));
+
+				if (c < minHarvRecoveryCost)
+					minHarvRecoveryCost = c;
 			}
 		}
 
@@ -4118,14 +4178,19 @@ namespace NeuralAIv2
 		const bool chosenPowerPos = bldIdx >= 0
 			&& BuildingTypeClass::Array.GetItem(bldIdx) != nullptr
 			&& BuildingTypeClass::Array.GetItem(bldIdx)->PowerBonus > BuildingTypeClass::Array.GetItem(bldIdx)->PowerDrain;
+		// Only abort/refund or hold secondary queues when a legal recovery structure/harvester actually
+		// exists (< INT32_MAX) AND the house is genuinely below its credit cost; never paralyze No-Refinery
+		// modes (e.g. Oil Control where minRefCost == INT32_MAX) or cancel affordable opening buildings.
 		const bool blackoutRefundQ0 = pHouse->HasLowPower()
-			&& (chosenPowerPos || (genuineLowPower && !hasActiveIncome && (minPowerCost == INT32_MAX || money < minPowerCost)));
-		const bool refStarveRefundQ0 = zeroIncome && effectiveRefineries == 0;
+			&& (chosenPowerPos || (genuineLowPower && !hasActiveIncome && minPowerCost < INT32_MAX && money < minPowerCost));
+		const bool refStarveRefundQ0 = zeroIncome && effectiveRefineries == 0
+			&& minRefCost < INT32_MAX && money < minRefCost;
 		const bool noWfHarvStarveRefundQ0 = zeroIncome && effectiveRefineries > 0 && ownedHarvesters == 0
-			&& pHouse->NumWarFactories == 0;
-		const bool harvStarveQ2 = zeroIncome && effectiveRefineries > 0 && ownedHarvesters == 0;
+			&& pHouse->NumWarFactories == 0 && minHarvRecoveryCost < INT32_MAX && money < minHarvRecoveryCost;
+		const bool harvStarveQ2 = zeroIncome && effectiveRefineries > 0 && ownedHarvesters == 0
+			&& pHouse->NumWarFactories > 0 && minHarvRecoveryCost < INT32_MAX && money < minHarvRecoveryCost;
 		const bool holdSecondaryQueues = harvStarveQ2 || savingForSoleMcv
-			|| (refStarveRefundQ0 && (minRefCost == INT32_MAX || money < minRefCost));
+			|| refStarveRefundQ0 || noWfHarvStarveRefundQ0;
 
 		if (zeroIncome && money < 1500)
 		{
