@@ -1429,8 +1429,18 @@ namespace NeuralAIv2
 		if (!pHouse || pHouse->Defeated)
 			return;
 
-		// Enforce factory difficulty caps cleanly at Layer A
-		NeuralAIv1Muscles::SellFactoriesOverDifficultyCap(pHouse);
+		const bool campaignRestricted = NeuralAI::IsCampaignRestricted(pHouse);
+
+		// Enforce factory difficulty caps cleanly at Layer A (never dismantle pre-placed campaign bases)
+		if (!campaignRestricted)
+			NeuralAIv1Muscles::SellFactoriesOverDifficultyCap(pHouse);
+
+		// Progressive unit tier ramp (v1 parity for human Skirmish / Multiplayer / Campaign fairness):
+		// disabled during trainer runs so RL training and automated evaluations are never handicapped.
+		const bool enforceUnitTierCap = !V2HeadlessMode && V2TrainSlot < 0 && !NeuralAI::V2ExclusiveHeadless;
+
+		if (enforceUnitTierCap)
+			NeuralAIv1Muscles::UpdateUnitTierCapForV2(pHouse);
 
 		const int money = pHouse->Available_Money();
 		const int rawParentIdx = pHouse->Type ? pHouse->Type->FindParentCountryIndex() : -1;
@@ -2459,7 +2469,9 @@ namespace NeuralAIv2
 			&& (ownedCarryalls < MaxCarryallSafetyFuse)
 			&& (ownedCarryalls == 0 || pendingCarryallDemand > 0);
 
-		const bool hasActiveIncome = (ownedHarvesters > 0 && effectiveRefineries > 0) || ownedCashProduces > 0;
+		const bool hasActiveIncome = campaignRestricted
+			|| (ownedHarvesters > 0 && effectiveRefineries > 0)
+			|| ownedCashProduces > 0;
 		// Distinguish genuine power deficit from temporary Spy/EMP PowerBlackoutTimer (where engine forces PowerOutput=0
 		// even when ample power plants already exist, so building more plants cannot end the timer).
 		const bool isTimedPowerBlackout = pHouse->PowerBlackoutTimer.GetTimeLeft() > 0;
@@ -2595,7 +2607,7 @@ namespace NeuralAIv2
 		int rebuildMcvIdx = -1;
 		int rebuildMcvCost = INT32_MAX;
 
-		if (pHouse->NumConYards == 0 && ownsUndeployedMcv == 0 && pHouse->NumWarFactories > 0)
+		if (!campaignRestricted && pHouse->NumConYards == 0 && ownsUndeployedMcv == 0 && pHouse->NumWarFactories > 0)
 		{
 			for (auto const pUnit : UnitTypeClass::Array)
 			{
@@ -2660,7 +2672,35 @@ namespace NeuralAIv2
 					lockBusyQ0 = true;
 			}
 
-			if (lockBusyQ0)
+			if (campaignRestricted)
+			{
+				// Campaign restriction (v1 parity): only build unplaced entries from Base.BaseNodes
+				// and let the vanilla engine place them on the map's predefined node coordinates.
+				int16_t nodeTarget = -1;
+
+				for (int i = 0; i < pHouse->Base.BaseNodes.Count; ++i)
+				{
+					const auto& node = pHouse->Base.BaseNodes.Items[i];
+
+					if (!node.Placed && node.BuildingTypeIndex >= 0
+						&& node.BuildingTypeIndex < BuildingTypeClass::Array.Count)
+					{
+						auto const pBldType = BuildingTypeClass::Array.GetItem(node.BuildingTypeIndex);
+
+						if (pBldType && pHouse->CanBuild(pBldType, false, false) == CanBuildResult::Buildable)
+						{
+							nodeTarget = static_cast<int16_t>(node.BuildingTypeIndex);
+							break;
+						}
+					}
+				}
+
+				q0.Open = false;
+				q0.LayerALocked = true;
+				q0.LayerAForcedTypeIdx = nodeTarget;
+				outPool.LayerAMask |= (1u << 0);
+			}
+			else if (lockBusyQ0)
 			{
 				q0.Open = false;
 				q0.LayerALocked = true;
@@ -3359,6 +3399,9 @@ namespace NeuralAIv2
 					if (!isInProg && NeuralAIv1Muscles::IsProductionBanned(pHouse, 2, pInf->ArrayIndex))
 						continue;
 
+					if (enforceUnitTierCap && !isInProg && !NeuralAIv1Muscles::IsUnitTierAllowedForV2(pHouse, pInf))
+						continue;
+
 					// v1-Inspired Infantry Support Caps: prevent Dog/Suicide/Engineer/Spy/idle-AA spam so Q1 builds real troops
 					if (!isInProg)
 					{
@@ -3514,10 +3557,16 @@ namespace NeuralAIv2
 					if (!isInProg && NeuralAIv1Muscles::IsProductionBanned(pHouse, banQueue, pUnit->ArrayIndex))
 						continue;
 
+					if (enforceUnitTierCap && !isInProg && !NeuralAIv1Muscles::IsUnitTierAllowedForV2(pHouse, pUnit))
+						continue;
+
 					const bool isMcv = pUnit->DeploysInto && pUnit->DeploysInto->ConstructionYard;
 
 					if (isMcv && !isInProg)
 					{
+						if (campaignRestricted)
+							continue;
+
 						const int ownedCyOfThisType = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pUnit->DeploysInto, pHouse);
 						const bool rebuildMissingFactionCy = (ownedCyOfThisType == 0) && (pHouse->ConYards.Count < 8);
 						const int baseMaxNativeCy = effectiveRefineries >= 6 ? 6 : (effectiveRefineries >= 3 ? 4 : 3);
@@ -3571,6 +3620,9 @@ namespace NeuralAIv2
 					{
 						if (IsBaseDeployerUnitV2(pUnit))
 						{
+							if (campaignRestricted)
+								continue;
+
 							auto const pDepBld = pUnit->DeploysInto;
 							const bool deploysWaterBld = IsWaterBuildingDeployerV2(pUnit);
 
@@ -4001,6 +4053,9 @@ namespace NeuralAIv2
 					if (!isInProg && NeuralAIv1Muscles::IsProductionBanned(pHouse, 4, pAir->ArrayIndex))
 						continue;
 
+					if (enforceUnitTierCap && !isInProg && !NeuralAIv1Muscles::IsUnitTierAllowedForV2(pHouse, pAir))
+						continue;
+
 					// Airport Dock Overflow Hard Shield: never queue dock-bound aircraft when docks are full
 					if (!isInProg && (pAir->AirportBound || pAir->Dock.Count > 0)
 						&& ownedDockingAircraft >= pHouse->AirportDocks)
@@ -4199,8 +4254,11 @@ namespace NeuralAIv2
 				ownsUndeployedMcv++;
 		}
 
+		const bool campaignRestricted = NeuralAI::IsCampaignRestricted(pHouse);
 		const int effectiveRefineries = ownedRefineries + mobileRefineries;
-		const bool hasActiveIncome = (ownedHarvesters > 0 && effectiveRefineries > 0) || ownedCashProduces > 0;
+		const bool hasActiveIncome = campaignRestricted
+			|| (ownedHarvesters > 0 && effectiveRefineries > 0)
+			|| ownedCashProduces > 0;
 		const bool zeroIncome = !hasActiveIncome;
 		const bool isTimedBlackout = pHouse->PowerBlackoutTimer.GetTimeLeft() > 0;
 		const int effPowerOut = isTimedBlackout ? std::max(pHouse->PowerOutput, nominalPowerOutput) : pHouse->PowerOutput;
@@ -4273,7 +4331,7 @@ namespace NeuralAIv2
 
 		int rebuildMcvCost = INT32_MAX;
 
-		if (pHouse->NumConYards == 0 && ownsUndeployedMcv == 0 && pHouse->NumWarFactories > 0)
+		if (!campaignRestricted && pHouse->NumConYards == 0 && ownsUndeployedMcv == 0 && pHouse->NumWarFactories > 0)
 		{
 			for (auto const pUT : UnitTypeClass::Array)
 			{
@@ -4298,7 +4356,7 @@ namespace NeuralAIv2
 		// Only abort/refund or hold secondary queues when a legal recovery structure/harvester actually
 		// exists (< INT32_MAX) AND the house is genuinely below its credit cost; never paralyze No-Refinery
 		// modes (e.g. Oil Control where minRefCost == INT32_MAX) or cancel affordable opening buildings.
-		const bool blackoutRefundQ0 = pHouse->HasLowPower()
+		const bool blackoutRefundQ0 = !campaignRestricted && pHouse->HasLowPower()
 			&& (chosenPowerPos || (genuineLowPower && !hasActiveIncome && minPowerCost < INT32_MAX && money < minPowerCost));
 		const bool refStarveRefundQ0 = zeroIncome && effectiveRefineries == 0
 			&& minRefCost < INT32_MAX && money < minRefCost;
@@ -4444,7 +4502,8 @@ namespace NeuralAIv2
 
 		const int32_t hSlot = pHouse->ArrayIndex;
 		const int32_t nowFrame = Unsorted::CurrentFrame;
-		const bool isCashStarvedZeroIncome = (refStarveRefundQ0 || noWfHarvStarveRefundQ0 || harvStarveQ2)
+		const bool isCashStarvedZeroIncome = !campaignRestricted
+			&& (refStarveRefundQ0 || noWfHarvStarveRefundQ0 || harvStarveQ2)
 			&& !hasRecoveryBuildInProg;
 
 		if (hSlot >= 0 && hSlot < static_cast<int32_t>(MAX_HOUSES))

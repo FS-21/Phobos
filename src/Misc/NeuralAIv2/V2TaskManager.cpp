@@ -281,7 +281,7 @@ namespace NeuralAIv2
 		if (!pHouse || !IsValidHouseIndex(pHouse->ArrayIndex))
 			return false;
 
-		if (!NeuralAI::IsEnabledForHouse(pHouse) || NeuralAI::IsCampaignRestricted(pHouse))
+		if (!NeuralAI::IsEnabledForHouse(pHouse))
 			return false;
 
 		const int lifeSlot = GetHousePolicySlot(pHouse);
