@@ -5451,7 +5451,13 @@ namespace NeuralAIv2
 				}
 			}
 
-			if (n > 0u && activeSpecOpsCount < 3 && (activeSpecOpsNodeMask & bit) == 0u
+			const int maxSimultaneousSpecOps =
+				(graph.Intel.NeutralTechHomeCount + graph.Intel.NeutralTechIslandCount >= 4
+					|| hostileImmuneCapturableNodeMask != 0u)
+				? 6
+				: 4;
+
+			if (n > 0u && activeSpecOpsCount < maxSimultaneousSpecOps && (activeSpecOpsNodeMask & bit) == 0u
 				&& (groundReach || hasInfantryWaterTransport || canFerryReachNode))
 			{
 				const bool hasTechTarget = stats.NeutralTechScore > 0
@@ -9983,10 +9989,10 @@ namespace NeuralAIv2
 		}
 
 		// Autonomous naval fleet strike surge (100% fog-fair):
-		// when >= 4 idle combat warships sit unused while 0 NavalStrikeZone tasks are active,
-		// deploy them against the highest-priority reachable enemy naval/coastal node (or
-		// unscouted far water channel if enemy waters have not been spotted yet).
-		if (now >= 180 && (now + pHouse->ArrayIndex * 17) % 90 == 0
+		// wait until a cohesive fleet (>= 7 combat warships with >= 80% parity vs known enemy navy,
+		// or >= 12 idle warships) is assembled while 0 NavalStrikeZone tasks are active, then commit
+		// the full fleet (Pct100) rather than feeding 4 stragglers piecemeal into defending fleets.
+		if (now >= 450 && (now + pHouse->ArrayIndex * 17) % 90 == 0
 			&& pState->ActiveTasks.size() < V2MaxActiveTasks)
 		{
 			int activeNavalTasks = 0;
@@ -10003,6 +10009,7 @@ namespace NeuralAIv2
 			if (activeNavalTasks == 0)
 			{
 				int idleNavalShips = 0;
+				int32_t idleNavalValue = 0;
 				FootClass* pSampleShip = nullptr;
 
 				for (auto const pFoot : FootClass::Array)
@@ -10045,12 +10052,17 @@ namespace NeuralAIv2
 						continue;
 
 					++idleNavalShips;
+					idleNavalValue += UnitValueEstimate(pType);
 
 					if (!pSampleShip)
 						pSampleShip = pFoot;
 				}
 
-				if (idleNavalShips >= 4 && pSampleShip != nullptr)
+				const int32_t knownEnemyFleetVal = std::max<int32_t>(0, graph.Intel.EnemyCategoryVal[3]);
+				const bool hasNavalMass = (idleNavalShips >= 12)
+					|| (idleNavalShips >= 7 && (knownEnemyFleetVal == 0 || idleNavalValue * 5 >= knownEnemyFleetVal * 4));
+
+				if (hasNavalMass && pSampleShip != nullptr)
 				{
 					uint8_t bestNavalNode = V2InvalidNode;
 					int32_t bestNavalScore = INT32_MIN;
@@ -10098,7 +10110,7 @@ namespace NeuralAIv2
 
 					const uint8_t chosenNode = (bestNavalNode != V2InvalidNode)
 						? bestNavalNode
-						: ((now >= 300) ? bestFogNode : V2InvalidNode);
+						: ((now >= 600) ? bestFogNode : V2InvalidNode);
 
 					if (chosenNode != V2InvalidNode)
 					{
@@ -10110,7 +10122,7 @@ namespace NeuralAIv2
 						navalSurge.PrimitiveId = static_cast<uint8_t>(V2PrimitiveId::NavalStrikeZone);
 						navalSurge.TargetNodeId = chosenNode;
 						navalSurge.RoleMask = NavalRoles;
-						navalSurge.ForceFrac = static_cast<uint8_t>(V2ForceFrac::Pct75);
+						navalSurge.ForceFrac = static_cast<uint8_t>(V2ForceFrac::Pct100);
 						navalSurge.Posture = static_cast<uint8_t>(V2Posture::Aggressive);
 						navalSurge.IssuedTaskId = V2TaskNone;
 						ExecuteTacticalAction(pHouse, mutGraph, force, navalSurge);

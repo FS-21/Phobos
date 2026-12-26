@@ -2262,7 +2262,8 @@ namespace NeuralAIv2
 			}
 		}
 
-		// Count active ore nodes controlled by own vs best enemy from spatial graph nodes
+		// Count active economic nodes (ore fields + cash-generating tech structures such as Oil Derricks)
+		// controlled by own vs best enemy so PPO receives map-control reward on both Ore and Oil-Control modes.
 		uint16_t ownOreNodes = 0u;
 		uint16_t oppOreNodes = 0u;
 		uint16_t totalOreNodes = 0u;
@@ -2270,17 +2271,21 @@ namespace NeuralAIv2
 
 		for (uint8_t i = 0u; i < nodeCount; ++i)
 		{
-			if ((graph.NodeMeta[i].AnchorFlags & AnchorOreField) == 0u)
-				continue;
+			const bool isActiveOre = (graph.NodeMeta[i].AnchorFlags & AnchorOreField) != 0u
+				&& (graph.NodeStats[i].FogFairOreVal > 0 || graph.NodeStats[i].OreSpawnerFlag);
+			const bool isCashTech = (graph.NodeMeta[i].AnchorFlags & AnchorTechBuilding) != 0u
+				&& (graph.NodeStats[i].NeutralTechScore >= 60
+					|| graph.NodeStats[i].OwnRefineryCount > 0
+					|| graph.NodeStats[i].EnemyEcoVal > 0);
 
-			if (graph.NodeStats[i].FogFairOreVal <= 0 && !graph.NodeStats[i].OreSpawnerFlag)
+			if (!isActiveOre && !isCashTech)
 				continue;
 
 			totalOreNodes++;
 
-			if (graph.NodeStats[i].OwnRefineryCount > 0 || graph.NodeStats[i].OwnGroundPower > 300)
+			if (graph.NodeStats[i].OwnRefineryCount > 0 || (isActiveOre && graph.NodeStats[i].OwnGroundPower > 300))
 				ownOreNodes++;
-			else if (graph.NodeStats[i].EnemyEcoVal > 0 || graph.NodeStats[i].EnemyGroundArmyVal > 300)
+			else if (graph.NodeStats[i].EnemyEcoVal > 0 || (isActiveOre && graph.NodeStats[i].EnemyGroundArmyVal > 300))
 				oppOreNodes++;
 		}
 

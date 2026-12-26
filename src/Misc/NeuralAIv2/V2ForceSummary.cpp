@@ -707,7 +707,7 @@ namespace NeuralAIv2
 					if (pBT->ConstructionYard)
 						st.OwnConYardOrMcvCount++;
 
-					if (pBT->Refinery || pBT->ResourceDestination)
+					if (pBT->Refinery || pBT->ResourceDestination || pBT->ProduceCashAmount > 0)
 						st.OwnRefineryCount++;
 
 					if (pBT->Factory != AbstractType::None)

@@ -2456,6 +2456,8 @@ namespace NeuralAIv2
 			}
 
 			// Tier 5: Fog-fair explored ore fields
+			int32_t exploredOreFieldCount = 0;
+
 			for (const auto& block : oreMem.Blocks)
 			{
 				if (!IsOreBlockExploredByV2(pHouse, block))
@@ -2466,11 +2468,97 @@ namespace NeuralAIv2
 				if (val <= 0 && !block.HasSpawnerTree)
 					continue;
 
+				++exploredOreFieldCount;
 				const int32_t z = MapClass::Instance.GetMovementZoneType(block.AnchorCell, MovementZone::Normal, false);
 				const int32_t dist = ChebDistCells(block.AnchorCell, graph.HomeAnchor);
 				const int32_t sc = 1800 + val / 50 + (block.HasSpawnerTree ? 600 : 0)
 					+ (z == graph.HomeGroundZone ? 400 : 200) - dist * 5;
 				raw.push_back({ block.AnchorCell, AnchorOreField, 5u, sc, -1, -1, block.BlockKey });
+			}
+
+			// Tier 5b: Fog-fair local expansion frontier scouting (zero shroud peeking):
+			// when fewer than 3 explored ore fields are known (e.g. early Standard, S15, or Oil Control),
+			// inject up to 2 well-separated shrouded passable land frontier spots 16..52 cells from home
+			// so ScoutZone reveals natural expansion ore fields and Oil Derricks even after spotting the enemy.
+			if (exploredOreFieldCount < 3 && graph.HomeAnchor != CellStruct::Empty)
+			{
+				struct LocalFrontierSpot
+				{
+					CellStruct Cell;
+					int32_t Score;
+				};
+
+				std::vector<LocalFrontierSpot> localSpots;
+				const LTRBStruct bounds = SafeMapBounds();
+				const int32_t minY = std::max<int32_t>(bounds.Top + 8, graph.HomeAnchor.Y - 52);
+				const int32_t maxY = std::min<int32_t>(bounds.Bottom - 8, graph.HomeAnchor.Y + 52);
+				const int32_t minX = std::max<int32_t>(bounds.Left + 8, graph.HomeAnchor.X - 52);
+				const int32_t maxX = std::min<int32_t>(bounds.Right - 8, graph.HomeAnchor.X + 52);
+
+				for (int32_t y = minY; y <= maxY; y += 12)
+				{
+					for (int32_t x = minX; x <= maxX; x += 12)
+					{
+						const CellStruct c { static_cast<short>(x), static_cast<short>(y) };
+
+						if (!MapClass::Instance.IsWithinUsableArea(c, true) || IsCellExploredByV2(pHouse, c))
+							continue;
+
+						const int32_t d = ChebDistCells(c, graph.HomeAnchor);
+
+						if (d < 16 || d > 52)
+							continue;
+
+						const auto* pC = MapClass::Instance.TryGetCellAt(c);
+
+						if (!pC || pC->LandType == LandType::Water || pC->LandType == LandType::Rock)
+							continue;
+
+						const int32_t z = MapClass::Instance.GetMovementZoneType(c, MovementZone::Normal, false);
+
+						if (z <= 1)
+							continue;
+
+						const int32_t sameLandBonus = (graph.HomeGroundZone > 1 && z == graph.HomeGroundZone) ? 500 : 0;
+						localSpots.push_back({ c, 1750 + sameLandBonus - d * 12 });
+					}
+				}
+
+				std::sort(localSpots.begin(), localSpots.end(), [](const LocalFrontierSpot& a, const LocalFrontierSpot& b)
+				{
+					if (a.Score != b.Score)
+						return a.Score > b.Score;
+
+					if (a.Cell.Y != b.Cell.Y)
+						return a.Cell.Y < b.Cell.Y;
+
+					return a.Cell.X < b.Cell.X;
+				});
+
+				std::vector<CellStruct> pickedLocal;
+
+				for (const auto& sp : localSpots)
+				{
+					if (pickedLocal.size() >= 2u)
+						break;
+
+					bool tooClose = false;
+
+					for (const auto& prev : pickedLocal)
+					{
+						if (DistSqCells(sp.Cell, prev) < 324)
+						{
+							tooClose = true;
+							break;
+						}
+					}
+
+					if (tooClose)
+						continue;
+
+					pickedLocal.push_back(sp.Cell);
+					raw.push_back({ sp.Cell, AnchorUnscoutedSt, 5u, sp.Score, -1, -1, -1 });
+				}
 			}
 
 			// Tier 6: Fog-fair explored neutral/own capturable tech structures + cached known enemy tech structures
@@ -3096,8 +3184,8 @@ namespace NeuralAIv2
 						st.EnemyKeyBuildingCount++;
 					}
 
-					if (eb.Type->Refinery || eb.Type->ResourceDestination)
-						st.EnemyEcoVal += std::max<int32_t>(500, eb.Type->Cost);
+					if (eb.Type->Refinery || eb.Type->ResourceDestination || eb.Type->ProduceCashAmount > 0)
+						st.EnemyEcoVal += std::max<int32_t>(500, eb.Type->Cost > 0 ? eb.Type->Cost : 1500);
 
 					if (eb.Type->IsBaseDefense)
 					{
