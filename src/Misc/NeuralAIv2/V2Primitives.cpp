@@ -5397,8 +5397,13 @@ namespace NeuralAIv2
 			const bool enemyOccupiedForMcv = stats.EnemyBuildingCost > 0 || stats.EnemyGroundArmyVal > 500
 				|| (meta.AnchorFlags & AnchorEnemyBase) != 0u;
 			const bool hasNeutralTech = stats.NeutralTechScore > 0 || (meta.AnchorFlags & AnchorTechBuilding) != 0u;
+			const bool deferBareIslandForHomeOre = pHouse->ConYards.Count < 2
+				&& graph.Intel.FreeOreHomeCount > 0
+				&& !outMasks.HasAnyTransport
+				&& !hasEligibleSelfWaterDeployer
+				&& !hasNomadSelfWaterCy;
 			const bool islandColonizeOrTech = isUnownedIslandLand
-				&& ((canDeployerCrossWater && !enemyOccupiedForMcv)
+				&& ((canDeployerCrossWater && !enemyOccupiedForMcv && !deferBareIslandForHomeOre)
 					|| (hasNeutralTech && canFerryReachNode));
 			const bool crossWaterAssaultLegal = !groundReach
 				&& (waterCross || canFerryReachNode || hasAmphibOrAirTransport
@@ -5593,7 +5598,16 @@ namespace NeuralAIv2
 			outMasks.LegalNodeMaskByPrim[static_cast<size_t>(V2PrimitiveId::ScoutZone)] = scoutNodes;
 		}
 
-		if ((scoutEligibleRoles & (AssaultRoles | RoleBit(V2RoleId::HarvesterMCV))) != 0u
+		const bool deferMcvAssaultForHomeOre = pHouse->ConYards.Count < 2
+			&& graph.Intel.FreeOreHomeCount > 0
+			&& !outMasks.HasAnyTransport
+			&& !hasEligibleSelfWaterDeployer
+			&& !hasNomadSelfWaterCy;
+		const uint16_t amphibEligibleMask = deferMcvAssaultForHomeOre
+			? AssaultRoles
+			: static_cast<uint16_t>(AssaultRoles | RoleBit(V2RoleId::HarvesterMCV));
+
+		if ((scoutEligibleRoles & amphibEligibleMask) != 0u
 			&& (hasAmphibOrAirTransport || anyFerryReachNode || hasEligibleSelfWaterDeployer || hasNomadSelfWaterCy
 				|| (outMasks.HasAnyTransport && hasWaterCrossNode))
 			&& assaultNodes != 0u)
@@ -5664,7 +5678,15 @@ namespace NeuralAIv2
 		case V2PrimitiveId::ScoutZone:
 			return static_cast<uint16_t>(nonEngSpyIdleRoles & ScoutRoles);
 		case V2PrimitiveId::AmphibiousOrAirborneAssaultZone:
-			return static_cast<uint16_t>(nonEngSpyIdleRoles & (AssaultRoles | RoleBit(V2RoleId::HarvesterMCV)));
+		{
+			const bool allowMcvInAssault = baseMasks.HasAnyTransport
+				|| graph.Intel.FreeOreHomeCount <= 0
+				|| (pHouse && pHouse->ConYards.Count >= 2);
+			const uint16_t mask = allowMcvInAssault
+				? static_cast<uint16_t>(AssaultRoles | RoleBit(V2RoleId::HarvesterMCV))
+				: AssaultRoles;
+			return static_cast<uint16_t>(nonEngSpyIdleRoles & mask);
+		}
 		case V2PrimitiveId::AirStrikeZone:
 			return static_cast<uint16_t>(idleRoles & AirRoles);
 		case V2PrimitiveId::NavalStrikeZone:

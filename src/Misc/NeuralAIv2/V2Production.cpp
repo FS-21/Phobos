@@ -3205,9 +3205,26 @@ namespace NeuralAIv2
 			auto& q1 = outPool.Queues[1];
 			q1.InProgressTypeIdx = inProg[1];
 
+			const BuildingTypeClass* const pInProgQ0Bld =
+				(inProg[0] >= 0 && inProg[0] < BuildingTypeClass::Array.Count)
+					? BuildingTypeClass::Array.GetItem(inProg[0])
+					: nullptr;
+			const bool q0BuildingEcoOrFirstWf = pInProgQ0Bld != nullptr
+				&& (IsRefineryOrMinerBldV2(pInProgQ0Bld)
+					|| pInProgQ0Bld->ProduceCashAmount > 0
+					|| (pInProgQ0Bld->PowerBonus > pInProgQ0Bld->PowerDrain && !pInProgQ0Bld->IsBaseDefense)
+					|| (pInProgQ0Bld->Factory == AbstractType::UnitType && !pInProgQ0Bld->Naval
+						&& pHouse->NumWarFactories == 0));
+			const bool homeUnderUrgentAttack = graphNodes > 0u && graph.NodeStats[0].OwnUnderAttackUrgency > 0;
 			const bool needObjectiveEngineer = (hasKnownHostileImmuneCapturable && ownedEngineers == 0)
 				|| (knownUncapturedCashTechs > 0
 					&& ownedEngineers < (!hasLegalRefinery ? std::min(8, knownUncapturedCashTechs) : 1));
+			const bool q0NeedsCashFromQ1 = !needObjectiveEngineer
+				&& !homeUnderUrgentAttack
+				&& q0BuildingEcoOrFirstWf
+				&& ownedHarvesters <= 2
+				&& (ownedCombatInf >= 4 || pHouse->NumWarFactories == 0)
+				&& money < 1200;
 			const bool starveTanksGuard = !needObjectiveEngineer
 				&& (pHouse->NumWarFactories > 0)
 				&& (ownedCombatInf >= 16)
@@ -3228,7 +3245,7 @@ namespace NeuralAIv2
 				&& (ownedNavalCombatShips < 8)
 				&& (money < 1600);
 
-			if (savingForSoleMcv || savingForMcvFerry || starveTanksGuard || wfIdleNeedsCash || shipyardIdleNeedsCash)
+			if (savingForSoleMcv || savingForMcvFerry || q0NeedsCashFromQ1 || starveTanksGuard || wfIdleNeedsCash || shipyardIdleNeedsCash)
 			{
 				q1.Open = false;
 				q1.LayerALocked = true;
@@ -3834,8 +3851,8 @@ namespace NeuralAIv2
 						&& minArmedWarshipCost < INT32_MAX
 						&& hasCashOrIncome && !outPool.InBlackout && !savingForSoleMcv
 						&& money >= minArmedWarshipCost;
-					const int q3NoWaitFloor = (ownedNavalCombatShips < 8 && minArmedWarshipCost < INT32_MAX)
-						? std::max(1200, minArmedWarshipCost)
+					const int q3NoWaitFloor = (ownedNavalCombatShips < 14 && minArmedWarshipCost < INT32_MAX)
+						? std::max(1000, minArmedWarshipCost)
 						: std::max(2400, maxShipCost + 400);
 					const bool q3NeedsActiveBuild = anyShipyardUseful
 						&& (anyShipyardReachesEnemyNavy || anyShipyardReachesEnemyShore || enemyNavalIntelPresent);
@@ -3973,8 +3990,12 @@ namespace NeuralAIv2
 						&& ((mapNeedsWaterTransport && ownedWaterSurfaceTrans == 0 && ownedAirTransports == 0)
 							|| (waitingWaterTotalSize > 0 && idleWaterAirTransTotal == 0));
 					const bool q4HasActiveDemand = hasCombatAirInQ4 || pendingCarryallDemand > 0 || urgentAirFerryDemand;
+					const bool q4HasFreeDocks = ownedDockingAircraft < pHouse->AirportDocks;
+					const int q4NoWaitFloor = (q4HasFreeDocks && hasCombatAirInQ4)
+						? std::max(900, minAirCost)
+						: 1600;
 					const bool floatingCashNoWait = hasCashOrIncome && !outPool.InBlackout && !savingForSoleMcv
-						&& q4HasActiveDemand && money >= 1600 && minAirCost <= money;
+						&& q4HasActiveDemand && money >= q4NoWaitFloor && minAirCost <= money;
 
 					if (floatingCashNoWait)
 						outPool.LayerAMask |= (1u << 4);
@@ -4212,6 +4233,8 @@ namespace NeuralAIv2
 			}
 		}
 
+		bool hasRecoveryBuildInProg = false;
+
 		for (auto const pFac : FactoryClass::Array)
 		{
 			if (!pFac || pFac->Owner != pHouse || !pFac->Object)
@@ -4221,13 +4244,22 @@ namespace NeuralAIv2
 
 			if (objKind == AbstractType::Building)
 			{
+				auto const pInProgBld = static_cast<BuildingTypeClass*>(pFac->Object->GetTechnoType());
+
+				if (pInProgBld)
+				{
+					const bool inProgIsRef = IsRefineryOrMinerBldV2(pInProgBld) || pInProgBld->ProduceCashAmount > 0;
+					const bool inProgIsWf = pInProgBld->Factory == AbstractType::UnitType && !pInProgBld->Naval;
+
+					if ((refStarveRefundQ0 && inProgIsRef) || (noWfHarvStarveRefundQ0 && (inProgIsRef || inProgIsWf)))
+						hasRecoveryBuildInProg = true;
+				}
+
 				if (!blackoutRefundQ0 && !refStarveRefundQ0 && !noWfHarvStarveRefundQ0)
 					continue;
 
 				if (pFac->IsDone() || pFac->GetProgress() >= 40)
 					continue;
-
-				auto const pInProgBld = static_cast<BuildingTypeClass*>(pFac->Object->GetTechnoType());
 
 				if (!pInProgBld)
 					continue;
@@ -4262,11 +4294,15 @@ namespace NeuralAIv2
 
 				if (!pInProgUnit->Naval)
 				{
+					const bool isHarvUnit = pInProgUnit->Harvester || pInProgUnit->ResourceGatherer
+						|| pInProgUnit->Weeder || pInProgUnit->Enslaves != nullptr;
+					const bool isMcvUnit = pInProgUnit->DeploysInto && pInProgUnit->DeploysInto->ConstructionYard;
+
+					if ((harvStarveQ2 && isHarvUnit) || (savingForSoleMcv && isMcvUnit))
+						hasRecoveryBuildInProg = true;
+
 					if ((harvStarveQ2 || savingForSoleMcv || needSoleMcv) && !pFac->IsDone() && pFac->GetProgress() < 40)
 					{
-						const bool isHarvUnit = pInProgUnit->Harvester || pInProgUnit->ResourceGatherer
-							|| pInProgUnit->Weeder || pInProgUnit->Enslaves != nullptr;
-						const bool isMcvUnit = pInProgUnit->DeploysInto && pInProgUnit->DeploysInto->ConstructionYard;
 						const bool keepHarv = harvStarveQ2 && isHarvUnit;
 						const bool keepMcv = (savingForSoleMcv || needSoleMcv) && isMcvUnit;
 
@@ -4301,6 +4337,136 @@ namespace NeuralAIv2
 				else if (pFac->IsSuspended && pFac->IsManual && !pFac->IsDone())
 				{
 					pFac->Unsuspend(false);
+				}
+			}
+		}
+
+		// Deterministic zero-income emergency sell recovery (anti-softlock parity with v1 / human play):
+		// when 0 income persists for >= 180 frames with money < needed recovery cost and no recovery build
+		// already running, liquidate 1 non-essential surplus structure so the house can afford its rescue
+		// Harvester / Refinery / sole MCV instead of starving to death at $0.
+		static int32_t s_EmergencySellMatchSerial = -1;
+		static std::array<int32_t, MAX_HOUSES> s_ZeroIncomeStarveSince {};
+		static std::array<int32_t, MAX_HOUSES> s_LastEmergencySellFrame {};
+		const int32_t matchSerial = GetSpatialGraph(pHouse).MatchSerial;
+
+		if (s_EmergencySellMatchSerial != matchSerial)
+		{
+			s_EmergencySellMatchSerial = matchSerial;
+			s_ZeroIncomeStarveSince.fill(-1);
+			s_LastEmergencySellFrame.fill(-10000);
+		}
+
+		const int32_t hSlot = pHouse->ArrayIndex;
+		const int32_t nowFrame = Unsorted::CurrentFrame;
+		const bool isCashStarvedZeroIncome = (refStarveRefundQ0 || noWfHarvStarveRefundQ0 || harvStarveQ2)
+			&& !hasRecoveryBuildInProg;
+
+		if (hSlot >= 0 && hSlot < static_cast<int32_t>(MAX_HOUSES))
+		{
+			if (!isCashStarvedZeroIncome)
+			{
+				s_ZeroIncomeStarveSince[static_cast<size_t>(hSlot)] = -1;
+			}
+			else
+			{
+				if (s_ZeroIncomeStarveSince[static_cast<size_t>(hSlot)] < 0)
+					s_ZeroIncomeStarveSince[static_cast<size_t>(hSlot)] = nowFrame;
+
+				const bool waitedEnough = (nowFrame - s_ZeroIncomeStarveSince[static_cast<size_t>(hSlot)]) >= 180;
+				const bool cooldownClear = (nowFrame - s_LastEmergencySellFrame[static_cast<size_t>(hSlot)]) >= 120;
+				const int32_t moneyAfterRefund = pHouse->Available_Money();
+				const int32_t targetCost = refStarveRefundQ0
+					? minRefCost
+					: minHarvRecoveryCost;
+
+				if (waitedEnough && cooldownClear && targetCost < INT32_MAX && moneyAfterRefund < targetCost)
+				{
+					BuildingClass* pBestSell = nullptr;
+					int bestTier = INT32_MAX;
+					int bestVal = -1;
+					DWORD bestUid = 0u;
+
+					for (auto const pBld : pHouse->Buildings)
+					{
+						if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type
+							|| pBld->Type->Unsellable || pBld->Type->Immune
+							|| pBld->CurrentMission == Mission::Selling
+							|| pBld->CurrentMission == Mission::Construction)
+						{
+							continue;
+						}
+
+						auto const pBT = pBld->Type;
+
+						if (pBT->ConstructionYard && pHouse->ConYards.Count <= 1)
+							continue;
+
+						if (pBT->ProduceCashAmount > 0)
+							continue;
+
+						const bool isRefBld = IsRefineryOrMinerBldV2(pBT);
+						const bool isWfBld = pBT->Factory == AbstractType::UnitType && !pBT->Naval;
+						const bool isBarBld = pBT->Factory == AbstractType::InfantryType;
+						const bool isShipBld = pBT->Factory == AbstractType::UnitType && pBT->Naval;
+						const bool isAirBld = pBT->Factory == AbstractType::AircraftType || pBT->Helipad;
+						const bool isPwrBld = IsPurePowerPlantV2(pBT);
+
+						// Never sell the sole Refinery or sole War Factory needed to spawn the rescue Harvester,
+						// nor the sole Power Plant needed to unlock a Refinery.
+						if (isRefBld && effectiveRefineries <= 1)
+							continue;
+
+						if (isWfBld && harvStarveQ2 && pHouse->NumWarFactories <= 1)
+							continue;
+
+						if (isPwrBld && ownedPowerPlants <= 1)
+							continue;
+
+						int tier = 4;
+
+						if (pBT->IsBaseDefense || pBT->Bunker || pBT->Wall || (pBT->Storage > 0 && !isRefBld))
+							tier = 0;
+						else if ((isWfBld && pHouse->NumWarFactories > 1)
+							|| (isBarBld && pHouse->NumBarracks > 1)
+							|| (isShipBld && pHouse->NumShipyards > 1)
+							|| (isAirBld && pHouse->NumAirpads > 1)
+							|| (isRefBld && effectiveRefineries > 1))
+						{
+							tier = 1;
+						}
+						else if (isAirBld || isShipBld || pBT->Radar || pBT->SpySat || pBT->UnitRepair
+							|| pBT->HasSuperWeapon() || pBT->Factory == AbstractType::None)
+						{
+							tier = 2;
+						}
+						else if (isBarBld || (isWfBld && refStarveRefundQ0) || (isPwrBld && ownedPowerPlants > 1))
+						{
+							tier = 3;
+						}
+						else
+						{
+							continue;
+						}
+
+						const int val = std::max(0, pBT->GetActualCost(pHouse));
+
+						if (!pBestSell || tier < bestTier
+							|| (tier == bestTier && val > bestVal)
+							|| (tier == bestTier && val == bestVal && pBld->UniqueID < bestUid))
+						{
+							pBestSell = pBld;
+							bestTier = tier;
+							bestVal = val;
+							bestUid = pBld->UniqueID;
+						}
+					}
+
+					if (pBestSell)
+					{
+						pBestSell->Sell(1);
+						s_LastEmergencySellFrame[static_cast<size_t>(hSlot)] = nowFrame;
+					}
 				}
 			}
 		}
