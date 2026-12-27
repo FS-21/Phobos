@@ -343,90 +343,73 @@ namespace NeuralAIv2
 				ResetCommanderForMatch(graph.MatchSerial);
 		}
 
-		bool IsHouseAheadInNetWorthInt(const HouseClass* pHouse) noexcept
+		bool IsHouseAheadFogFairInt(const HouseClass* pHouse, const V2SpatialGraph& graph, const V2OwnForceSummary& force) noexcept
 		{
 			if (!pHouse)
 				return false;
 
-			std::array<int32_t, V2MaxHouses> nw {};
+			int32_t ownBuildingCost = 0;
 
-			for (auto const pH : HouseClass::Array)
+			for (auto const pBld : pHouse->Buildings)
 			{
-				if (!pH || pH->ArrayIndex < 0 || pH->ArrayIndex >= static_cast<int>(V2MaxHouses))
+				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || pBld->Type->Cost <= 0)
 					continue;
 
-				const int32_t rawCash = std::max<int32_t>(0, static_cast<int32_t>(pH->Available_Money()));
-				nw[static_cast<size_t>(pH->ArrayIndex)] = (rawCash <= 1500)
-					? rawCash
-					: static_cast<int32_t>(1500LL + (static_cast<int64_t>(rawCash - 1500) * 4LL) / 10LL);
+				int32_t bldVal = pBld->Type->Cost;
+
+				if (pBld->Type->FreeUnit && pBld->Type->FreeUnit->Cost > 0)
+					bldVal = std::max<int32_t>(0, bldVal - pBld->Type->FreeUnit->Cost);
+
+				ownBuildingCost += bldVal;
 			}
 
-			for (auto const pTechno : TechnoClass::Array)
+			std::array<int32_t, V2MaxHouses> knownOppBuildingCost {};
+
+			for (auto const pBld : BuildingClass::Array)
 			{
-				if (!pTechno || !pTechno->IsAlive || pTechno->InLimbo || !pTechno->Owner)
+				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Owner || !pBld->Type || pBld->Type->Cost <= 0)
 					continue;
 
-				const int hIdx = pTechno->Owner->ArrayIndex;
+				if (pBld->Owner == pHouse || pBld->Owner->IsNeutral() || pHouse->IsAlliedWith(pBld->Owner))
+					continue;
+
+				const int hIdx = pBld->Owner->ArrayIndex;
 
 				if (hIdx < 0 || hIdx >= static_cast<int>(V2MaxHouses))
 					continue;
 
-				auto const pType = pTechno->GetTechnoType();
+				if (!IsEnemyBuildingKnownToV2(pHouse, pBld))
+					continue;
 
-				if (pType && pType->Cost > 0)
-				{
-					int32_t technoVal = pType->Cost;
+				int32_t bldVal = pBld->Type->Cost;
 
-					if (pTechno->WhatAmI() == AbstractType::Building)
-					{
-						auto const pBT = static_cast<const BuildingTypeClass*>(pType);
+				if (pBld->Type->FreeUnit && pBld->Type->FreeUnit->Cost > 0)
+					bldVal = std::max<int32_t>(0, bldVal - pBld->Type->FreeUnit->Cost);
 
-						if (pBT->FreeUnit && pBT->FreeUnit->Cost > 0)
-							technoVal = std::max<int32_t>(0, pType->Cost - pBT->FreeUnit->Cost);
-					}
-
-					nw[static_cast<size_t>(hIdx)] += technoVal;
-				}
+				knownOppBuildingCost[static_cast<size_t>(hIdx)] += bldVal;
 			}
 
-			for (auto const pFac : FactoryClass::Array)
-			{
-				if (!pFac || !pFac->Owner || !pFac->Object || !pFac->Object->InLimbo)
-					continue;
-
-				const int hIdx = pFac->Owner->ArrayIndex;
-
-				if (hIdx < 0 || hIdx >= static_cast<int>(V2MaxHouses))
-					continue;
-
-				auto const pType = pFac->Object->GetTechnoType();
-
-				if (!pType)
-					continue;
-
-				const int32_t totalCost = (pFac->OriginalBalance > 0)
-					? static_cast<int32_t>(pFac->OriginalBalance)
-					: std::max<int32_t>(0, pType->GetActualCost(pFac->Owner));
-
-				if (totalCost > 0)
-					nw[static_cast<size_t>(hIdx)] += std::clamp<int32_t>(totalCost - pFac->Balance, 0, totalCost);
-			}
-
-			const int32_t ownNw = nw[static_cast<size_t>(pHouse->ArrayIndex)];
-			int32_t bestOppNw = 0;
+			int32_t bestOppBuildingCost = 0;
 
 			for (auto const pOther : HouseClass::Array)
 			{
-				if (!pOther || pOther == pHouse || pOther->IsNeutral() || pHouse->IsAlliedWith(pOther))
+				if (!pOther || pOther == pHouse || pOther->Defeated || pOther->IsNeutral() || pHouse->IsAlliedWith(pOther))
 					continue;
 
 				if (pOther->ArrayIndex < 0 || pOther->ArrayIndex >= static_cast<int>(V2MaxHouses))
 					continue;
 
-				bestOppNw = std::max(bestOppNw, nw[static_cast<size_t>(pOther->ArrayIndex)]);
+				bestOppBuildingCost = std::max(bestOppBuildingCost, knownOppBuildingCost[static_cast<size_t>(pOther->ArrayIndex)]);
 			}
 
-			return ownNw > bestOppNw;
+			const int64_t ownEst = static_cast<int64_t>(ownBuildingCost) + static_cast<int64_t>(force.TotalCombatValue) * 10LL;
+			const int64_t bestOppEst = static_cast<int64_t>(bestOppBuildingCost)
+				+ static_cast<int64_t>(graph.Intel.StrongestEnemyArmyVal) * 10LL;
+
+			if (bestOppEst <= 0LL)
+				return false;
+
+			return ownEst > bestOppEst;
 		}
 
 		CellStruct PickPrimaryFactoryFrontTargetV2(const HouseClass* pHouse, const V2SpatialGraph& graph) noexcept
@@ -1023,7 +1006,7 @@ namespace NeuralAIv2
 			&& !ShouldRecordHouseRollout(pHouse)
 			&& SessionClass::Instance.GameMode == GameMode::Skirmish;
 		const uint8_t bpkCtx = bpkActive
-			? ComputeBackpackContext(now, pHouse->SideIndex, IsHouseAheadInNetWorthInt(pHouse))
+			? ComputeBackpackContext(now, pHouse->SideIndex, IsHouseAheadFogFairInt(pHouse, graph, force))
 			: 0u;
 
 		// Execute decoded tactical primitive before advancing active tasks

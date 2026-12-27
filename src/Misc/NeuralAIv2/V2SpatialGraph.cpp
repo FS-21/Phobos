@@ -1655,6 +1655,52 @@ namespace NeuralAIv2
 			return 1u;
 		}
 
+		bool HasHouseOrAllySensorV2(const HouseClass* pHouse, const CellClass* pCell, bool disguiseSensor) noexcept
+		{
+			if (!pHouse || !pCell)
+				return false;
+
+			if (pHouse->ArrayIndex >= 0 && pHouse->ArrayIndex < 0x18)
+			{
+				const unsigned int idx = static_cast<unsigned int>(pHouse->ArrayIndex);
+
+				if (disguiseSensor ? pCell->DisguiseSensors_InclHouse(idx) : pCell->Sensors_InclHouse(idx))
+					return true;
+			}
+
+			for (const auto* pAlly : HouseClass::Array)
+			{
+				if (!pAlly || pAlly == pHouse || pAlly->Defeated || pAlly->IsNeutral()
+					|| !pHouse->IsAlliedWith(pAlly) || pAlly->ArrayIndex < 0 || pAlly->ArrayIndex >= 0x18)
+				{
+					continue;
+				}
+
+				const unsigned int aIdx = static_cast<unsigned int>(pAlly->ArrayIndex);
+
+				if (disguiseSensor ? pCell->DisguiseSensors_InclHouse(aIdx) : pCell->Sensors_InclHouse(aIdx))
+					return true;
+			}
+
+			return false;
+		}
+
+		bool IsHostileTechnoHiddenV2(const HouseClass* pHouse, const TechnoClass* pTech) noexcept
+		{
+			if (!pHouse || !pTech)
+				return true;
+
+			const CellClass* const pCell = MapClass::Instance.TryGetCellAt(pTech->GetMapCoords());
+
+			if (pTech->CloakState == CloakState::Cloaked && !HasHouseOrAllySensorV2(pHouse, pCell, false))
+				return true;
+
+			if (pTech->Disguised && !HasHouseOrAllySensorV2(pHouse, pCell, true))
+				return true;
+
+			return false;
+		}
+
 		void UpdateHouseIntelAndMemory(const HouseClass* pHouse, V2SpatialGraph& graph, V2HouseMemory& mem) noexcept
 		{
 			const int32_t now = Unsorted::CurrentFrame;
@@ -1721,7 +1767,8 @@ namespace NeuralAIv2
 				{
 					const auto* const pBldTech = static_cast<const BuildingClass*>(pTech);
 
-					if (cellKnown && pBldTech->Type && !IsPhantomLogicBuildingTypeV2(pBldTech->Type))
+					if (cellKnown && pBldTech->Type && !IsPhantomLogicBuildingTypeV2(pBldTech->Type)
+						&& !IsHostileTechnoHiddenV2(pHouse, pTech))
 					{
 						seenBldsNow.insert(pTech->UniqueID);
 						auto& eb = mem.SeenEnemyBuildings[pTech->UniqueID];
@@ -1738,7 +1785,7 @@ namespace NeuralAIv2
 					continue;
 				}
 
-				if (!cellKnown || pTech->CloakState == CloakState::Cloaked)
+				if (!cellKnown || IsHostileTechnoHiddenV2(pHouse, pTech))
 					continue;
 
 				seenNow.insert(pTech->UniqueID);

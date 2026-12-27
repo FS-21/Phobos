@@ -81,13 +81,15 @@ namespace NeuralAIv2
 			switch (kind)
 			{
 			case V2BuildDirectiveKind::ExpandBase:
+				if (pBldType->IsBaseDefense)
+					return false;
+
 				return pBldType->Refinery || pBldType->ResourceDestination || pBldType->ResourceGatherer
-					|| (pBldType->PowerBonus > pBldType->PowerDrain && !pBldType->IsBaseDefense)
+					|| (pBldType->PowerBonus > pBldType->PowerDrain)
 					|| pBldType->ConstructionYard
 					|| pBldType->Factory == AbstractType::InfantryType
 					|| (pBldType->Factory == AbstractType::UnitType && !pBldType->Naval)
-					|| pBldType->WeaponsFactory
-					|| pBldType->IsBaseDefense;
+					|| pBldType->WeaponsFactory;
 			case V2BuildDirectiveKind::FortifyGround:
 			{
 				if (pBldType->BaseNormal && !pBldType->Explodes && pBldType->PowerBonus > pBldType->PowerDrain)
@@ -230,6 +232,9 @@ namespace NeuralAIv2
 			st.LastNomadPackFrame = -100000;
 			st.LastRemnantSweepFrame = -100000;
 			st.LastKnownHostileBldFrame = -1;
+			st.McvTransportWaitStartFrame = -1;
+			st.McvTransportWaitCooldownUntilFrame = -1;
+			st.McvFerrySaveStartFrame = -1;
 		}
 	}
 
@@ -973,12 +978,18 @@ namespace NeuralAIv2
 			auto& dst = pState->BuildDirectives[static_cast<size_t>(targetSlot)];
 			ZoneBuildDirective merged = directive;
 
+			if (merged.CreatedFrame < 0)
+				merged.CreatedFrame = Unsorted::CurrentFrame;
+
 			if (dst.Kind == directive.Kind
 				&& ((directive.TargetNodeId != V2InvalidNode && dst.TargetNodeId == directive.TargetNodeId)
 					|| (directive.Kind == V2BuildDirectiveKind::ExpandBase
 						&& directive.GroundZone > 1
 						&& dst.GroundZone == directive.GroundZone)))
 			{
+				if (dst.CreatedFrame >= 0 && dst.CreatedFrame < merged.CreatedFrame)
+					merged.CreatedFrame = dst.CreatedFrame;
+
 				if (dst.BuildingsPlaced > 0u && dst.BuildingsPlaced < merged.BuildingsWanted)
 					merged.BuildingsPlaced = dst.BuildingsPlaced;
 
@@ -988,6 +999,11 @@ namespace NeuralAIv2
 				if (dst.Priority > merged.Priority)
 					merged.Priority = dst.Priority;
 			}
+
+			const int32_t hardCapFrame = merged.CreatedFrame + 5400;
+
+			if (merged.UntilFrame > hardCapFrame)
+				merged.UntilFrame = hardCapFrame;
 
 			dst = merged;
 		}
@@ -1365,6 +1381,15 @@ namespace NeuralAIv2
 			return;
 
 		const int32_t now = Unsorted::CurrentFrame;
+		const int cellZone = MapClass::Instance.CoordinatesLegal(cell)
+			? MapClass::Instance.GetMovementZoneType(cell, MovementZone::Normal, false)
+			: -1;
+
+		ZoneBuildDirective* pBestInRange = nullptr;
+		int bestInRangeDist = INT32_MAX;
+		ZoneBuildDirective* pBestStep = nullptr;
+		int bestStepDist = INT32_MAX;
+		bool bestStepSameZone = false;
 
 		for (auto& d : pState->BuildDirectives)
 		{
@@ -1374,38 +1399,81 @@ namespace NeuralAIv2
 			if (!BuildingMatchesDirectiveKind(pBldType, d.Kind))
 				continue;
 
-			if (ManhattanCells(cell, d.AnchorCell) <= 24)
+			const int dist = ManhattanCells(cell, d.AnchorCell);
+
+			if (dist <= 24)
 			{
-				d.BuildingsPlaced++;
+				const bool betterInRange = !pBestInRange
+					|| dist < bestInRangeDist
+					|| (dist == bestInRangeDist
+						&& (d.Priority > pBestInRange->Priority
+							|| (d.Priority == pBestInRange->Priority && d.CreatedFrame < pBestInRange->CreatedFrame)));
 
-				if (auto* const pTask = FindActiveTask(*pState, d.TaskId))
+				if (betterInRange)
 				{
-					pTask->LastProgressFrame = now;
-					pTask->OutcomeFlags |= OutcomeSuccess;
-
-					if (d.BuildingsPlaced >= d.BuildingsWanted)
-						pTask->State = V2TaskState::Completed;
+					pBestInRange = &d;
+					bestInRangeDist = dist;
 				}
 
-				if (d.BuildingsPlaced >= d.BuildingsWanted)
-					d = ZoneBuildDirective {};
-
-				return;
+				continue;
 			}
 
-			// Stepping-stone or turret-creep placed mid-crawl toward a remote ExpandBase/ForwardFactory/FortifyGround anchor:
-			// keep the directive & task alive so the base-crawl / offensive turret-creep chain finishes reaching d.AnchorCell!
-			if (d.Kind == V2BuildDirectiveKind::ExpandBase
-				|| d.Kind == V2BuildDirectiveKind::ForwardFactory
-				|| d.Kind == V2BuildDirectiveKind::FortifyGround)
+			if ((d.Kind == V2BuildDirectiveKind::ExpandBase
+					|| d.Kind == V2BuildDirectiveKind::ForwardFactory
+					|| d.Kind == V2BuildDirectiveKind::FortifyGround)
+				&& !DirectiveAwaitsColonyHubV2(pHouse, d))
 			{
-				if (d.UntilFrame < now + 1800)
-					d.UntilFrame = now + 1800;
+				const bool sameZone = cellZone > 1 && d.GroundZone > 1 && d.GroundZone == cellZone;
+				const bool betterStep = !pBestStep
+					|| (sameZone && !bestStepSameZone)
+					|| (sameZone == bestStepSameZone
+						&& (dist < bestStepDist
+							|| (dist == bestStepDist
+								&& (d.Priority > pBestStep->Priority
+									|| (d.Priority == pBestStep->Priority && d.CreatedFrame < pBestStep->CreatedFrame)))));
 
-				if (auto* const pTask = FindActiveTask(*pState, d.TaskId))
+				if (betterStep)
+				{
+					pBestStep = &d;
+					bestStepDist = dist;
+					bestStepSameZone = sameZone;
+				}
+			}
+		}
+
+		if (pBestInRange)
+		{
+			pBestInRange->BuildingsPlaced++;
+
+			if (auto* const pTask = FindActiveTask(*pState, pBestInRange->TaskId))
+			{
+				pTask->LastProgressFrame = now;
+				pTask->OutcomeFlags |= OutcomeSuccess;
+
+				if (pBestInRange->BuildingsPlaced >= pBestInRange->BuildingsWanted)
+					pTask->State = V2TaskState::Completed;
+			}
+
+			if (pBestInRange->BuildingsPlaced >= pBestInRange->BuildingsWanted)
+				*pBestInRange = ZoneBuildDirective {};
+
+			return;
+		}
+
+		// Stepping-stone or turret-creep placed mid-crawl toward a remote anchor: renew up to a hard cap
+		// relative to CreatedFrame so chains never extend indefinitely.
+		if (pBestStep)
+		{
+			const int32_t baseCreated = (pBestStep->CreatedFrame >= 0) ? pBestStep->CreatedFrame : now;
+			const int32_t hardCapFrame = baseCreated + 5400;
+			const int32_t renewedUntil = std::min<int32_t>(now + 1800, hardCapFrame);
+
+			if (pBestStep->UntilFrame < renewedUntil)
+			{
+				pBestStep->UntilFrame = renewedUntil;
+
+				if (auto* const pTask = FindActiveTask(*pState, pBestStep->TaskId))
 					pTask->LastProgressFrame = now;
-
-				return;
 			}
 		}
 	}
@@ -1418,11 +1486,15 @@ namespace NeuralAIv2
 			return;
 
 		const int32_t now = Unsorted::CurrentFrame;
+		ZoneBuildDirective* pBest = nullptr;
 
 		for (auto& d : pState->BuildDirectives)
 		{
-			if (d.Kind == V2BuildDirectiveKind::None || now >= d.UntilFrame || d.BuildingsPlaced >= d.BuildingsWanted)
+			if (d.Kind == V2BuildDirectiveKind::None || now >= d.UntilFrame || now < d.NoRoomUntilFrame
+				|| d.BuildingsPlaced >= d.BuildingsWanted)
+			{
 				continue;
+			}
 
 			if (!BuildingMatchesDirectiveKind(pBldType, d.Kind))
 				continue;
@@ -1430,15 +1502,22 @@ namespace NeuralAIv2
 			if (DirectiveAwaitsColonyHubV2(pHouse, d))
 				continue;
 
-			d.NoRoomUntilFrame = now + 1800;
-
-			if (auto* const pTask = FindActiveTask(*pState, d.TaskId))
+			if (!pBest || d.Priority > pBest->Priority
+				|| (d.Priority == pBest->Priority && d.CreatedFrame < pBest->CreatedFrame))
 			{
-				pTask->OutcomeFlags |= OutcomeAbortedPath;
-				pTask->State = V2TaskState::Aborted;
+				pBest = &d;
 			}
+		}
 
+		if (!pBest)
 			return;
+
+		pBest->NoRoomUntilFrame = now + 1800;
+
+		if (auto* const pTask = FindActiveTask(*pState, pBest->TaskId))
+		{
+			pTask->OutcomeFlags |= OutcomeAbortedPath;
+			pTask->State = V2TaskState::Aborted;
 		}
 	}
 }

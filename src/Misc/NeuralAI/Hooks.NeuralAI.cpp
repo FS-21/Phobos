@@ -4,6 +4,7 @@
 #include <AircraftClass.h>
 #include <BuildingClass.h>
 #include <BuildingTypeClass.h>
+#include <EventClass.h>
 #include <HouseClass.h>
 #include <MapClass.h>
 #include <ScenarioClass.h>
@@ -913,29 +914,47 @@ namespace
 	}
 } // namespace
 
-// Observer MapVisibility & Gap Generator Immunity:
-// MapVisibility options (such as "Eternal darkness" / CoverMapTrigger Action 51 ReshroudMap and 127-cell GapGenerator
-// buildings) must only affect actual players, never Spectators/Observers.
-DEFINE_HOOK(0x50BD10, HouseClass_ReshroudMap_ObserverImmunity, 0x6)
+namespace NeuralAIv2
 {
-	enum
-	{
-		SkipReshroudMap = 0x50BD25
-	};
-	if (IsLocalObserverPlayer())
-		return SkipReshroudMap;
-
-	return 0;
+	void MixSyncCRC(DWORD& crc) noexcept;
+	void LogSyncMismatchDiagnostic() noexcept;
 }
 
+// Observer MapVisibility Immunity:
+// HouseClass::ReshroudMap must NOT be skipped here because it calls MapClass::Reset_Shroud, which
+// clears synchronized AI exploration state and HouseClass::MapIsClear (hashed into the per-frame
+// multiplayer CRC); observer visual immunity for reshroud is already handled safely after those
+// state updates in Hooks.BugFixes.cpp.
+// TActionClass::GrowShroud only invokes DisplayClass::Encroach_Shadow, which mutates local-player
+// visual shroud flags without touching synchronized simulation state.
 DEFINE_HOOK(0x6E0F90, TActionClass_GrowShroud_ObserverImmunity, 0x5)
 {
 	enum
 	{
 		SkipGrowShroud = 0x6E0F9A
 	};
+
 	if (IsLocalObserverPlayer())
 		return SkipGrowShroud;
+
+	return 0;
+}
+
+// Mix each AI house's active NeuralAI version and loaded v2 brain hash into EventClass::CurrentFrameCRC
+// right before Game::LogFrameCRC records the frame CRC (called at the end of ComputeGameCRC on Frame 0
+// and every logic frame), so mismatched brains or NeuralAI.Version fail immediately on Frame 0 in LAN.
+DEFINE_HOOK(0x650A90, LogFrameCRC_NeuralAI_BrainSync, 0x6)
+{
+	NeuralAIv2::MixSyncCRC(EventClass::CurrentFrameCRC);
+
+	return 0;
+}
+
+// Emit NeuralAI version and brain hash details into the debug log whenever multiplayer frame CRC
+// verification detects a sync mismatch.
+DEFINE_HOOK(0x64CC61, ExecuteDoList_SyncMismatch_NeuralAI, 0x5)
+{
+	NeuralAIv2::LogSyncMismatchDiagnostic();
 
 	return 0;
 }

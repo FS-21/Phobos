@@ -3,7 +3,6 @@
 
 #include <AircraftClass.h>
 #include <AircraftTypeClass.h>
-#include <BeaconManagerClass.h>
 #include <BuildingClass.h>
 #include <BuildingTypeClass.h>
 #include <BulletTypeClass.h>
@@ -332,33 +331,6 @@ namespace NeuralAIv2
 		bool DefaultEnemyBuildingKnown(const HouseClass* pHouse, const BuildingClass* pBld, const void*) noexcept
 		{
 			return IsEnemyBuildingKnownToV2(pHouse, pBld);
-		}
-
-		bool IsAlliedBeaconActive(const HouseClass* pHouse) noexcept
-		{
-			if (!pHouse)
-				return false;
-
-			auto& mgr = BeaconManagerClass::Instance;
-
-			for (int h = 0; h < 8; ++h)
-			{
-				if (h >= HouseClass::Array.Count)
-					break;
-
-				auto const pOther = HouseClass::Array.GetItem(h);
-
-				if (!pOther || pOther == pHouse || !pHouse->IsAlliedWith(pOther))
-					continue;
-
-				for (int slot = 0; slot < 3; ++slot)
-				{
-					if (mgr.Beacons[h][slot] != nullptr)
-						return true;
-				}
-			}
-
-			return false;
 		}
 
 		int16_t ComputeFogFairEnemySwUrgencyQ10(const HouseClass* pHouse,
@@ -1631,7 +1603,8 @@ namespace NeuralAIv2
 		sit[83] = ScaleLinearQ10(intel.NeutralTechIslandCount, 3, 2048);
 		sit[84] = ScaleLinearQ10(intel.EmptyUrbanCount, 6, 2048);
 		sit[85] = ScaleLinearQ10(intel.EnemyUrbanCount, 6, 2048);
-		sit[86] = IsAlliedBeaconActive(pHouse) ? ACT_ONE : 0;
+		// Ally beacons arrive asynchronously across LAN clients; keep ABI slot 86 deterministic.
+		sit[86] = 0;
 		sit[87] = ComputeFogFairEnemySwUrgencyQ10(pHouse,
 			ctx.IsEnemyBuildingKnownFn ? ctx.IsEnemyBuildingKnownFn : DefaultEnemyBuildingKnown,
 			ctx.VisionUserData);
