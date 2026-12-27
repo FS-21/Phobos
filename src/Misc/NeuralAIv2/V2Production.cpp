@@ -1087,13 +1087,15 @@ namespace NeuralAIv2
 					}
 				}
 
-				// Pass 2b: Protect 1 legal Power Plant, 1 Refinery, and 1 AA defense in Q0, plus
+				// Pass 2b: Protect 1 legal Power Plant, 1 Refinery, 1 War Factory, 1 Barracks, and 1 AA defense in Q0, plus
 				// 1 legal Harvester (when ownedHarvesters < maxHarvs), 1 Mobile AA, 1 Standard MBT,
 				// 1 Heavy/Super-Heavy MBT, 1 Artillery/Siege, and 1 Anti-Infantry vehicle in Q2 before truncation
 				if (selected.size() < maxReal)
 				{
 					bool hasPower = false;
 					bool hasRefinery = false;
+					bool hasWarFactory = false;
+					bool hasBarracks = false;
 					bool hasAADef = false;
 					bool hasHarvester = pFerryCtx && pFerryCtx->OwnedHarvesters >= pFerryCtx->MaxHarvs;
 					bool hasMobileAA = false;
@@ -1116,6 +1118,13 @@ namespace NeuralAIv2
 
 							if (IsRefineryOrMinerBldV2(pBld))
 								hasRefinery = true;
+
+							const int bCat = FactoryCapCategoryV2(pBld);
+
+							if (bCat == 1)
+								hasWarFactory = true;
+							else if (bCat == 0)
+								hasBarracks = true;
 
 							if (IsBaseDefenseStructV2(pBld) && CanDefenseShootAirV2(pBld))
 								hasAADef = true;
@@ -1189,6 +1198,8 @@ namespace NeuralAIv2
 
 					size_t bestPowerIdx = rawReal.size();
 					size_t bestRefIdx = rawReal.size();
+					size_t bestWfIdx = rawReal.size();
+					size_t bestBarIdx = rawReal.size();
 					size_t bestAADefIdx = rawReal.size();
 					size_t bestHarvIdx = rawReal.size();
 					size_t bestMobAAIdx = rawReal.size();
@@ -1214,6 +1225,14 @@ namespace NeuralAIv2
 
 							if (!hasRefinery && IsRefineryOrMinerBldV2(pBld) && betterEssentialPick(i, bestRefIdx))
 								bestRefIdx = i;
+
+							const int bCat = FactoryCapCategoryV2(pBld);
+
+							if (!hasWarFactory && bCat == 1 && betterEssentialPick(i, bestWfIdx))
+								bestWfIdx = i;
+
+							if (!hasBarracks && bCat == 0 && betterEssentialPick(i, bestBarIdx))
+								bestBarIdx = i;
 
 							if (!hasAADef && IsBaseDefenseStructV2(pBld) && CanDefenseShootAirV2(pBld)
 								&& betterEssentialPick(i, bestAADefIdx))
@@ -1266,8 +1285,8 @@ namespace NeuralAIv2
 						}
 					}
 
-					const size_t protectOrder[9] {
-						bestPowerIdx, bestRefIdx, bestAADefIdx, bestHarvIdx,
+					const size_t protectOrder[11] {
+						bestPowerIdx, bestRefIdx, bestWfIdx, bestBarIdx, bestAADefIdx, bestHarvIdx,
 						bestFastMbtIdx, bestHeavyMbtIdx, bestArtyIdx, bestMobAAIdx, bestAntiInfIdx
 					};
 
@@ -2846,9 +2865,14 @@ namespace NeuralAIv2
 						}
 						else if (cat == 1)
 						{
-							// v1-parity War Factory scaling: scales early with refineries, outposts, and floating cash up to 4/10/20..26
-							const int bankWfBonus = (money >= 30000 ? 8 : (money >= 15000 ? 5 : (money >= 8000 ? 3 : (money >= 3500 ? 2 : 0))));
-							const int ecoWfCap = std::max(2, effectiveRefineries + extraOutposts + bankWfBonus);
+							// v1-parity War Factory scaling (including Oil-Control / super-bank maps up to 26)
+							const int bankWfBonus = (money >= 60000 ? 18
+								: (money >= 30000 ? 12
+									: (money >= 15000 ? 6
+										: (money >= 8000 ? 3
+											: (money >= 3500 ? 2 : 0)))));
+							const int ecoWfCap = std::max(2,
+								effectiveRefineries + ownedCashProduces + extraOutposts + bankWfBonus);
 							effCatCap = std::min(effCatCap, ecoWfCap);
 						}
 						else if (cat == 2 && contestWaterOrBeachhead)
@@ -2973,6 +2997,9 @@ namespace NeuralAIv2
 					if (!isInProg && IsAirpadStructV2(pBld) && !isMissingCrossingPrereq)
 					{
 						if (pHouse->NumWarFactories == 0 && hasLegalWarFactory)
+							continue;
+
+						if (ownedAirpads >= 1 && effectiveRefineries < 2 && hasLegalRefinery && money < 4000)
 							continue;
 
 						const int diffIdx = static_cast<int>(pHouse->GetAIDifficultyIndex());
@@ -3108,12 +3135,13 @@ namespace NeuralAIv2
 							{
 								const bool earlyEcoGuard = (effectiveRefineries < 3 || pHouse->NumWarFactories < 2)
 									&& money < 6000;
+								const int bankDefBonus = (pHouse->NumWarFactories >= 6)
+									? ((money >= 15000 ? 6 : 0) + (money >= 40000 ? 8 : 0))
+									: 0;
 								const int maxGroundDefs = (earlyEcoGuard
 									? std::min(4, 2 + pHouse->NumWarFactories)
 									: (6 + pHouse->NumWarFactories * 2 + effectiveRefineries * 2
-										+ extraOutposts * 10
-										+ (money >= 15000 ? 10 : 0)
-										+ (money >= 40000 ? 16 : 0))) + shipyardDefBonus;
+										+ extraOutposts * 10 + bankDefBonus)) + shipyardDefBonus;
 
 								if (ownedGroundDefenses >= maxGroundDefs)
 									continue;
