@@ -224,6 +224,15 @@ namespace NeuralAIv2
 			if (!pHouse || pHouse->Buildings.Count < 3 || !HasUndefeatedHostileV2(pHouse))
 				return false;
 
+			// Never trigger endgame Remnant Hunt during early-game opening before any enemy base
+			// has been destroyed or enough time/exploration has elapsed (prevents bloating early ScoutZone squads).
+			const bool postOpeningEligible = (pHouse->TotalKilledBuildings >= 3)
+				|| (Unsorted::CurrentFrame >= 7200 && graph.Intel.ExploredPctQ10 >= 410)
+				|| (Unsorted::CurrentFrame >= 10800);
+
+			if (!postOpeningEligible)
+				return false;
+
 			const uint8_t nCount = std::min<uint8_t>(graph.NodeCount, static_cast<uint8_t>(MAX_SPATIAL_NODES));
 
 			for (uint8_t n = 0u; n < nCount; ++n)
@@ -5289,8 +5298,16 @@ namespace NeuralAIv2
 		}
 
 		const bool hasUndefeatedHostile = HasUndefeatedHostileV2(pHouse);
-		const bool remnantHuntMode = !anyKnownEnemyBuilding && hasUndefeatedHostile && pHouse->Buildings.Count >= 3;
-		const bool homeClearedEnemyRemains = hasUndefeatedHostile && !anyKnownEnemyOnHomeLand && pHouse->Buildings.Count >= 3;
+		const bool remnantHuntEligible = (pHouse->TotalKilledBuildings >= 3)
+			|| (Unsorted::CurrentFrame >= 7200 && graph.Intel.ExploredPctQ10 >= 410)
+			|| (Unsorted::CurrentFrame >= 10800);
+		const bool remnantHuntMode = remnantHuntEligible && !anyKnownEnemyBuilding && hasUndefeatedHostile
+			&& pHouse->Buildings.Count >= 3;
+		const bool homeClearedEnemyRemains = hasUndefeatedHostile && !anyKnownEnemyOnHomeLand
+			&& pHouse->Buildings.Count >= 3
+			&& (remnantHuntMode
+				|| (anyKnownEnemyBuilding
+					&& (pHouse->TotalKilledBuildings >= 3 || Unsorted::CurrentFrame >= 5400)));
 		const int maxSimultaneousScouts = remnantHuntMode
 			? 8
 			: (anyKnownEnemyBuilding ? (homeClearedEnemyRemains ? 4 : 2) : 4);
