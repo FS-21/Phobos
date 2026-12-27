@@ -4409,7 +4409,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 					pHiddenOrStealthEnemy = pCheckU;
 				}
 			}
-			else if (combatStalledForHunt || pCheckU->Owner->OwnedBuildings == 0)
+			else if (combatStalledForHunt || (Unsorted::CurrentFrame >= 900 && pCheckU->Owner->OwnedBuildings == 0))
 			{
 				if (pCheckU->Type->Naval)
 					seenEnemyShips.push_back(pCheckU);
@@ -4422,7 +4422,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				else if (!pCheckU->Type->Naval && !pHiddenOrStealthEnemy
 					&& (pCheckU->CloakState != CloakState::Uncloaked || pCheckU->Disguised || pCheckU->Type->Cloakable
 						|| pCheckU->Type->CanDisguise || pCheckU->Type->PermaDisguise
-						|| pCheckU->Owner->OwnedBuildings == 0))
+						|| (Unsorted::CurrentFrame >= 900 && pCheckU->Owner->OwnedBuildings == 0)))
 				{
 					pHiddenOrStealthEnemy = pCheckU;
 				}
@@ -4443,10 +4443,11 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 		if (!IsCellVisibleToAI(pHouse, pCheckInf->GetCell()))
 		{
-			if ((combatStalledForHunt || pCheckInf->Owner->OwnedBuildings == 0) && !pHiddenOrStealthEnemy
+			if ((combatStalledForHunt || (Unsorted::CurrentFrame >= 900 && pCheckInf->Owner->OwnedBuildings == 0))
+				&& !pHiddenOrStealthEnemy
 				&& (pCheckInf->CloakState != CloakState::Uncloaked || pCheckInf->Disguised || pCheckInf->Type->Cloakable
 					|| pCheckInf->Type->CanDisguise || pCheckInf->Type->PermaDisguise
-					|| pCheckInf->Owner->OwnedBuildings == 0))
+					|| (Unsorted::CurrentFrame >= 900 && pCheckInf->Owner->OwnedBuildings == 0)))
 			{
 				pHiddenOrStealthEnemy = pCheckInf;
 			}
@@ -12664,7 +12665,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 	}
 
 	// Nothing known yet: scout the nearest unchecked start waypoint (public map knowledge).
-	if (!pFallbackEnemyCell && anyEnemyBuildingExists && homeCoords != CellStruct::Empty)
+	if (!pFallbackEnemyCell && (anyEnemyBuildingExists || Unsorted::CurrentFrame < 900) && homeCoords != CellStruct::Empty)
 	{
 		const CellStruct scoutCell = FindNextStartLocationToScout(pHouse, homeCoords);
 
@@ -12675,17 +12676,17 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		}
 	}
 
-	const bool allEnemyBldsGone = !anyEnemyBuildingExists;
+	const bool allEnemyBldsGone = !anyEnemyBuildingExists && Unsorted::CurrentFrame >= 900;
 
 	// Remnant phase: no enemy building known and no start left to check. The remnant search and the
 	// hunt of the remnants in the air run in it, whatever enemy unit the waves go after meanwhile
 	// (match #11110: 180 vehicle waves chased a flying unit for 4500 frames while one turret no unit
 	// of ours had seen kept the match going).
-	const bool remnantPhase = !pVisibleEnemyBld && !pFallbackEnemyCell;
+	const bool remnantPhase = !pVisibleEnemyBld && !pFallbackEnemyCell && (allEnemyBldsGone || combatStalledForHunt);
 
 	// A ground wave sent to the cell of an enemy in the air cannot hit it: those are left to the hunt
 	// of the remnants in the air below.
-	if (!pVisibleEnemyBld && !pFallbackEnemyCell)
+	if (!pVisibleEnemyBld && !pFallbackEnemyCell && (allEnemyBldsGone || combatStalledForHunt))
 	{
 		if (pHiddenOrStealthEnemy && pHiddenOrStealthEnemy->GetCell() && !pHiddenOrStealthEnemy->IsInAir())
 		{
