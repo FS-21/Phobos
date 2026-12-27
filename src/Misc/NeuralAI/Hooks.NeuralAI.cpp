@@ -876,27 +876,20 @@ namespace
 	}
 } // namespace
 
-// Observer MapVisibility & Gap Generator Immunity:
-// MapVisibility options (such as "Eternal darkness" / CoverMapTrigger Action 51 ReshroudMap and 127-cell GapGenerator
-// buildings) must only affect actual players, never Spectators/Observers.
-DEFINE_HOOK(0x50BD10, HouseClass_ReshroudMap_ObserverImmunity, 0x6)
-{
-	enum
-	{
-		SkipReshroudMap = 0x50BD25
-	};
-	if (IsLocalObserverPlayer())
-		return SkipReshroudMap;
-
-	return 0;
-}
-
+// Observer MapVisibility Immunity:
+// HouseClass::ReshroudMap must NOT be skipped here because it calls MapClass::Reset_Shroud, which
+// clears synchronized AI exploration state and HouseClass::MapIsClear (hashed into the per-frame
+// multiplayer CRC); observer visual immunity for reshroud is already handled safely after those
+// state updates in Hooks.BugFixes.cpp.
+// TActionClass::GrowShroud only invokes DisplayClass::Encroach_Shadow, which mutates local-player
+// visual shroud flags without touching synchronized simulation state.
 DEFINE_HOOK(0x6E0F90, TActionClass_GrowShroud_ObserverImmunity, 0x5)
 {
 	enum
 	{
 		SkipGrowShroud = 0x6E0F9A
 	};
+
 	if (IsLocalObserverPlayer())
 		return SkipGrowShroud;
 
