@@ -2370,8 +2370,12 @@ namespace NeuralAIv2
 				break;
 			}
 
-			const bool fullRemnantHunt = knownEnemyBlds.empty() && hasUndefeatedHostile;
-			const bool homeClearedSweep = !knownEnemyBlds.empty() && !anyKnownEnemyOnHomeLand && hasUndefeatedHostile;
+			const bool remnantHuntEligible = (pHouse->TotalKilledBuildings >= 3)
+				|| (Unsorted::CurrentFrame >= 7200 && graph.Intel.ExploredPctQ10 >= 410)
+				|| (Unsorted::CurrentFrame >= 10800);
+			const bool fullRemnantHunt = remnantHuntEligible && knownEnemyBlds.empty() && hasUndefeatedHostile;
+			const bool homeClearedSweep = !knownEnemyBlds.empty() && !anyKnownEnemyOnHomeLand && hasUndefeatedHostile
+				&& (pHouse->TotalKilledBuildings >= 3 || Unsorted::CurrentFrame >= 5400);
 
 			if (fullRemnantHunt || homeClearedSweep)
 			{
