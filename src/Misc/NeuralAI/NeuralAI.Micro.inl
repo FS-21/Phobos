@@ -21778,7 +21778,8 @@ v2AfterWavesAndTransports:
 				}
 			}
 			else if (pOwnBld->Type->ConstructionYard && pHouse->NumConYards >= 2
-				&& (useV2 || (pOwnBld != pHouse->ConYards.GetItem(0) && SlotGateHeld(scores[82], 60, 82, pOwnBld->UniqueID)))
+				&& pHouse->ConYards.Count > 0 && pOwnBld != pHouse->ConYards.GetItem(0)
+				&& (useV2 || SlotGateHeld(scores[82], 60, 82, pOwnBld->UniqueID))
 				&& homeCoords != CellStruct::Empty
 				&& pOwnBld->GetMapCoords().DistanceFrom(homeCoords) > 18.0)
 			{
@@ -21805,10 +21806,78 @@ v2AfterWavesAndTransports:
 					if (!pET->Owner || pET->WhatAmI() == AbstractType::Building)
 						return true;
 
-					if (pET->Owner == pHouse || pHouse->IsAlliedWith(pET->Owner) || !IsCellVisibleToAI(pHouse, pET->GetCell()) || pET->Owner->IsNeutral())
+					auto const pETCell = pET->GetCell();
+
+					if (pET->Owner == pHouse || pHouse->IsAlliedWith(pET->Owner) || !IsCellVisibleToAI(pHouse, pETCell) || pET->Owner->IsNeutral())
 						return true;
 
-					if (pOwnBld->DistanceFrom(pET) <= 2560)
+					if (pET->CloakState == CloakState::Cloaked)
+					{
+						const bool cloakSensed = pETCell && pHouse->ArrayIndex >= 0 && pHouse->ArrayIndex < 0x18
+							&& pETCell->Sensors_InclHouse(static_cast<unsigned int>(pHouse->ArrayIndex));
+
+						if (!cloakSensed)
+							return true;
+					}
+
+					if (pET->Disguised)
+					{
+						const bool disguiseSensed = pETCell && pHouse->ArrayIndex >= 0 && pHouse->ArrayIndex < 0x18
+							&& pETCell->DisguiseSensors_InclHouse(static_cast<unsigned int>(pHouse->ArrayIndex));
+
+						if (!disguiseSensed)
+							return true;
+					}
+
+					if (pOwnBld->DistanceFrom(pET) > 2560)
+						return true;
+
+					auto const pETType = pET->GetTechnoType();
+
+					if (!pETType || pETType->Insignificant)
+						return true;
+
+					bool canThreatenYard = false;
+
+					if (pET->WhatAmI() == AbstractType::Infantry)
+					{
+						auto const pInfType = static_cast<InfantryTypeClass*>(pETType);
+
+						if (pInfType->Doggie)
+							return true;
+
+						if (pInfType->Engineer || pInfType->C4 || pInfType->Infiltrate)
+							canThreatenYard = true;
+					}
+					else if (pET->WhatAmI() == AbstractType::Unit)
+					{
+						auto const pUnitType = static_cast<UnitTypeClass*>(pETType);
+
+						if (pUnitType->Harvester || pUnitType->ResourceGatherer)
+							return true;
+
+						if (pUnitType->OpenTopped && pET->Passengers.NumPassengers > 0)
+							canThreatenYard = true;
+					}
+
+					for (int wSlot = 0; wSlot < 2 && !canThreatenYard; ++wSlot)
+					{
+						auto const pWpnStruct = pET->GetWeapon(wSlot);
+						auto const pWpn = pWpnStruct ? pWpnStruct->WeaponType : nullptr;
+
+						if (!pWpn || pWpn->Damage <= 0)
+							continue;
+
+						if (pWpn->Projectile && !pWpn->Projectile->AG)
+							continue;
+
+						if (pWpn->Warhead && GeneralUtils::GetWarheadVersusArmor(pWpn->Warhead, pOwnBld, pOwnBld->Type) <= 0.0)
+							continue;
+
+						canThreatenYard = true;
+					}
+
+					if (canThreatenYard)
 						closeHostileAttackers++;
 
 					return true;

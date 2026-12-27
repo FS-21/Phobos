@@ -130,6 +130,7 @@ namespace NeuralAIv2
 			bool SavedGameReadOk { false };
 			bool TraceDesync { false };
 			int32_t MatchSerial { 0 };
+			int32_t SyncLoggedMatchSerial { -1 };
 
 			V2ControlShm Control {};
 			V2BrainSlotBuffer BrainSlots[2] {};
@@ -3999,6 +4000,129 @@ namespace NeuralAIv2
 			return 0ULL;
 
 		return State.BrainSlots[policySlot].BrainGen;
+	}
+
+	namespace
+	{
+		inline void AddSyncCrcWord(DWORD& crc, uint32_t val) noexcept
+		{
+			crc = static_cast<DWORD>(val + (static_cast<uint32_t>(crc) >> 31) + (static_cast<uint32_t>(crc) << 1));
+		}
+
+		bool ResolveHouseSyncInfo(const HouseClass* pHouse, uint32_t& outVersion, int& outBrainSlot, uint64_t& outBrainFnv) noexcept
+		{
+			outVersion = 0u;
+			outBrainSlot = -1;
+			outBrainFnv = 0ULL;
+
+			if (!pHouse || pHouse->IsControlledByHuman() || pHouse->IsNeutral() || NeuralAI::IsSpectatorHouse(pHouse))
+				return false;
+
+			if (pHouse->Type && pHouse->Type->MultiplayPassive)
+				return false;
+
+			if (UseV2Commander(pHouse))
+			{
+				outVersion = 2u;
+				outBrainSlot = (GetHouseSideKind(pHouse) == V2SideKind::V2PolicySlot1 && HasLoadedBrainForSlot(1)) ? 1 : 0;
+				outBrainFnv = GetBrainFnv1a64(outBrainSlot);
+			}
+			else if (NeuralAI::IsEnabledForHouse(pHouse))
+			{
+				outVersion = 1u;
+			}
+
+			return true;
+		}
+
+		void FormatSyncFingerprint(char* pBuf, size_t bufSize) noexcept
+		{
+			if (!pBuf || bufSize == 0u)
+				return;
+
+			size_t pos = 0u;
+			pBuf[0] = '\0';
+
+			for (auto const pHouse : HouseClass::Array)
+			{
+				uint32_t activeVer = 0u;
+				int brainSlot = -1;
+				uint64_t brainFnv = 0ULL;
+
+				if (!ResolveHouseSyncInfo(pHouse, activeVer, brainSlot, brainFnv))
+					continue;
+
+				const int written = std::snprintf(
+					pBuf + pos,
+					bufSize - pos,
+					"%sh%d:v%u:s%d:%016llX",
+					pos > 0u ? " " : "",
+					pHouse->ArrayIndex,
+					activeVer,
+					brainSlot,
+					static_cast<unsigned long long>(brainFnv));
+
+				if (written <= 0)
+					break;
+
+				if (static_cast<size_t>(written) >= bufSize - pos)
+				{
+					pos = bufSize - 1u;
+					break;
+				}
+
+				pos += static_cast<size_t>(written);
+			}
+
+			if (pos == 0u)
+				std::snprintf(pBuf, bufSize, "none");
+		}
+	}
+
+	void MixSyncCRC(DWORD& crc) noexcept
+	{
+		for (auto const pHouse : HouseClass::Array)
+		{
+			uint32_t activeVer = 0u;
+			int brainSlot = -1;
+			uint64_t brainFnv = 0ULL;
+
+			if (!ResolveHouseSyncInfo(pHouse, activeVer, brainSlot, brainFnv))
+				continue;
+
+			const uint32_t houseIdx = static_cast<uint32_t>(std::max(0, pHouse->ArrayIndex));
+			AddSyncCrcWord(crc, (houseIdx << 4) | activeVer);
+			AddSyncCrcWord(crc, static_cast<uint32_t>(brainFnv & 0xFFFFFFFFULL));
+			AddSyncCrcWord(crc, static_cast<uint32_t>(brainFnv >> 32));
+		}
+
+		if (State.SyncLoggedMatchSerial != State.MatchSerial)
+		{
+			State.SyncLoggedMatchSerial = State.MatchSerial;
+			char housesBuf[512] {};
+			FormatSyncFingerprint(housesBuf, sizeof(housesBuf));
+			Debug::Log(
+				"[NeuralAIv2] Sync CRC fingerprint (frame=%d, v2_active=%d, slot0_fnv=%016llX, slot1_fnv=%016llX, crc=%08X): %s\n",
+				Unsorted::CurrentFrame,
+				State.Active ? 1 : 0,
+				static_cast<unsigned long long>(State.BrainSlots[0].Fnv1a64),
+				static_cast<unsigned long long>(State.BrainSlots[1].Fnv1a64),
+				static_cast<unsigned int>(crc),
+				housesBuf);
+		}
+	}
+
+	void LogSyncMismatchDiagnostic() noexcept
+	{
+		char housesBuf[512] {};
+		FormatSyncFingerprint(housesBuf, sizeof(housesBuf));
+		Debug::Log(
+			"[NeuralAIv2] SYNC MISMATCH at frame %d! Verify identical NeuralAI.Version and ai_v2_brain.bin on all LAN peers (v2_active=%d, slot0_fnv=%016llX, slot1_fnv=%016llX): %s\n",
+			Unsorted::CurrentFrame,
+			State.Active ? 1 : 0,
+			static_cast<unsigned long long>(State.BrainSlots[0].Fnv1a64),
+			static_cast<unsigned long long>(State.BrainSlots[1].Fnv1a64),
+			housesBuf);
 	}
 
 	void SetBrainLoadStatus(int policySlot, uint8_t refusalCode, uint8_t errorCode) noexcept

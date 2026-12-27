@@ -9,6 +9,7 @@
 #include <BuildingClass.h>
 #include <BuildingTypeClass.h>
 #include <BulletTypeClass.h>
+#include <CellClass.h>
 #include <FactoryClass.h>
 #include <HouseClass.h>
 #include <InfantryClass.h>
@@ -22,6 +23,7 @@
 #include <Unsorted.h>
 #include <WarheadTypeClass.h>
 #include <WeaponTypeClass.h>
+#include <Ext/Building/Body.h>
 #include <Ext/BuildingType/Body.h>
 #include <Ext/House/Body.h>
 #include <Ext/TechnoType/Body.h>
@@ -36,6 +38,225 @@ namespace NeuralAIv2
 {
 	namespace
 	{
+		bool HasHouseOrAllySensorV2(const HouseClass* pHouse, const CellClass* pCell, bool disguiseSensor) noexcept
+		{
+			if (!pHouse || !pCell)
+				return false;
+
+			if (pHouse->ArrayIndex >= 0 && pHouse->ArrayIndex < 0x18)
+			{
+				const unsigned int idx = static_cast<unsigned int>(pHouse->ArrayIndex);
+
+				if (disguiseSensor ? pCell->DisguiseSensors_InclHouse(idx) : pCell->Sensors_InclHouse(idx))
+					return true;
+			}
+
+			for (auto const pAlly : HouseClass::Array)
+			{
+				if (!pAlly || pAlly == pHouse || pAlly->Defeated || pAlly->IsNeutral()
+					|| !pHouse->IsAlliedWith(pAlly) || pAlly->ArrayIndex < 0 || pAlly->ArrayIndex >= 0x18)
+				{
+					continue;
+				}
+
+				const unsigned int aIdx = static_cast<unsigned int>(pAlly->ArrayIndex);
+
+				if (disguiseSensor ? pCell->DisguiseSensors_InclHouse(aIdx) : pCell->Sensors_InclHouse(aIdx))
+					return true;
+			}
+
+			return false;
+		}
+
+		bool IsHostileTechnoHiddenV2(const HouseClass* pHouse, const TechnoClass* pTech) noexcept
+		{
+			if (!pHouse || !pTech)
+				return true;
+
+			const CellClass* const pCell = MapClass::Instance.TryGetCellAt(pTech->GetMapCoords());
+
+			if (pTech->CloakState == CloakState::Cloaked && !HasHouseOrAllySensorV2(pHouse, pCell, false))
+				return true;
+
+			if (pTech->Disguised && !HasHouseOrAllySensorV2(pHouse, pCell, true))
+				return true;
+
+			return false;
+		}
+
+		bool IsOperationalFactoryBuildingV2(const BuildingClass* pBld, AbstractType factoryKind, bool naval) noexcept
+		{
+			if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type)
+				return false;
+
+			if (pBld->Type->Factory != factoryKind || pBld->Type->Naval != naval)
+				return false;
+
+			return !pBld->IsUnderEMP()
+				&& !pBld->Deactivated
+				&& pBld->CurrentMission != Mission::Selling
+				&& pBld->QueuedMission != Mission::Selling
+				&& pBld->CurrentMission != Mission::Construction;
+		}
+
+		bool BuildingMatchesDockListV2(const AircraftTypeClass* pAirType, const BuildingTypeClass* pBldType) noexcept
+		{
+			if (!pAirType || !pBldType || pAirType->Dock.Count <= 0)
+				return false;
+
+			for (int i = 0; i < pAirType->Dock.Count; ++i)
+			{
+				if (pAirType->Dock.Items[i] == pBldType)
+					return true;
+			}
+
+			return false;
+		}
+
+		bool HasStartableFactoryForCandidateV2(const HouseClass* pHouse, const TechnoTypeClass* pType,
+			AbstractType factoryKind, bool naval, int ownedDockingAircraft) noexcept
+		{
+			if (!pHouse || !pType || !pHouse->Production)
+				return false;
+
+			auto const* const pTypeExt = TechnoTypeExt::TryFetch(pType);
+			auto const* const pBuiltAt = (pTypeExt && !pTypeExt->BuiltAt.empty()) ? &pTypeExt->BuiltAt : nullptr;
+
+			if (factoryKind == AbstractType::AircraftType)
+			{
+				auto const* const pAirType = static_cast<const AircraftTypeClass*>(pType);
+				const bool needsFreeDock = pAirType->AirportBound;
+				const bool usesDock = pAirType->AirportBound || pAirType->Dock.Count > 0;
+
+				if (usesDock && ownedDockingAircraft >= pHouse->AirportDocks)
+					return false;
+
+				bool foundOperationalFactory = false;
+				int operationalAirFactoryDocks = 0;
+				int matchingDockSlots = 0;
+				bool foundFreeMatchingDock = false;
+
+				for (auto const pBld : pHouse->Buildings)
+				{
+					if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type
+						|| pBld->IsUnderEMP() || pBld->Deactivated
+						|| pBld->CurrentMission == Mission::Selling
+						|| pBld->QueuedMission == Mission::Selling
+						|| pBld->CurrentMission == Mission::Construction)
+					{
+						continue;
+					}
+
+					if (pAirType->Dock.Count > 0 && BuildingMatchesDockListV2(pAirType, pBld->Type))
+					{
+						const int nDocks = std::max(0, pBld->Type->NumberOfDocks);
+						matchingDockSlots += nDocks;
+
+						if (BuildingExt::CountOccupiedDocks(pBld) < nDocks)
+							foundFreeMatchingDock = true;
+					}
+
+					if (pBld->Type->Factory != AbstractType::AircraftType || pBld->Type->Naval)
+						continue;
+
+					operationalAirFactoryDocks += std::max(0, pBld->Type->NumberOfDocks);
+
+					if (pBuiltAt && !pBuiltAt->Contains(pBld->Type))
+						continue;
+
+					if (needsFreeDock && !BuildingExt::HasFreeDocks(pBld))
+						continue;
+
+					foundOperationalFactory = true;
+				}
+
+				if (!foundOperationalFactory)
+					return false;
+
+				if (needsFreeDock && ownedDockingAircraft >= operationalAirFactoryDocks)
+					return false;
+
+				if (pAirType->Dock.Count > 0)
+				{
+					if (!foundFreeMatchingDock || matchingDockSlots <= 0)
+						return false;
+
+					int ownedMatchingDockAircraft = 0;
+
+					auto sharesDockWithAir = [pAirType](const AircraftTypeClass* pOtherAir) noexcept -> bool
+					{
+						if (!pOtherAir || pOtherAir->Dock.Count <= 0)
+							return false;
+
+						for (int i = 0; i < pOtherAir->Dock.Count; ++i)
+						{
+							if (BuildingMatchesDockListV2(pAirType, pOtherAir->Dock.Items[i]))
+								return true;
+						}
+
+						return false;
+					};
+
+					for (auto const pOwnAir : AircraftClass::Array)
+					{
+						if (!pOwnAir || pOwnAir->Owner != pHouse || !pOwnAir->IsAlive || pOwnAir->InLimbo
+							|| !pOwnAir->Type || pOwnAir->SpawnOwner)
+						{
+							continue;
+						}
+
+						if (sharesDockWithAir(pOwnAir->Type))
+							ownedMatchingDockAircraft++;
+					}
+
+					for (auto const pFac : FactoryClass::Array)
+					{
+						if (!pFac || pFac->Owner != pHouse || !pFac->Object
+							|| pFac->Object->WhatAmI() != AbstractType::Aircraft)
+						{
+							continue;
+						}
+
+						auto const* const pInProgAir = static_cast<const AircraftTypeClass*>(pFac->Object->GetTechnoType());
+
+						if (sharesDockWithAir(pInProgAir))
+							ownedMatchingDockAircraft++;
+					}
+
+					if (ownedMatchingDockAircraft >= matchingDockSlots)
+						return false;
+				}
+
+				return true;
+			}
+
+			for (auto const pBld : pHouse->Buildings)
+			{
+				if (!IsOperationalFactoryBuildingV2(pBld, factoryKind, naval))
+					continue;
+
+				if (pBuiltAt && !pBuiltAt->Contains(pBld->Type))
+					continue;
+
+				return true;
+			}
+
+			return false;
+		}
+
+		bool CanStartCandidateWithCreditsV2(int money, int cost, bool isInProg) noexcept
+		{
+			if (isInProg)
+				return true;
+
+			if (money <= 10)
+				return false;
+
+			const int minInstallment = std::max(11, (cost / 54) + 1);
+			const int minStartCash = (cost <= 100) ? std::max(11, cost) : std::max(100, minInstallment);
+			return money >= minStartCash;
+		}
+
 		int FactoryCapCategoryV2(const BuildingTypeClass* pBld) noexcept
 		{
 			if (!pBld || pBld->ConstructionYard || pBld->UndeploysInto != nullptr)
@@ -1873,6 +2094,9 @@ namespace NeuralAIv2
 				continue;
 			}
 
+			if (IsHostileTechnoHiddenV2(pHouse, pEU))
+				continue;
+
 			if (IsCellKnownToV2(pHouse, pEU->GetMapCoords()))
 				AddUniqueZoneV2(enemyNavalWaterZones, GetWaterZoneNearCellV2(pEU->GetMapCoords(), 2));
 		}
@@ -2265,12 +2489,99 @@ namespace NeuralAIv2
 		const bool needMcvFerry = waitingFerryMcvSize > 0 && mcvCapableFerries == 0;
 		bool mcvFerryForced = false;
 
+		bool hasBuildableMcvFerry = false;
+
+		if (needMcvFerry)
+		{
+			if (pHouse->NumWarFactories > 0 || pHouse->NumShipyards > 0)
+			{
+				for (auto const pUT : UnitTypeClass::Array)
+				{
+					if (!pUT)
+						continue;
+
+					const bool seatsMcv = IsUnitCarryallV2(pUT)
+						|| (IsTransportUnitV2(pUT)
+							&& NeuralAIv1Muscles::IsWaterOrAirPassengerTransportTypeForV2(pUT)
+							&& !pUT->OpenTopped
+							&& pUT->Passengers >= waitingFerryMcvSize
+							&& static_cast<int>(pUT->SizeLimit) >= waitingFerryMcvSize);
+
+					if (!seatsMcv)
+						continue;
+
+					if (!NeuralAIv1Muscles::CanBuildUnderHumanRules(pHouse, pUT)
+						|| NeuralAI::PracticeRefusesFactoryType(pHouse, pUT)
+						|| NeuralAIv1Muscles::IsProductionBanned(pHouse, pUT->Naval ? 3 : 1, pUT->ArrayIndex))
+					{
+						continue;
+					}
+
+					if (HasStartableFactoryForCandidateV2(pHouse, pUT, AbstractType::UnitType, pUT->Naval, ownedDockingAircraft))
+					{
+						hasBuildableMcvFerry = true;
+						break;
+					}
+				}
+			}
+
+			if (!hasBuildableMcvFerry && pHouse->NumAirpads > 0)
+			{
+				for (auto const pAT : AircraftTypeClass::Array)
+				{
+					if (!pAT)
+						continue;
+
+					const bool seatsMcvAir = IsCarryallAircraftV2(pAT)
+						|| (IsAirTransportV2(pAT)
+							&& !pAT->OpenTopped
+							&& pAT->Passengers >= waitingFerryMcvSize
+							&& static_cast<int>(pAT->SizeLimit) >= waitingFerryMcvSize);
+
+					if (!seatsMcvAir)
+						continue;
+
+					if (!NeuralAIv1Muscles::CanBuildUnderHumanRules(pHouse, pAT)
+						|| NeuralAI::PracticeRefusesFactoryType(pHouse, pAT)
+						|| NeuralAIv1Muscles::IsProductionBanned(pHouse, 4, pAT->ArrayIndex))
+					{
+						continue;
+					}
+
+					if (HasStartableFactoryForCandidateV2(pHouse, pAT, AbstractType::AircraftType, false, ownedDockingAircraft))
+					{
+						hasBuildableMcvFerry = true;
+						break;
+					}
+				}
+			}
+		}
+
 		const int effectiveRefineries = ownedRefineries + mobileRefineryUnits;
-		const bool savingForMcvFerry = needMcvFerry
-			&& (pHouse->NumShipyards > 0 || pHouse->NumWarFactories > 0)
+		const bool rawSavingForMcvFerry = needMcvFerry
+			&& hasBuildableMcvFerry
 			&& !outPool.InBlackout && !outPool.ZeroIncome && effectiveRefineries >= 1
 			&& (graphNodes == 0u || graph.NodeStats[0].OwnUnderAttackUrgency == 0)
 			&& money < 1600;
+		bool savingForMcvFerry = false;
+
+		if (auto* const pTaskStateMut = GetHouseTaskState(pHouse))
+		{
+			const int32_t nowFrame = Unsorted::CurrentFrame;
+
+			if (!needMcvFerry || !hasBuildableMcvFerry)
+			{
+				pTaskStateMut->McvFerrySaveStartFrame = -1;
+			}
+			else if (rawSavingForMcvFerry)
+			{
+				if (pTaskStateMut->McvFerrySaveStartFrame < 0 || nowFrame < pTaskStateMut->McvFerrySaveStartFrame)
+					pTaskStateMut->McvFerrySaveStartFrame = nowFrame;
+
+				if (nowFrame - pTaskStateMut->McvFerrySaveStartFrame < 900)
+					savingForMcvFerry = true;
+			}
+		}
 		const int reqSizeLimit = std::max(1, maxWaitingWaterUnitSize);
 		WaveFerryContextV2 ferryCtx {};
 		ferryCtx.OwnedByLimit = ownedFerryByLimit;
@@ -3162,6 +3473,13 @@ namespace NeuralAIv2
 						}
 					}
 
+					if (!isInProg
+						&& (!HasStartableFactoryForCandidateV2(pHouse, pBld, AbstractType::BuildingType, false, ownedDockingAircraft)
+							|| !CanStartCandidateWithCreditsV2(money, cost, false)))
+					{
+						continue;
+					}
+
 					V2CandEntry entry {};
 					entry.EngineTypeIdx = static_cast<int16_t>(pBld->ArrayIndex);
 					entry.Type = pBld;
@@ -3265,7 +3583,7 @@ namespace NeuralAIv2
 					if (minPowerCost < INT32_MAX)
 						blackoutPowerReserve = minPowerCost;
 
-					const bool allowWait = !(money >= minPowerCost || hasActiveIncome);
+					const bool allowWait = !(money >= minPowerCost);
 					q0.Open = true;
 					q0.LayerALocked = false;
 
@@ -3333,7 +3651,7 @@ namespace NeuralAIv2
 					outPool.OpenMask |= (1u << 0);
 					FinalizeQueueCandidates(q0, allLegal, QUEUE_MAX_CANDS[0], poolCursor, !noWait, pHouse, &ferryCtx);
 				}
-				else if (activeBldInProg >= 0)
+				else
 				{
 					q0.Open = false;
 					q0.LayerALocked = true;
@@ -3490,6 +3808,13 @@ namespace NeuralAIv2
 						}
 					}
 
+					if (!isInProg
+						&& (!HasStartableFactoryForCandidateV2(pHouse, pInf, AbstractType::InfantryType, false, ownedDockingAircraft)
+							|| !CanStartCandidateWithCreditsV2(money, cost, false)))
+					{
+						continue;
+					}
+
 					V2CandEntry entry {};
 					entry.EngineTypeIdx = static_cast<int16_t>(pInf->ArrayIndex);
 					entry.Type = pInf;
@@ -3528,7 +3853,7 @@ namespace NeuralAIv2
 					outPool.OpenMask |= (1u << 1);
 					FinalizeQueueCandidates(q1, legal, QUEUE_MAX_CANDS[1], poolCursor, !floatingCashNoWait, pHouse, &ferryCtx);
 				}
-				else if (ecoReserveCost > 0 || (throttleStrandedGroundSpam && ownedCombatInf >= 18))
+				else
 				{
 					q1.Open = false;
 					q1.LayerALocked = true;
@@ -3810,6 +4135,13 @@ namespace NeuralAIv2
 						}
 					}
 
+					if (!isInProg
+						&& (!HasStartableFactoryForCandidateV2(pHouse, pUnit, AbstractType::UnitType, isNaval, ownedDockingAircraft)
+							|| !CanStartCandidateWithCreditsV2(money, cost, false)))
+					{
+						continue;
+					}
+
 					V2CandEntry entry {};
 					entry.EngineTypeIdx = static_cast<int16_t>(pUnit->ArrayIndex);
 					entry.Type = pUnit;
@@ -3894,7 +4226,7 @@ namespace NeuralAIv2
 						outPool.OpenMask |= (1u << 2);
 						FinalizeQueueCandidates(q2, vehLegal, QUEUE_MAX_CANDS[2], poolCursor, !noWait, pHouse, &ferryCtx);
 					}
-					else if (savingForSoleMcv || ecoReserveCost > 0 || (throttleStrandedGroundSpam && ownedCombatVehs >= 14))
+					else
 					{
 						q2.Open = false;
 						q2.LayerALocked = true;
@@ -4032,7 +4364,7 @@ namespace NeuralAIv2
 					outPool.OpenMask |= (1u << 3);
 					FinalizeQueueCandidates(q3, shipLegal, QUEUE_MAX_CANDS[3], poolCursor, !noWait, pHouse, &ferryCtx);
 				}
-				else if (ecoReserveCost > 0)
+				else
 				{
 					q3.Open = false;
 					q3.LayerALocked = true;
@@ -4129,6 +4461,13 @@ namespace NeuralAIv2
 						}
 					}
 
+					if (!isInProg
+						&& (!HasStartableFactoryForCandidateV2(pHouse, pAir, AbstractType::AircraftType, false, ownedDockingAircraft)
+							|| !CanStartCandidateWithCreditsV2(money, cost, false)))
+					{
+						continue;
+					}
+
 					if (isAirTrans)
 						hasAirTransportCand = true;
 					else if (!isCarryallAir)
@@ -4172,7 +4511,7 @@ namespace NeuralAIv2
 					outPool.OpenMask |= (1u << 4);
 					FinalizeQueueCandidates(q4, legal, QUEUE_MAX_CANDS[4], poolCursor, !floatingCashNoWait, pHouse, &ferryCtx);
 				}
-				else if (ecoReserveCost > 0)
+				else
 				{
 					q4.Open = false;
 					q4.LayerALocked = true;
@@ -4443,17 +4782,26 @@ namespace NeuralAIv2
 				if (blackoutRefundQ0)
 				{
 					if (!inProgPowerPos && pInProgBld->ArrayIndex != bldIdx)
+					{
 						pFac->AbandonProduction();
+						RequestImmediateProdTickV2(pHouse);
+					}
 				}
 				else if (refStarveRefundQ0)
 				{
 					if (!inProgIsRef && !inProgIsRefPrereqPower)
+					{
 						pFac->AbandonProduction();
+						RequestImmediateProdTickV2(pHouse);
+					}
 				}
 				else if (noWfHarvStarveRefundQ0)
 				{
 					if (!inProgIsRef && !inProgIsWf && !inProgPowerPos)
+					{
 						pFac->AbandonProduction();
+						RequestImmediateProdTickV2(pHouse);
+					}
 				}
 			}
 			else if (objKind == AbstractType::Unit)
@@ -4478,7 +4826,10 @@ namespace NeuralAIv2
 						const bool keepMcv = (savingForSoleMcv || needSoleMcv) && isMcvUnit;
 
 						if (!keepHarv && !keepMcv && !(isMcvUnit && harvStarveQ2))
+						{
 							pFac->AbandonProduction();
+							RequestImmediateProdTickV2(pHouse);
+						}
 					}
 					else if (!holdSecondaryQueues && pFac->IsSuspended && pFac->IsManual && !pFac->IsDone())
 					{
@@ -4638,6 +4989,7 @@ namespace NeuralAIv2
 					{
 						pBestSell->Sell(1);
 						s_LastEmergencySellFrame[static_cast<size_t>(hSlot)] = nowFrame;
+						RequestImmediateProdTickV2(pHouse);
 					}
 				}
 			}
@@ -4781,9 +5133,15 @@ namespace NeuralAIv2
 
 	void NotifyProductionHarvestIncome(HouseClass* pHouse, TechnoClass* pGatherer, TechnoClass* pDock, int money) noexcept
 	{
-		(void)pHouse;
 		(void)pGatherer;
 		(void)pDock;
-		(void)money;
+
+		if (!pHouse || money <= 0 || !UseV2Commander(pHouse))
+			return;
+
+		const int nowMoney = pHouse->Available_Money();
+
+		if (nowMoney >= 100 && (nowMoney - money) < 100)
+			RequestImmediateProdTickV2(pHouse);
 	}
 }
