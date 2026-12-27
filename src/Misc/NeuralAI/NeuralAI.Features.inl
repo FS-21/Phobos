@@ -669,33 +669,8 @@ void NeuralAI::ExtractFogFilteredFeatures(HouseClass* pHouse, std::array<int8_t,
 
 	features[17] = ClampInt8(foreignConYardAndCaptureScore * 20);
 
-	// 96..127: Map Spatial Congestion & Allied Beacons
-	int alliedBeaconActive = 0;
-
-	for (auto const pAlly : HouseClass::Array)
-	{
-		if (!pAlly || pAlly == pHouse || !pHouse->IsAlliedWith(pAlly))
-			continue;
-
-		const int allyIdx = pAlly->ArrayIndex;
-
-		if (allyIdx >= 0 && allyIdx < 8)
-		{
-			for (int b = 0; b < 3; ++b)
-			{
-				if (auto const pBeacon = BeaconManagerClass::Instance.Beacons[allyIdx][b])
-				{
-					alliedBeaconActive = 100;
-
-					pExt->NeuralAI_AttackTargetCell = CellClass::Coord2Cell(pBeacon->Coord);
-
-					break;
-				}
-			}
-		}
-	}
-
-	features[96] = ClampInt8(alliedBeaconActive);
+	// 96..127: Map Spatial Congestion (ally beacons are asynchronous across LAN clients and must not be read here)
+	features[96] = 0;
 
 	features[97] = ClampInt8(pHouse->Occupiables.Count * 16);
 
