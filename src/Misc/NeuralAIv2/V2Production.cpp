@@ -1067,6 +1067,9 @@ namespace NeuralAIv2
 			const std::vector<int>* MissingPrereqBlds { nullptr };
 			int OwnedWaterSurfaceTrans { 0 };
 			int OwnedAirTransports { 0 };
+			int OwnedSubTransports { 0 };
+			int OwnedCombatInf { 0 };
+			int Money { 0 };
 			int IdleWaterAirTransTotal { 0 };
 			int OwnedHeavyFerrySeats { 0 };
 			int WaitingWaterTotalSize { 0 };
@@ -1116,9 +1119,21 @@ namespace NeuralAIv2
 				? static_cast<const UnitTypeClass*>(pCandType)
 				: nullptr;
 			const bool isNavalSurfaceCand = pCandUnit != nullptr && pCandUnit->Naval;
+			const bool isSubCand = pCandUnit != nullptr && IsSubterraneanTransportUnitV2(pCandUnit);
 
 			if (!ctx.MapNeedsWaterTransport && !ctx.HasActiveWaterCrossingNeed)
+			{
+				if (isSubCand)
+				{
+					if (ctx.OwnedCombatInf < 4)
+						return false;
+
+					const int maxLandSubTrans = (ctx.Money >= 6000 && ctx.OwnedCombatInf >= 6) ? 2 : 1;
+					return ctx.OwnedSubTransports < maxLandSubTrans;
+				}
+
 				return isAirCand ? (ctx.OwnedAirTransports < 1) : (ctx.OwnedWaterSurfaceTrans < 1);
+			}
 
 			const int totalWaterAir = ctx.OwnedWaterSurfaceTrans + ctx.OwnedAirTransports;
 
@@ -1922,6 +1937,7 @@ namespace NeuralAIv2
 		int idleCarryalls = 0;
 		int ownedWaterSurfaceTrans = 0;
 		int ownedAirTransports = 0;
+		int ownedSubTransports = 0;
 		int idleWaterAirTransTotal = 0;
 		std::array<int, 16> ownedFerryByLimit {};
 		std::array<int, 16> idleFerryByLimit {};
@@ -2665,9 +2681,16 @@ namespace NeuralAIv2
 					const int seats = std::max(1, static_cast<int>(pUnit->Type->Passengers));
 
 					if (IsFlyingWaveTransportV2(pUnit->Type))
+					{
 						ownedAirTransports++;
+					}
 					else
+					{
 						ownedWaterSurfaceTrans++;
+
+						if (IsSubterraneanTransportUnitV2(pUnit->Type))
+							ownedSubTransports++;
+					}
 
 					ownedFerryByLimit[static_cast<size_t>(lim)]++;
 					ownedFerrySeatsByLimit[static_cast<size_t>(lim)] += seats;
@@ -2738,9 +2761,16 @@ namespace NeuralAIv2
 					const int seats = std::max(1, static_cast<int>(pInProgU->Passengers));
 
 					if (IsFlyingWaveTransportV2(pInProgU))
+					{
 						ownedAirTransports++;
+					}
 					else
+					{
 						ownedWaterSurfaceTrans++;
+
+						if (IsSubterraneanTransportUnitV2(pInProgU))
+							ownedSubTransports++;
+					}
 
 					ownedFerryByLimit[static_cast<size_t>(lim)]++;
 					ownedFerrySeatsByLimit[static_cast<size_t>(lim)] += seats;
@@ -2892,6 +2922,9 @@ namespace NeuralAIv2
 		ferryCtx.MissingPrereqBlds = &crossingMissingPrereqBlds;
 		ferryCtx.OwnedWaterSurfaceTrans = ownedWaterSurfaceTrans;
 		ferryCtx.OwnedAirTransports = ownedAirTransports;
+		ferryCtx.OwnedSubTransports = ownedSubTransports;
+		ferryCtx.OwnedCombatInf = ownedCombatInf;
+		ferryCtx.Money = money;
 		ferryCtx.IdleWaterAirTransTotal = idleWaterAirTransTotal;
 		ferryCtx.OwnedHeavyFerrySeats = ownedHeavyFerrySeats;
 		ferryCtx.WaitingWaterTotalSize = waitingWaterTotalSize;
@@ -4433,10 +4466,14 @@ namespace NeuralAIv2
 					|| (pInProgQ0Bld->PowerBonus > pInProgQ0Bld->PowerDrain && !pInProgQ0Bld->IsBaseDefense)
 					|| (pInProgQ0Bld->Factory == AbstractType::UnitType && !pInProgQ0Bld->Naval
 						&& pHouse->NumWarFactories == 0));
+			int bridgeRepairSpan = -1;
+			const bool needBridgeRepairEng = (NeuralAIv1Muscles::PickBridgeRepairHut(pHouse, bridgeRepairSpan) != nullptr);
+			const bool needBridgeEngineer = needBridgeRepairEng && ownedEngineers == 0;
 			const bool homeUnderUrgentAttack = graphNodes > 0u && graph.NodeStats[0].OwnUnderAttackUrgency > 0;
 			const bool needHostileObjectiveEngineer = hasKnownHostileImmuneCapturable
 				&& (ownedEngineers == 0 || (ownedEngineers < 2 && !hasKnownHostileDestructibleBld));
 			const bool needObjectiveEngineer = needHostileObjectiveEngineer
+				|| needBridgeEngineer
 				|| (knownUncapturedCashTechs > 0
 					&& ownedEngineers < (!hasLegalRefinery ? std::min(8, knownUncapturedCashTechs) : 1));
 			const bool savingForFirstWfQ0 = pHouse->NumWarFactories == 0
@@ -4511,9 +4548,55 @@ namespace NeuralAIv2
 				}
 			}
 
+			int16_t bestBridgeEngIdx = -1;
+
+			if (bestObjEngIdx < 0
+				&& needBridgeEngineer
+				&& pHouse->NumBarracks > 0
+				&& !outPool.InBlackout
+				&& !savingForSoleMcv
+				&& !savingForMcvFerry
+				&& inProg[1] < 0)
+			{
+				int bestBridgeEngCost = INT32_MAX;
+
+				for (auto const pInf : InfantryTypeClass::Array)
+				{
+					if (!pInf || !pInf->Engineer || !NeuralAIv1Muscles::CanBuildUnderHumanRules(pHouse, pInf))
+						continue;
+
+					if (NeuralAI::PracticeRefusesFactoryType(pHouse, pInf))
+						continue;
+
+					if (NeuralAIv1Muscles::IsProductionBanned(pHouse, 2, pInf->ArrayIndex))
+						continue;
+
+					if (enforceUnitTierCap && !NeuralAIv1Muscles::IsUnitTierAllowedForV2(pHouse, pInf))
+						continue;
+
+					const int cost = std::max(0, pInf->GetActualCost(pHouse));
+
+					if (!hasActiveIncome && cost > money)
+						continue;
+
+					if (!HasStartableFactoryForCandidateV2(pHouse, pInf, AbstractType::InfantryType, false, ownedDockingAircraft)
+						|| !CanStartCandidateWithCreditsV2(money, cost, false))
+					{
+						continue;
+					}
+
+					if (cost < bestBridgeEngCost)
+					{
+						bestBridgeEngCost = cost;
+						bestBridgeEngIdx = static_cast<int16_t>(pInf->ArrayIndex);
+					}
+				}
+			}
+
 			int16_t bestCashTechEngIdx = -1;
 
 			if (bestObjEngIdx < 0
+				&& bestBridgeEngIdx < 0
 				&& knownUncapturedCashTechs > 0
 				&& ownedEngineers == 0
 				&& !outPool.InBlackout
@@ -4566,7 +4649,7 @@ namespace NeuralAIv2
 
 			int16_t bestRemnantAntiSubInfIdx = -1;
 
-			if (bestObjEngIdx < 0 && bestCashTechEngIdx < 0 && !needHostileObjectiveEngineer
+			if (bestObjEngIdx < 0 && bestBridgeEngIdx < 0 && bestCashTechEngIdx < 0 && !needHostileObjectiveEngineer
 				&& remnantNeedAntiSub && homeQuietForRemnant && ownedAmphibAntiSubCount < 3
 				&& inProg[1] < 0 && !savingForSoleMcv)
 			{
@@ -4622,6 +4705,13 @@ namespace NeuralAIv2
 				q1.Open = false;
 				q1.LayerALocked = true;
 				q1.LayerAForcedTypeIdx = bestObjEngIdx;
+				outPool.LayerAMask |= (1u << 1);
+			}
+			else if (bestBridgeEngIdx >= 0)
+			{
+				q1.Open = false;
+				q1.LayerALocked = true;
+				q1.LayerAForcedTypeIdx = bestBridgeEngIdx;
 				outPool.LayerAMask |= (1u << 1);
 			}
 			else if (bestCashTechEngIdx >= 0)
@@ -4733,7 +4823,7 @@ namespace NeuralAIv2
 					}
 
 					if (earlyRefExpandReserve && !isInProg
-						&& !(pInf->Engineer && (needObjectiveEngineer || (ownedEngineers == 0 && knownUncapturedTechs > 0)))
+						&& !(pInf->Engineer && (needObjectiveEngineer || needBridgeEngineer || (ownedEngineers == 0 && knownUncapturedTechs > 0)))
 						&& static_cast<int64_t>(money) - cost < static_cast<int64_t>(minExpandRefCost))
 					{
 						continue;
@@ -4770,9 +4860,11 @@ namespace NeuralAIv2
 
 					if (hasAntiSubOrSensorInf)
 					{
-						std::erase_if(legal, [](const V2CandEntry& e)
+						std::erase_if(legal, [needBridgeEngineer](const V2CandEntry& e)
 						{
+							const auto* const pInfType = static_cast<const InfantryTypeClass*>(e.Type);
 							return !e.IsInProgress && e.Type
+								&& !(needBridgeEngineer && pInfType->Engineer)
 								&& !IsAmphibiousAntiSubV2(e.Type)
 								&& !e.Type->Sensors && e.Type->SensorsSight <= 0;
 						});

@@ -12108,7 +12108,17 @@ namespace NeuralAIv2
 
 			const CellStruct here = pInf->GetMapCoords();
 			const int engZone = MapClass::Instance.GetMovementZoneType(here, MovementZone::Normal, pInf->OnBridge);
+			const auto* const pEngLease = FindUnitLease(*pState, pInf->UniqueID);
+			const bool hasActiveTaskLease = pEngLease && pEngLease->TaskId != 0u;
+			const bool isIdleEngineer = pInf->CurrentMission == Mission::Guard
+				|| pInf->CurrentMission == Mission::Area_Guard
+				|| pInf->CurrentMission == Mission::Sleep
+				|| pInf->CurrentMission == Mission::None;
+			bool hasPendingCaptureTarget = false;
+
 			BuildingClass* const pNearCap = FindSpecOpsBuildingInNode(pHouse, here, static_cast<uint8_t>(V2Posture::Standard), &sweepClaimedCapUids);
+			bool hasSameLandNearCap = false;
+			bool nearCapIsHostileFlag = false;
 
 			if (pNearCap)
 			{
@@ -12118,17 +12128,129 @@ namespace NeuralAIv2
 
 				if (ManhattanDist(here, pNearCap->GetMapCoords()) <= 11 && sameLandNear)
 				{
-					CellStruct nearWall = CellStruct::Empty;
-					NeuralAIv1Muscles::TryBreachWallAroundBuildingForV2(pHouse, pNearCap, nearWall);
+					hasSameLandNearCap = true;
+					nearCapIsHostileFlag = pNearCap->Owner != nullptr
+						&& IsHostileHouse(pHouse, pNearCap->Owner)
+						&& !NeuralAIv1Muscles::IsTacitTrucePartnerForV2(pHouse, pNearCap->Owner)
+						&& pNearCap->Type->Immune && pNearCap->Type->Capturable && !pNearCap->Type->Insignificant;
+				}
+			}
 
-					if (NeuralAIv1Muscles::OrderFootToEnter(pInf, pNearCap))
+			// Immediate capture for a same-zone hostile objective flag already adjacent to the Engineer.
+			if (hasSameLandNearCap && nearCapIsHostileFlag)
+			{
+				CellStruct nearWall = CellStruct::Empty;
+				NeuralAIv1Muscles::TryBreachWallAroundBuildingForV2(pHouse, pNearCap, nearWall);
+
+				if (NeuralAIv1Muscles::OrderFootToEnter(pInf, pNearCap))
+				{
+					if (std::find(sweepClaimedCapUids.begin(), sweepClaimedCapUids.end(), pNearCap->UniqueID) == sweepClaimedCapUids.end())
+						sweepClaimedCapUids.push_back(pNearCap->UniqueID);
+				}
+
+				continue;
+			}
+
+			// Idle Engineer Priority: same-zone hostile objective flag (e.g. CTF flag) comes first.
+			if (!hasActiveTaskLease && isIdleEngineer)
+			{
+				BuildingClass* pBestFlagTarget = nullptr;
+				int bestFlagDist = INT32_MAX;
+				DWORD bestFlagUid = UINT32_MAX;
+
+				for (auto const pBld : BuildingClass::Array)
+				{
+					if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Owner
+						|| !pBld->Type->Immune || !pBld->Type->Capturable || pBld->Type->Insignificant
+						|| pBld->Type->InvisibleInGame || pBld->Type->CanBeOccupied)
 					{
-						if (std::find(sweepClaimedCapUids.begin(), sweepClaimedCapUids.end(), pNearCap->UniqueID) == sweepClaimedCapUids.end())
-							sweepClaimedCapUids.push_back(pNearCap->UniqueID);
+						continue;
 					}
 
-					continue;
+					if (!IsHostileHouse(pHouse, pBld->Owner)
+						|| NeuralAIv1Muscles::IsTacitTrucePartnerForV2(pHouse, pBld->Owner)
+						|| !IsEnemyBuildingKnownToV2(pHouse, pBld))
+					{
+						continue;
+					}
+
+					if (std::find(sweepClaimedCapUids.begin(), sweepClaimedCapUids.end(), pBld->UniqueID) != sweepClaimedCapUids.end())
+						continue;
+
+					const int capZone = BuildingGroundZoneV2(pBld);
+					const bool sameLandFlag = engZone <= 1 || capZone <= 1 || engZone == capZone
+						|| BuildingMatchesGroundZoneV2(pBld, engZone);
+
+					if (!sameLandFlag)
+						continue;
+
+					const int dist = ManhattanDist(here, pBld->GetMapCoords());
+
+					if (dist < bestFlagDist || (dist == bestFlagDist && pBld->UniqueID < bestFlagUid))
+					{
+						bestFlagDist = dist;
+						bestFlagUid = pBld->UniqueID;
+						pBestFlagTarget = pBld;
+					}
 				}
+
+				if (pBestFlagTarget)
+				{
+					hasPendingCaptureTarget = true;
+					const CellStruct flagCell = pBestFlagTarget->GetMapCoords();
+					CellStruct flagWall = CellStruct::Empty;
+					NeuralAIv1Muscles::TryBreachWallAroundBuildingForV2(pHouse, pBestFlagTarget, flagWall);
+
+					const bool dispatched = (engZone > 1 && ManhattanDist(here, flagCell) >= 12
+						&& NeuralAIv1Muscles::TryBookCommanderLandTaxi(pHouse, pInf, flagCell, engZone, true))
+						|| NeuralAIv1Muscles::OrderFootToEnter(pInf, pBestFlagTarget);
+
+					if (dispatched)
+					{
+						sweepClaimedCapUids.push_back(pBestFlagTarget->UniqueID);
+						continue;
+					}
+				}
+			}
+
+			// Same-zone broken bridge repair takes priority over ordinary captures so isolated islands
+			// reopen their exit bridge before sending idle Engineers on distant or cross-island errands.
+			if (!hasActiveTaskLease && !IsFootLeavingFactory(pInf))
+			{
+				int bridgeSpan = -1;
+
+				if (BuildingClass* const pBridgeHut = NeuralAIv1Muscles::PickBridgeRepairHut(pHouse, bridgeSpan))
+				{
+					const CellStruct hutCell = pBridgeHut->GetMapCoords();
+					const int hutZone = MapClass::Instance.GetMovementZoneType(hutCell, MovementZone::Normal, false);
+
+					if (engZone <= 1 || hutZone <= 1 || engZone == hutZone)
+					{
+						const bool dispatched = (engZone > 1 && engZone == hutZone && ManhattanDist(here, hutCell) >= 16
+							&& NeuralAIv1Muscles::TryBookCommanderLandTaxi(pHouse, pInf, hutCell, engZone, true))
+							|| NeuralAIv1Muscles::OrderFootToEnter(pInf, pBridgeHut);
+
+						if (dispatched)
+						{
+							NeuralAIv1Muscles::NoteBridgeRepairWorker(pHouse, bridgeSpan, pInf, true);
+							continue;
+						}
+					}
+				}
+			}
+
+			if (hasSameLandNearCap)
+			{
+				CellStruct nearWall = CellStruct::Empty;
+				NeuralAIv1Muscles::TryBreachWallAroundBuildingForV2(pHouse, pNearCap, nearWall);
+
+				if (NeuralAIv1Muscles::OrderFootToEnter(pInf, pNearCap))
+				{
+					if (std::find(sweepClaimedCapUids.begin(), sweepClaimedCapUids.end(), pNearCap->UniqueID) == sweepClaimedCapUids.end())
+						sweepClaimedCapUids.push_back(pNearCap->UniqueID);
+				}
+
+				continue;
 			}
 
 			// Idle unassigned Engineer capture & enemy-tech recapture sweep (v1 parity for S07 & FULL):
@@ -12136,14 +12258,6 @@ namespace NeuralAIv2
 			// dispatch it (via LandTaxi on land if >= 12 cells, or transport op across water) to the best
 			// unclaimed neutral tech landmark (tier 0) or known enemy-captured tech landmark /
 			// undefended strategic building (tier 1, fog-fair & truce-safe).
-			const auto* const pEngLease = FindUnitLease(*pState, pInf->UniqueID);
-			const bool hasActiveTaskLease = pEngLease && pEngLease->TaskId != 0u;
-			const bool isIdleEngineer = pInf->CurrentMission == Mission::Guard
-				|| pInf->CurrentMission == Mission::Area_Guard
-				|| pInf->CurrentMission == Mission::Sleep
-				|| pInf->CurrentMission == Mission::None;
-			bool hasPendingCaptureTarget = false;
-
 			if (!hasActiveTaskLease && isIdleEngineer)
 			{
 				auto countVisibleHostileDefendersNear = [&](CellStruct center, int radius) -> int
@@ -12358,27 +12472,6 @@ namespace NeuralAIv2
 					if (dispatched)
 					{
 						sweepClaimedCapUids.push_back(pBestCapTarget->UniqueID);
-						continue;
-					}
-				}
-			}
-
-			int bridgeSpan = -1;
-
-			if (BuildingClass* const pBridgeHut = NeuralAIv1Muscles::PickBridgeRepairHut(pHouse, bridgeSpan))
-			{
-				const CellStruct hutCell = pBridgeHut->GetMapCoords();
-				const int hutZone = MapClass::Instance.GetMovementZoneType(hutCell, MovementZone::Normal, false);
-
-				if (engZone <= 1 || hutZone <= 1 || engZone == hutZone)
-				{
-					const bool dispatched = (engZone > 1 && engZone == hutZone && ManhattanDist(here, hutCell) >= 16
-						&& NeuralAIv1Muscles::TryBookCommanderLandTaxi(pHouse, pInf, hutCell, engZone, true))
-						|| NeuralAIv1Muscles::OrderFootToEnter(pInf, pBridgeHut);
-
-					if (dispatched)
-					{
-						NeuralAIv1Muscles::NoteBridgeRepairWorker(pHouse, bridgeSpan, pInf, true);
 						continue;
 					}
 				}
@@ -14001,6 +14094,1077 @@ namespace NeuralAIv2
 						V2SyncArchiveTarget(cand.Foot, harvCell);
 						NeuralAIv1Muscles::OrderFootAttack(cand.Foot, pExposedHarv);
 						++ownTargetingHarv;
+					}
+				}
+			}
+		}
+
+		// Periodic bridge demolition sweep (100% fog-fair, deterministic):
+		// dispatches C4 commandos or bridge-destroying specialists to the bridge repair hut, or
+		// coordinates idle/routine-defend combat units and ready attack aircraft to drop the bridge deck.
+		if (now > 0 && (now + pHouse->ArrayIndex * 5) % 45 == 0)
+		{
+			CellStruct deckCell = CellStruct::Empty;
+			BuildingClass* pHut = nullptr;
+			bool isLow = false;
+			bool isSeaLane = false;
+			bool isAmbushOrMoat = false;
+			int demoSpan = -1;
+
+			if (NeuralAIv1Muscles::QueryBridgeDemolitionTargetV2(
+				pHouse, deckCell, pHut, isLow, isSeaLane, isAmbushOrMoat, demoSpan))
+			{
+				bool hutDemolisherDispatched = false;
+
+				if (pHut != nullptr && pHut->IsAlive && !pHut->InLimbo)
+				{
+					bool hutAlreadyTargeted = false;
+
+					for (auto const pOwn : FootClass::Array)
+					{
+						if (!pOwn || pOwn->Owner != pHouse || !pOwn->IsAlive || pOwn->InLimbo)
+							continue;
+
+						if (pOwn->Target == pHut || pOwn->Destination == pHut)
+						{
+							hutAlreadyTargeted = true;
+							break;
+						}
+					}
+
+					if (!hutAlreadyTargeted)
+					{
+						const CellStruct hutCell = pHut->GetMapCoords();
+						const int hutZone = BuildingGroundZoneV2(pHut);
+						const int hutSubZone = MapClass::Instance.GetMovementZoneType(hutCell, MovementZone::Subterrannean, false);
+
+						FootClass* pBestHutDemo = nullptr;
+						uint16_t bestHutDetachTaskId = V2TaskNone;
+						int bestHutDist = INT32_MAX;
+						DWORD bestHutUid = UINT32_MAX;
+						bool bestUseFakeEng = false;
+						bool bestUseHutC4 = false;
+
+						for (auto const pFoot : FootClass::Array)
+						{
+							if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->InLimbo
+								|| pFoot->Health <= 0 || pFoot->WhatAmI() == AbstractType::Aircraft
+								|| pFoot->Transporter || pFoot->Deactivated || pFoot->IsUnderEMP()
+								|| pFoot->OnBridge || pFoot->Target != nullptr)
+							{
+								continue;
+							}
+
+							if (pFoot->CurrentMission != Mission::Guard
+								&& pFoot->CurrentMission != Mission::Area_Guard
+								&& pFoot->CurrentMission != Mission::Sleep)
+							{
+								continue;
+							}
+
+							if (IsFootLeavingFactory(pFoot) || IsHarvesterUnit(pFoot) || IsDeployerVehicle(pFoot)
+								|| NeuralAIv1Muscles::IsFootInTransportOp(pHouse, pFoot->UniqueID)
+								|| NeuralAIv1Muscles::IsFootInLandTaxi(pHouse, pFoot->UniqueID)
+								|| NeuralAIv1Muscles::IsFootOnRepairTrip(pHouse, pFoot->UniqueID))
+							{
+								continue;
+							}
+
+							auto const pType = pFoot->GetTechnoType();
+
+							if (!pType || pFoot->SlaveOwner != nullptr || pType->Slaved || pType->Insignificant)
+								continue;
+
+							uint16_t detachTaskId = V2TaskNone;
+							auto const* const pLease = FindUnitLeaseConst(*pState, pFoot->UniqueID);
+
+							if (pLease && pLease->TaskId != V2TaskNone)
+							{
+								if (!IsRoutineDefendOrZoneHoldV2(pLease))
+									continue;
+
+								detachTaskId = pLease->TaskId;
+							}
+
+							bool useHutC4 = false;
+							bool useFakeEngHut = false;
+
+							if (!NeuralAIv1Muscles::CanUnitDemolishBridgeV2(pFoot, pHut, isLow, useHutC4, useFakeEngHut)
+								|| (!useFakeEngHut && !useHutC4))
+							{
+								continue;
+							}
+
+							const CellStruct fc = pFoot->GetMapCoords();
+							const int dist = ManhattanDist(fc, hutCell);
+							const bool isFlyer = IsFlyerFootV2(pFoot);
+							const bool isAmphib = IsAmphibiousLandAndWaterV2(pType);
+
+							if (pType->Naval && !isAmphib && !isFlyer)
+								continue;
+
+							const int maxDist = useFakeEngHut ? 36 : 28;
+
+							if (dist > maxDist)
+								continue;
+
+							if (!isAmphib && !isFlyer && !IsSelfWaterCrosser(pType))
+							{
+								if (useFakeEngHut && IsSubterraneanFootV2(pFoot))
+								{
+									const int uSub = MapClass::Instance.GetMovementZoneType(fc, MovementZone::Subterrannean, false);
+
+									if (uSub > 1 && hutSubZone > 1 && uSub != hutSubZone)
+										continue;
+								}
+								else
+								{
+									const int uZone = MapClass::Instance.GetMovementZoneType(fc, MovementZone::Normal, pFoot->OnBridge);
+
+									if (uZone > 1 && hutZone > 1 && uZone != hutZone && !BuildingMatchesGroundZoneV2(pHut, uZone))
+										continue;
+								}
+							}
+
+							if (dist < bestHutDist || (dist == bestHutDist && pFoot->UniqueID < bestHutUid))
+							{
+								pBestHutDemo = pFoot;
+								bestHutDetachTaskId = detachTaskId;
+								bestHutDist = dist;
+								bestHutUid = pFoot->UniqueID;
+								bestUseFakeEng = useFakeEngHut;
+								bestUseHutC4 = useHutC4;
+							}
+						}
+
+						if (pBestHutDemo != nullptr)
+						{
+							if (bestHutDetachTaskId != V2TaskNone)
+								DetachUnitFromTask(pHouse, pBestHutDemo->UniqueID, bestHutDetachTaskId);
+
+							if (bestUseFakeEng)
+							{
+								if (pBestHutDemo->MegaMission == Mission::AttackMove)
+									pBestHutDemo->ClearMegaMissionData();
+
+								V2SyncArchiveTarget(pBestHutDemo, hutCell);
+								NeuralAIv1Muscles::OrderFootAttack(pBestHutDemo, pHut);
+								NeuralAIv1Muscles::NoteBridgeDemolitionOrderedV2(pHouse, demoSpan);
+								hutDemolisherDispatched = true;
+							}
+							else if (bestUseHutC4)
+							{
+								pBestHutDemo->ClearMegaMissionData();
+								pBestHutDemo->SetTarget(pHut);
+								pBestHutDemo->SetDestination(pHut, true);
+								pBestHutDemo->QueueMission(Mission::Sabotage, true);
+								V2SyncArchiveTarget(pBestHutDemo, hutCell);
+								NeuralAIv1Muscles::NoteBridgeDemolitionOrderedV2(pHouse, demoSpan);
+								hutDemolisherDispatched = true;
+							}
+						}
+					}
+				}
+
+				if (!hutDemolisherDispatched && deckCell != CellStruct::Empty)
+				{
+					if (CellClass* const pDeckCell = MapClass::Instance.TryGetCellAt(deckCell))
+					{
+						int alreadyTargetingDeck = 0;
+						int airTargetingDeck = 0;
+
+						for (auto const pOwn : FootClass::Array)
+						{
+							if (!pOwn || pOwn->Owner != pHouse || !pOwn->IsAlive || pOwn->InLimbo)
+								continue;
+
+							if (pOwn->Target == pDeckCell)
+							{
+								++alreadyTargetingDeck;
+
+								if (pOwn->WhatAmI() == AbstractType::Aircraft)
+									++airTargetingDeck;
+							}
+						}
+
+						const int wanted = isSeaLane ? 6 : 4;
+
+						if (isAmbushOrMoat && alreadyTargetingDeck < wanted && airTargetingDeck < 2
+							&& CountKnownEnemyAANearCellV2(pHouse, deckCell, 12) <= 2)
+						{
+							struct BridgeAirCand
+							{
+								AircraftClass* Air { nullptr };
+								uint16_t DetachTaskId { V2TaskNone };
+								int Dist { INT32_MAX };
+								DWORD Uid { 0u };
+							};
+
+							std::vector<BridgeAirCand> airCands;
+
+							for (auto const pAir : AircraftClass::Array)
+							{
+								if (!pAir || pAir->Owner != pHouse || !pAir->IsAlive || pAir->InLimbo
+									|| pAir->Health <= 0 || pAir->Deactivated || pAir->IsUnderEMP()
+									|| pAir->Target != nullptr || !IsAircraftReadyForSortie(pAir)
+									|| HealthBelowPercent(pAir, 45))
+								{
+									continue;
+								}
+
+								if (pAir->CurrentMission == Mission::Attack
+									|| pAir->CurrentMission == Mission::Move
+									|| pAir->CurrentMission == Mission::Unload)
+								{
+									continue;
+								}
+
+								auto const pAirType = pAir->Type;
+
+								if (!pAirType || pAirType->Insignificant || IsFlyingTransportOrCarryallTypeV2(pAirType))
+									continue;
+
+								if (pAirType->Passengers > 0 && !pAirType->OpenTopped && !pAirType->Gunner
+									&& !NeuralAIv1Muscles::HasNoManualTransportTags(pAirType))
+								{
+									continue;
+								}
+
+								uint16_t detachTaskId = V2TaskNone;
+								auto const* const pLease = FindUnitLeaseConst(*pState, pAir->UniqueID);
+
+								if (pLease && pLease->TaskId != V2TaskNone)
+								{
+									if (pLease->PrimitiveId == static_cast<uint8_t>(V2PrimitiveId::AirStrikeZone)
+										|| !IsRoutineDefendOrZoneHoldV2(pLease))
+									{
+										continue;
+									}
+
+									detachTaskId = pLease->TaskId;
+								}
+
+								bool u1 = false;
+								bool u2 = false;
+
+								if (!NeuralAIv1Muscles::CanUnitDemolishBridgeV2(pAir, nullptr, isLow, u1, u2))
+									continue;
+
+								BridgeAirCand cand {};
+								cand.Air = pAir;
+								cand.DetachTaskId = detachTaskId;
+								cand.Dist = ManhattanDist(pAir->GetMapCoords(), deckCell);
+								cand.Uid = pAir->UniqueID;
+								airCands.push_back(cand);
+							}
+
+							std::sort(airCands.begin(), airCands.end(), [](const BridgeAirCand& a, const BridgeAirCand& b)
+							{
+								const bool aLeased = a.DetachTaskId != V2TaskNone;
+								const bool bLeased = b.DetachTaskId != V2TaskNone;
+
+								if (aLeased != bLeased)
+									return !aLeased;
+
+								if (a.Dist != b.Dist)
+									return a.Dist < b.Dist;
+
+								return a.Uid < b.Uid;
+							});
+
+							const int airBudget = std::min(2 - airTargetingDeck, wanted - alreadyTargetingDeck);
+
+							for (int i = 0; i < airBudget && static_cast<size_t>(i) < airCands.size(); ++i)
+							{
+								auto const& cand = airCands[static_cast<size_t>(i)];
+
+								if (cand.DetachTaskId != V2TaskNone)
+									DetachUnitFromTask(pHouse, cand.Uid, cand.DetachTaskId);
+
+								NeuralAIv1Muscles::OrderAircraftAttack(cand.Air, pDeckCell);
+								NeuralAIv1Muscles::NoteBridgeDemolitionOrderedV2(pHouse, demoSpan);
+								++airTargetingDeck;
+								++alreadyTargetingDeck;
+							}
+						}
+
+						if (alreadyTargetingDeck < wanted)
+						{
+							const int fleetZone = isSeaLane ? NeuralAIv1Muscles::GetBridgeDemolitionFleetZoneV2(pHouse) : -1;
+							int deckGroundZone = MapClass::Instance.GetMovementZoneType(
+								deckCell, MovementZone::Normal, pDeckCell->ContainsBridge());
+
+							if (deckGroundZone <= 1 && pHut != nullptr)
+								deckGroundZone = BuildingGroundZoneV2(pHut);
+
+							if (deckGroundZone <= 1)
+							{
+								CellStruct resolvedDeck = deckCell;
+								deckGroundZone = ResolveGroundZoneNearV2(deckCell, resolvedDeck);
+							}
+
+							const int deckSubZone = MapClass::Instance.GetMovementZoneType(
+								deckCell, MovementZone::Subterrannean, false);
+
+							struct BridgeDemoCand
+							{
+								FootClass* Foot { nullptr };
+								uint16_t DetachTaskId { V2TaskNone };
+								int Dist { INT32_MAX };
+								DWORD Uid { 0u };
+							};
+
+							std::vector<BridgeDemoCand> demoCands;
+
+							for (auto const pFoot : FootClass::Array)
+							{
+								if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->InLimbo
+									|| pFoot->Health <= 0 || pFoot->WhatAmI() == AbstractType::Aircraft
+									|| pFoot->Transporter || pFoot->Deactivated || pFoot->IsUnderEMP()
+									|| pFoot->OnBridge || pFoot->Target != nullptr)
+								{
+									continue;
+								}
+
+								if (pFoot->CurrentMission != Mission::Guard && pFoot->CurrentMission != Mission::Area_Guard)
+									continue;
+
+								if (IsFootLeavingFactory(pFoot) || IsHarvesterUnit(pFoot) || IsDeployerVehicle(pFoot)
+									|| IsLoadedAssaultTransportV2(pHouse, pFoot)
+									|| NeuralAIv1Muscles::IsFootInLandTaxi(pHouse, pFoot->UniqueID)
+									|| NeuralAIv1Muscles::IsFootInTransportOp(pHouse, pFoot->UniqueID)
+									|| NeuralAIv1Muscles::IsFootOnRepairTrip(pHouse, pFoot->UniqueID))
+								{
+									continue;
+								}
+
+								auto const pType = pFoot->GetTechnoType();
+
+								if (!pType || pFoot->SlaveOwner != nullptr || pType->Slaved || pType->Insignificant)
+									continue;
+
+								const V2RoleId role = GetCachedRoleId(pType);
+
+								if (role == V2RoleId::TransportCarryall || role == V2RoleId::HarvesterMCV)
+									continue;
+
+								if (pType->Passengers > 0 && !pType->OpenTopped && !pType->Gunner
+									&& !NeuralAIv1Muscles::HasNoManualTransportTags(pType))
+								{
+									continue;
+								}
+
+								if (pFoot->WhatAmI() == AbstractType::Infantry)
+								{
+									auto const pInf = static_cast<const InfantryClass*>(pFoot);
+
+									if (!pInf->Type || pInf->Type->Engineer
+										|| (pInf->Type->Infiltrate && pInf->Type->Agent)
+										|| pInf->Type->VehicleThief || pInf->Type->Doggie)
+									{
+										continue;
+									}
+								}
+
+								uint16_t detachTaskId = V2TaskNone;
+								auto const* const pLease = FindUnitLeaseConst(*pState, pFoot->UniqueID);
+
+								if (pLease && pLease->TaskId != V2TaskNone)
+								{
+									if (!IsRoutineDefendOrZoneHoldV2(pLease))
+										continue;
+
+									detachTaskId = pLease->TaskId;
+								}
+
+								bool u1 = false;
+								bool u2 = false;
+
+								if (!NeuralAIv1Muscles::CanUnitDemolishBridgeV2(pFoot, nullptr, isLow, u1, u2)
+									|| u1 || u2)
+								{
+									continue;
+								}
+
+								const CellStruct fc = pFoot->GetMapCoords();
+								const int dist = ManhattanDist(fc, deckCell);
+								const bool isFlyer = IsFlyerFootV2(pFoot);
+								const bool isAmphib = IsAmphibiousLandAndWaterV2(pType);
+								const bool isPureNaval = pType->Naval && !isAmphib && !isFlyer;
+
+								if (isSeaLane)
+								{
+									if (isPureNaval)
+									{
+										const int shipWaterZone = MapClass::Instance.GetMovementZoneType(fc, MovementZone::Water, false);
+
+										if (fleetZone <= 1 || shipWaterZone != fleetZone)
+											continue;
+									}
+									else
+									{
+										if (dist > 24)
+											continue;
+
+										if (!isFlyer && !isAmphib && !IsSelfWaterCrosser(pType))
+										{
+											if (IsSubterraneanFootV2(pFoot))
+											{
+												const int uSub = MapClass::Instance.GetMovementZoneType(fc, MovementZone::Subterrannean, false);
+
+												if (uSub > 1 && deckSubZone > 1 && uSub != deckSubZone)
+													continue;
+											}
+											else
+											{
+												const int uZone = MapClass::Instance.GetMovementZoneType(fc, MovementZone::Normal, pFoot->OnBridge);
+
+												if (uZone > 1 && deckGroundZone > 1 && uZone != deckGroundZone)
+													continue;
+											}
+										}
+									}
+								}
+								else
+								{
+									if (dist > 24)
+										continue;
+
+									if (isPureNaval)
+									{
+										int maxRangeLeptons = 0;
+
+										for (int w = 0; w < 2; ++w)
+										{
+											auto const pWS = pFoot->GetWeapon(w);
+											const WeaponTypeClass* const pW = pWS ? pWS->WeaponType : nullptr;
+
+											if (pW && pW->Damage > 0 && !pW->NeverUse && !pW->Camera
+												&& (!pW->Projectile || pW->Projectile->AG)
+												&& pW->Range > maxRangeLeptons)
+											{
+												maxRangeLeptons = pW->Range;
+											}
+										}
+
+										if (maxRangeLeptons <= 0 || NeuralAIv1Muscles::IsOutOfNavalReach(pFoot, deckCell, maxRangeLeptons))
+											continue;
+									}
+									else if (!isFlyer && !isAmphib && !IsSelfWaterCrosser(pType))
+									{
+										if (IsSubterraneanFootV2(pFoot))
+										{
+											const int uSub = MapClass::Instance.GetMovementZoneType(fc, MovementZone::Subterrannean, false);
+
+											if (uSub > 1 && deckSubZone > 1 && uSub != deckSubZone)
+												continue;
+										}
+										else
+										{
+											const int uZone = MapClass::Instance.GetMovementZoneType(fc, MovementZone::Normal, pFoot->OnBridge);
+
+											if (uZone > 1 && deckGroundZone > 1 && uZone != deckGroundZone)
+												continue;
+										}
+									}
+								}
+
+								BridgeDemoCand cand {};
+								cand.Foot = pFoot;
+								cand.DetachTaskId = detachTaskId;
+								cand.Dist = dist;
+								cand.Uid = pFoot->UniqueID;
+								demoCands.push_back(cand);
+							}
+
+							std::sort(demoCands.begin(), demoCands.end(), [](const BridgeDemoCand& a, const BridgeDemoCand& b)
+							{
+								const bool aLeased = a.DetachTaskId != V2TaskNone;
+								const bool bLeased = b.DetachTaskId != V2TaskNone;
+
+								if (aLeased != bLeased)
+									return !aLeased;
+
+								if (a.Dist != b.Dist)
+									return a.Dist < b.Dist;
+
+								return a.Uid < b.Uid;
+							});
+
+							const int demoBudget = wanted - alreadyTargetingDeck;
+
+							for (int i = 0; i < demoBudget && static_cast<size_t>(i) < demoCands.size(); ++i)
+							{
+								auto const& cand = demoCands[static_cast<size_t>(i)];
+
+								if (cand.DetachTaskId != V2TaskNone)
+									DetachUnitFromTask(pHouse, cand.Uid, cand.DetachTaskId);
+
+								if (cand.Foot->MegaMission == Mission::AttackMove)
+									cand.Foot->ClearMegaMissionData();
+
+								V2SyncArchiveTarget(cand.Foot, deckCell);
+								NeuralAIv1Muscles::OrderFootAttack(cand.Foot, pDeckCell);
+								NeuralAIv1Muscles::NoteBridgeDemolitionOrderedV2(pHouse, demoSpan);
+								++alreadyTargetingDeck;
+							}
+						}
+					}
+				}
+			}
+		}
+
+		// Active Subterranean transport backline tunnel raids (100% fog-fair, deterministic):
+		// loads eligible subterranean APCs with C4 commandos, Engineers, or anti-structure strike teams
+		// and tunnels them under enemy frontlines to unload beside undefended rear structures.
+		if (now >= 1800 && (now + pHouse->ArrayIndex * 23) % 90 == 0
+			&& !IsUrgentOwnThreatNodeV2(graph, 0u))
+		{
+			struct SubTransEntry
+			{
+				UnitClass* Unit { nullptr };
+				uint16_t DetachTaskId { V2TaskNone };
+				DWORD Uid { 0u };
+			};
+
+			std::vector<SubTransEntry> subTransports;
+
+			for (auto const pUnit : UnitClass::Array)
+			{
+				if (!pUnit || pUnit->Owner != pHouse || !pUnit->IsAlive || pUnit->InLimbo
+					|| pUnit->Health <= 0 || pUnit->Transporter
+					|| pUnit->Deactivated || pUnit->IsUnderEMP()
+					|| HealthBelowPercent(pUnit, 40))
+				{
+					continue;
+				}
+
+				auto const pType = pUnit->Type;
+
+				if (!pType || pType->MovementZone != MovementZone::Subterrannean
+					|| pType->Passengers < 2 || pType->OpenTopped || pType->Gunner || pType->Naval
+					|| pType->Insignificant || pUnit->SlaveOwner != nullptr || pType->Slaved
+					|| IsDeployerVehicle(pUnit) || IsHarvesterUnit(pUnit)
+					|| NeuralAIv1Muscles::HasNoManualTransportTags(pType)
+					|| NeuralAIv1Muscles::IsFootInTransportOp(pHouse, pUnit->UniqueID)
+					|| NeuralAIv1Muscles::IsFootInLandTaxi(pHouse, pUnit->UniqueID)
+					|| NeuralAIv1Muscles::IsFootOnRepairTrip(pHouse, pUnit->UniqueID)
+					|| IsFootLeavingFactory(pUnit))
+				{
+					continue;
+				}
+
+				uint16_t transDetachTaskId = V2TaskNone;
+				auto const* const pLease = FindUnitLeaseConst(*pState, pUnit->UniqueID);
+
+				if (pLease && pLease->TaskId != V2TaskNone)
+				{
+					if (!IsRoutineDefendOrZoneHoldV2(pLease))
+						continue;
+
+					transDetachTaskId = pLease->TaskId;
+				}
+
+				SubTransEntry entry {};
+				entry.Unit = pUnit;
+				entry.DetachTaskId = transDetachTaskId;
+				entry.Uid = pUnit->UniqueID;
+				subTransports.push_back(entry);
+			}
+
+			if (!subTransports.empty())
+			{
+				std::sort(subTransports.begin(), subTransports.end(), [](const SubTransEntry& a, const SubTransEntry& b)
+				{
+					return a.Uid < b.Uid;
+				});
+
+				std::vector<CellStruct> knownEnemyDefCells;
+
+				for (auto const pDef : BuildingClass::Array)
+				{
+					if (!pDef || !pDef->IsAlive || pDef->InLimbo || !pDef->Type
+						|| pDef->Type->InvisibleInGame
+						|| !IsHostileHouse(pHouse, pDef->Owner)
+						|| !pDef->Type->IsBaseDefense
+						|| !IsEnemyBuildingKnownToV2(pHouse, pDef))
+					{
+						continue;
+					}
+
+					knownEnemyDefCells.push_back(pDef->GetMapCoords());
+				}
+
+				struct RearBldCand
+				{
+					BuildingClass* Bld { nullptr };
+					CellStruct Cell { CellStruct::Empty };
+					int32_t Score { INT32_MIN };
+					DWORD Uid { 0u };
+				};
+
+				std::vector<RearBldCand> rearBlds;
+
+				for (auto const pBld : BuildingClass::Array)
+				{
+					if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Owner)
+						continue;
+
+					if (!IsHostileHouse(pHouse, pBld->Owner)
+						|| NeuralAIv1Muscles::IsTacitTrucePartnerForV2(pHouse, pBld->Owner)
+						|| !IsEnemyBuildingKnownToV2(pHouse, pBld))
+					{
+						continue;
+					}
+
+					auto const pBldType = pBld->Type;
+
+					if (pBldType->Wall || pBldType->FirestormWall || pBldType->Gate
+						|| pBldType->LaserFence || pBldType->LaserFencePost || pBldType->InvisibleInGame
+						|| (pBldType->Insignificant && !pBldType->Capturable)
+						|| (pBldType->Immune && !pBldType->Capturable))
+					{
+						continue;
+					}
+
+					const CellStruct bc = pBld->GetMapCoords();
+					int nearEnemyDefs = 0;
+
+					for (const CellStruct& dc : knownEnemyDefCells)
+					{
+						if (ManhattanDist(dc, bc) <= 10)
+							++nearEnemyDefs;
+					}
+
+					const int nearEnemyCombat = CountKnownEnemyCombatNearCellV2(pHouse, bc, 10);
+					const int distHome = (homeAnchor != CellStruct::Empty) ? ManhattanDist(homeAnchor, bc) : 0;
+					const int32_t score = (pBldType->Immune && pBldType->Capturable ? 9000 : 0)
+						+ (pBldType->ConstructionYard ? 6000 : 0)
+						+ (pBldType->HasSuperWeapon() ? 5500 : 0)
+						+ ((pBldType->Refinery || pBldType->ResourceDestination) ? 4000 : 0)
+						+ (pBldType->Factory != AbstractType::None ? 3500 : 0)
+						+ (pBldType->TechLevel >= 6 ? 3000 : 0)
+						+ std::min<int32_t>(2500, distHome * 18)
+						- nearEnemyDefs * 2500
+						- nearEnemyCombat * 1500;
+
+					RearBldCand cand {};
+					cand.Bld = pBld;
+					cand.Cell = bc;
+					cand.Score = score;
+					cand.Uid = pBld->UniqueID;
+					rearBlds.push_back(cand);
+				}
+
+				if (!rearBlds.empty())
+				{
+					std::sort(rearBlds.begin(), rearBlds.end(), [](const RearBldCand& a, const RearBldCand& b)
+					{
+						if (a.Score != b.Score)
+							return a.Score > b.Score;
+
+						return a.Uid < b.Uid;
+					});
+
+					auto findSubDropCellNear = [](const UnitTypeClass* pTransType, CellStruct anchor, int transSubZone) noexcept -> CellStruct
+					{
+						if (!pTransType || anchor == CellStruct::Empty || transSubZone <= 1)
+							return CellStruct::Empty;
+
+						CellStruct bestCell = CellStruct::Empty;
+						int bestDist = INT32_MAX;
+
+						for (int r = 2; r <= 6; ++r)
+						{
+							for (int dy = -r; dy <= r; ++dy)
+							{
+								for (int dx = -r; dx <= r; ++dx)
+								{
+									if (std::abs(dx) != r && std::abs(dy) != r)
+										continue;
+
+									const CellStruct cand {
+										static_cast<short>(anchor.X + dx),
+										static_cast<short>(anchor.Y + dy)
+									};
+
+									if (!MapClass::Instance.IsWithinUsableArea(cand, true))
+										continue;
+
+									auto const pCell = MapClass::Instance.TryGetCellAt(cand);
+
+									if (!pCell || pCell->LandType == LandType::Water || pCell->LandType == LandType::Rock
+										|| pCell->SlopeIndex != 0 || pCell->GetBuilding() || pCell->ContainsBridge())
+									{
+										continue;
+									}
+
+									if (!pCell->IsClearToMove(SpeedType::Track, true, true, -1, MovementZone::Normal, -1, false)
+										|| !pCell->IsClearToMove(pTransType->SpeedType, true, true, -1, MovementZone::Subterrannean, -1, false))
+									{
+										continue;
+									}
+
+									if (MapClass::Instance.GetMovementZoneType(cand, MovementZone::Subterrannean, false) != transSubZone)
+										continue;
+
+									const int dist = ManhattanDist(cand, anchor);
+
+									if (dist < bestDist)
+									{
+										bestDist = dist;
+										bestCell = cand;
+									}
+								}
+							}
+
+							if (bestCell != CellStruct::Empty)
+								return bestCell;
+						}
+
+						return CellStruct::Empty;
+					};
+
+					std::vector<DWORD> claimedInfUids;
+
+					for (auto const& subEntry : subTransports)
+					{
+						UnitClass* const pTrans = subEntry.Unit;
+						const UnitTypeClass* const pTransType = pTrans->Type;
+						const CellStruct transCell = pTrans->GetMapCoords();
+						const int transSubZone = MapClass::Instance.GetMovementZoneType(
+							transCell, MovementZone::Subterrannean, false);
+
+						if (transSubZone <= 1)
+							continue;
+
+						BuildingClass* pBestRearBld = nullptr;
+						CellStruct dropCell = CellStruct::Empty;
+
+						for (auto const& cand : rearBlds)
+						{
+							const CellStruct foundDrop = findSubDropCellNear(pTransType, cand.Cell, transSubZone);
+
+							if (foundDrop != CellStruct::Empty)
+							{
+								pBestRearBld = cand.Bld;
+								dropCell = foundDrop;
+								break;
+							}
+						}
+
+						if (!pBestRearBld || dropCell == CellStruct::Empty)
+							continue;
+
+						int boardingTotal = 0;
+						int boardingNearby = 0;
+
+						for (auto const pInf : InfantryClass::Array)
+						{
+							if (!pInf || pInf->Owner != pHouse || !pInf->IsAlive || pInf->InLimbo)
+								continue;
+
+							const bool headingToTrans = pInf->Destination == pTrans
+								|| pInf->ArchiveTarget == pTrans
+								|| pInf->ContainsLink(pTrans)
+								|| ((pInf->CurrentMission == Mission::Enter || pInf->QueuedMission == Mission::Enter)
+									&& pInf->Target == pTrans);
+
+							if (headingToTrans)
+							{
+								++boardingTotal;
+
+								if (ManhattanDist(pInf->GetMapCoords(), transCell) <= 16)
+									++boardingNearby;
+							}
+						}
+
+						if (pTrans->Passengers.NumPassengers > 0)
+						{
+							const int distToDrop = ManhattanDist(transCell, dropCell);
+							auto const pCurCell = MapClass::Instance.TryGetCellAt(transCell);
+							const bool curLandOk = pCurCell && pCurCell->LandType != LandType::Water
+								&& pCurCell->LandType != LandType::Rock && pCurCell->SlopeIndex == 0
+								&& !pCurCell->GetBuilding() && !pCurCell->ContainsBridge();
+
+							if (distToDrop <= 5 && curLandOk && pTrans->GetHeight() >= -16)
+							{
+								if (pTrans->CurrentMission != Mission::Unload)
+								{
+									if (subEntry.DetachTaskId != V2TaskNone)
+										DetachUnitFromTask(pHouse, pTrans->UniqueID, subEntry.DetachTaskId);
+
+									pTrans->ClearMegaMissionData();
+									pTrans->QueueMission(Mission::Unload, true);
+								}
+							}
+							else
+							{
+								const int maxRaidPass = std::min(5, static_cast<int>(pTransType->Passengers));
+
+								if (pTrans->Passengers.NumPassengers < maxRaidPass
+									&& boardingNearby > 0 && distToDrop > 10)
+								{
+									continue;
+								}
+
+								const bool isIdle = pTrans->CurrentMission == Mission::Guard
+									|| pTrans->CurrentMission == Mission::Area_Guard;
+								const bool destNearDrop = pTrans->Destination != nullptr
+									&& ManhattanDist(CellClass::Coord2Cell(pTrans->Destination->GetCoords()), dropCell) <= 5;
+
+								if (isIdle || !destNearDrop)
+								{
+									if (CellClass* const pDropCell = MapClass::Instance.TryGetCellAt(dropCell))
+									{
+										if (subEntry.DetachTaskId != V2TaskNone)
+											DetachUnitFromTask(pHouse, pTrans->UniqueID, subEntry.DetachTaskId);
+
+										pTrans->ClearMegaMissionData();
+										pTrans->SetDestination(pDropCell, true);
+										pTrans->QueueMission(Mission::Move, true);
+										V2SyncArchiveTarget(pTrans, dropCell);
+									}
+								}
+							}
+
+							continue;
+						}
+
+						if ((pTrans->CurrentMission != Mission::Guard && pTrans->CurrentMission != Mission::Area_Guard)
+							|| pTrans->GetHeight() < -16 || pTrans->OnBridge)
+						{
+							continue;
+						}
+
+						if (boardingTotal >= 1)
+							continue;
+
+						// Return an empty transport that already unloaded in the enemy backline back home to reload.
+						if (ManhattanDist(transCell, dropCell) <= 14
+							&& homeAnchor != CellStruct::Empty
+							&& ManhattanDist(transCell, homeAnchor) > 18)
+						{
+							CellStruct returnCell = findSubDropCellNear(pTransType, homeAnchor, transSubZone);
+
+							if (returnCell == CellStruct::Empty)
+								returnCell = homeAnchor;
+
+							if (CellClass* const pReturnCell = MapClass::Instance.TryGetCellAt(returnCell))
+							{
+								if (subEntry.DetachTaskId != V2TaskNone)
+									DetachUnitFromTask(pHouse, pTrans->UniqueID, subEntry.DetachTaskId);
+
+								pTrans->ClearMegaMissionData();
+								pTrans->SetDestination(pReturnCell, true);
+								pTrans->QueueMission(Mission::Move, true);
+								V2SyncArchiveTarget(pTrans, returnCell);
+							}
+
+							continue;
+						}
+
+						const int transGroundZone = MapClass::Instance.GetMovementZoneType(
+							transCell, MovementZone::Normal, pTrans->OnBridge);
+						const int transSizeLimit = static_cast<int>(pTransType->SizeLimit);
+						const bool targetCapturable = pBestRearBld->Type->Capturable;
+
+						struct SubRaidInfCand
+						{
+							InfantryClass* Inf { nullptr };
+							uint16_t DetachTaskId { V2TaskNone };
+							int Tier { 3 };
+							int Cost { 0 };
+							int Dist { INT32_MAX };
+							int PassSize { 1 };
+							DWORD Uid { 0u };
+						};
+
+						std::vector<SubRaidInfCand> infCands;
+
+						for (auto const pInf : InfantryClass::Array)
+						{
+							if (!pInf || pInf->Owner != pHouse || !pInf->IsAlive || pInf->InLimbo
+								|| pInf->Health <= 0 || pInf->Transporter
+								|| pInf->Deactivated || pInf->IsUnderEMP() || pInf->Target != nullptr)
+							{
+								continue;
+							}
+
+							if (pInf->CurrentMission != Mission::Guard && pInf->CurrentMission != Mission::Area_Guard)
+								continue;
+
+							auto const pInfType = pInf->Type;
+
+							if (!pInfType || pInfType->Insignificant || pInf->SlaveOwner != nullptr || pInfType->Slaved)
+								continue;
+
+							if ((!pInfType->Engineer && pInfType->Infiltrate) || pInfType->Doggie || pInfType->VehicleThief)
+								continue;
+
+							if (IsFootLeavingFactory(pInf) || IsEngineerEnteringOrCapturingV2(pInf)
+								|| NeuralAIv1Muscles::IsFootInTransportOp(pHouse, pInf->UniqueID)
+								|| NeuralAIv1Muscles::IsFootInLandTaxi(pHouse, pInf->UniqueID)
+								|| NeuralAIv1Muscles::IsFootOnRepairTrip(pHouse, pInf->UniqueID))
+							{
+								continue;
+							}
+
+							if (std::find(claimedInfUids.begin(), claimedInfUids.end(), pInf->UniqueID) != claimedInfUids.end())
+								continue;
+
+							const int passSize = std::max(1, static_cast<int>(pInfType->TechnoTypeClass::Size));
+
+							if (passSize > transSizeLimit)
+								continue;
+
+							const CellStruct ic = pInf->GetMapCoords();
+							const int dist = ManhattanDist(transCell, ic);
+
+							if (dist > 36 || ManhattanDist(ic, dropCell) <= 14)
+								continue;
+
+							const int infZone = MapClass::Instance.GetMovementZoneType(ic, MovementZone::Normal, pInf->OnBridge);
+
+							if (transGroundZone > 1 && infZone > 1 && infZone != transGroundZone)
+								continue;
+
+							uint16_t infDetachTaskId = V2TaskNone;
+							auto const* const pInfLease = FindUnitLeaseConst(*pState, pInf->UniqueID);
+
+							if (pInfLease && pInfLease->TaskId != V2TaskNone)
+							{
+								if (!IsRoutineDefendOrZoneHoldV2(pInfLease))
+									continue;
+
+								infDetachTaskId = pInfLease->TaskId;
+							}
+
+							const bool isC4 = pInfType->C4 || pInf->HasAbility(Ability::C4);
+							const bool isEng = pInfType->Engineer;
+							int raidTier = -1;
+
+							if (isC4 && !isEng)
+							{
+								raidTier = 0;
+							}
+							else if (isEng)
+							{
+								if (!targetCapturable)
+									continue;
+
+								raidTier = 1;
+							}
+							else
+							{
+								int bldRangeLeptons = 0;
+
+								if (CanFootDamageBuildingV2(pInf, pBestRearBld, bldRangeLeptons))
+								{
+									raidTier = 2;
+								}
+								else
+								{
+									bool hasGroundWeapon = false;
+
+									for (int w = 0; w < 2; ++w)
+									{
+										auto const pWS = pInf->GetWeapon(w);
+										const WeaponTypeClass* const pW = pWS ? pWS->WeaponType : nullptr;
+
+										if (pW && pW->Damage > 0 && !pW->NeverUse && !pW->Camera
+											&& (!pW->Projectile || pW->Projectile->AG))
+										{
+											hasGroundWeapon = true;
+											break;
+										}
+									}
+
+									if (!hasGroundWeapon)
+										continue;
+
+									raidTier = 3;
+								}
+							}
+
+							SubRaidInfCand cand {};
+							cand.Inf = pInf;
+							cand.DetachTaskId = infDetachTaskId;
+							cand.Tier = raidTier;
+							cand.Cost = pInfType->Cost;
+							cand.Dist = dist;
+							cand.PassSize = passSize;
+							cand.Uid = pInf->UniqueID;
+							infCands.push_back(cand);
+						}
+
+						if (infCands.empty())
+							continue;
+
+						std::sort(infCands.begin(), infCands.end(), [](const SubRaidInfCand& a, const SubRaidInfCand& b)
+						{
+							if (a.Tier != b.Tier)
+								return a.Tier < b.Tier;
+
+							if (a.Tier >= 2 && a.Cost != b.Cost)
+								return a.Cost > b.Cost;
+
+							if (a.Tier < 2 && a.Dist != b.Dist)
+								return a.Dist < b.Dist;
+
+							return a.Uid < b.Uid;
+						});
+
+						auto const pTransExt = TechnoTypeExt::TryFetch(const_cast<UnitTypeClass*>(pTransType));
+						const bool bySize = !pTransExt || pTransExt->Passengers_BySize.Get();
+						const int maxCap = static_cast<int>(pTransType->Passengers);
+						const int maxCount = std::min(5, maxCap);
+						int usedCap = 0;
+						int selectedEngineers = 0;
+						int vipCount = 0;
+						int combatCount = 0;
+						std::vector<SubRaidInfCand> selected;
+
+						for (auto const& cand : infCands)
+						{
+							if (static_cast<int>(selected.size()) >= maxCount)
+								break;
+
+							if (cand.Tier == 1 && selectedEngineers >= 2)
+								continue;
+
+							const int seatCost = bySize ? cand.PassSize : 1;
+
+							if (usedCap + seatCost > maxCap)
+								continue;
+
+							usedCap += seatCost;
+
+							if (cand.Tier == 1)
+								++selectedEngineers;
+
+							if (cand.Tier <= 1)
+								++vipCount;
+							else
+								++combatCount;
+
+							selected.push_back(cand);
+						}
+
+						if (vipCount >= 1 || combatCount >= 2)
+						{
+							if (subEntry.DetachTaskId != V2TaskNone)
+								DetachUnitFromTask(pHouse, pTrans->UniqueID, subEntry.DetachTaskId);
+
+							for (auto const& cand : selected)
+							{
+								if (cand.DetachTaskId != V2TaskNone)
+									DetachUnitFromTask(pHouse, cand.Uid, cand.DetachTaskId);
+
+								if (NeuralAIv1Muscles::OrderFootToEnter(cand.Inf, pTrans))
+									claimedInfUids.push_back(cand.Uid);
+							}
+						}
 					}
 				}
 			}

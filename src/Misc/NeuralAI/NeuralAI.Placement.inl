@@ -7826,6 +7826,94 @@ namespace NeuralAIv1Muscles
 		return false;
 	}
 
+	bool QueryBridgeDemolitionTargetV2(HouseClass* pHouse, CellStruct& outDeckCell, BuildingClass*& outHut,
+		bool& outIsLowBridge, bool& outIsSeaLane, bool& outIsAmbushOrMoat, int& outSpan) noexcept
+	{
+		outDeckCell = CellStruct::Empty;
+		outHut = nullptr;
+		outIsLowBridge = false;
+		outIsSeaLane = false;
+		outIsAmbushOrMoat = false;
+		outSpan = -1;
+
+		if (!pHouse || !::AreBridgesDestroyable())
+			return false;
+
+		const auto demo = ::PickBridgeToDestroy(pHouse);
+
+		if (demo.Span < 0 || demo.Span >= static_cast<int>(::BridgeSpans.size()) || demo.Cell == CellStruct::Empty)
+			return false;
+
+		auto const& span = ::BridgeSpans[static_cast<size_t>(demo.Span)];
+		const CellStruct home = ::GetHouseHomeCell(pHouse);
+		const int homeZone = (home != CellStruct::Empty)
+			? MapClass::Instance.GetMovementZoneType(home, MovementZone::Normal, false)
+			: -1;
+
+		outDeckCell = demo.Cell;
+		outHut = ::GetBridgeHut(span, homeZone);
+
+		if (!outHut)
+			outHut = ::GetBridgeHut(span);
+
+		outIsLowBridge = span.Low;
+		outIsSeaLane = (demo.FleetZone > 1);
+		outIsAmbushOrMoat = !outIsSeaLane;
+		outSpan = demo.Span;
+		return true;
+	}
+
+	bool CanUnitDemolishBridgeV2(TechnoClass* pUnit, BuildingClass* pHut, bool isLowBridge,
+		bool& outUseHutC4, bool& outUseFakeEngHut) noexcept
+	{
+		outUseHutC4 = false;
+		outUseFakeEngHut = false;
+
+		if (!pUnit || !pUnit->IsAlive || pUnit->InLimbo)
+			return false;
+
+		if (pHut && pHut->IsAlive && !pHut->InLimbo && ::CanWorkBridgeFromHut(pUnit, pHut))
+		{
+			outUseFakeEngHut = true;
+			return true;
+		}
+
+		if (pHut && pHut->IsAlive && !pHut->InLimbo && pHut->Type && pHut->Type->CanC4
+			&& pUnit->WhatAmI() == AbstractType::Infantry)
+		{
+			auto const pInf = static_cast<InfantryClass*>(pUnit);
+
+			if (pInf->Type && (pInf->Type->C4 || pInf->HasAbility(Ability::C4)))
+			{
+				outUseHutC4 = true;
+				return true;
+			}
+		}
+
+		return ::BridgeDemolitionDamage(pUnit, isLowBridge) > 0;
+	}
+
+	int GetBridgeDemolitionFleetZoneV2(HouseClass* pHouse) noexcept
+	{
+		if (!pHouse || !::AreBridgesDestroyable())
+			return -1;
+
+		const auto demo = ::PickBridgeToDestroy(pHouse);
+
+		if (demo.Span < 0 || demo.Cell == CellStruct::Empty)
+			return -1;
+
+		return demo.FleetZone;
+	}
+
+	void NoteBridgeDemolitionOrderedV2(HouseClass* pHouse, int spanIndex) noexcept
+	{
+		if (!pHouse || spanIndex < 0 || spanIndex >= static_cast<int>(::BridgeSpans.size()))
+			return;
+
+		::NoteBridgeAction(pHouse, spanIndex, ::NeuralBridgeAction::Destroy);
+	}
+
 	void ExpandDestroyableLowBridgeZonesForV2(HouseClass* pHouse,
 		std::vector<int>& inOutEnemyNavalZones, std::vector<std::pair<int, int>>& inOutMinBldDistByZone) noexcept
 	{

@@ -149,6 +149,12 @@ namespace NeuralAIv1Muscles
 	void NoteBridgeRepairWorker(HouseClass* pHouse, int spanIndex, TechnoClass* pWorker, bool dispatched) noexcept;
 	CellStruct PickBridgeDemolitionCell(HouseClass* pHouse, CellStruct nearCell, int maxDistCells) noexcept;
 	bool PickBridgeDemolitionForUnitV2(HouseClass* pHouse, TechnoClass* pUnit, CellStruct& outCell, bool& outIsSeaLane) noexcept;
+	bool QueryBridgeDemolitionTargetV2(HouseClass* pHouse, CellStruct& outDeckCell, BuildingClass*& outHut,
+		bool& outIsLowBridge, bool& outIsSeaLane, bool& outIsAmbushOrMoat, int& outSpan) noexcept;
+	bool CanUnitDemolishBridgeV2(TechnoClass* pUnit, BuildingClass* pHut, bool isLowBridge,
+		bool& outUseHutC4, bool& outUseFakeEngHut) noexcept;
+	int GetBridgeDemolitionFleetZoneV2(HouseClass* pHouse) noexcept;
+	void NoteBridgeDemolitionOrderedV2(HouseClass* pHouse, int spanIndex) noexcept;
 	void ExpandDestroyableLowBridgeZonesForV2(HouseClass* pHouse,
 		std::vector<int>& inOutEnemyNavalZones, std::vector<std::pair<int, int>>& inOutMinBldDistByZone) noexcept;
 	CellStruct ScoutStandoffCell(HouseClass* pHouse, CellStruct target, CellStruct home) noexcept;
