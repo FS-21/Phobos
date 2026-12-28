@@ -22376,25 +22376,61 @@ v2AfterWavesAndTransports:
 			}
 			else if (pOwnBld->Type->ClickRepairable)
 			{
-				// A garrison we hold is a free bunker (user): repaired below 75% whenever 600 credits are
-				// there, not left to the slot 59 gate (at red health the engine evicts the soldiers).
+				// A garrison we hold is a free bunker: repaired before red health evicts its soldiers.
 				const bool heldGarrison = pOwnBld->Type->CanBeOccupied && pOwnBld->Occupants.Count > 0;
+				const int pauseCredits = pOwnBld->Type->ConstructionYard ? 100 : (useV2 ? 200 : 450);
 
-				if (heldGarrison && hpPct < 0.75 && currentCredits > 600 && !pOwnBld->IsBeingRepaired)
+				if (useV2)
 				{
-					pOwnBld->SetRepairState(1);
+					// Deterministic priority wrench repair thresholds for v2 (no SlotGateHeld jitter).
+					const bool highPriorityBld = pOwnBld->Type->ConstructionYard
+						|| pOwnBld->Type->Refinery
+						|| pOwnBld->Type->ResourceDestination
+						|| pOwnBld->Type->Factory != AbstractType::None
+						|| pOwnBld->Type->SuperWeapon != -1
+						|| pOwnBld->Type->IsBaseDefense
+						|| pOwnBld->Type->TechLevel >= 6
+						|| pOwnBld->Type->ProduceCashAmount > 0;
+
+					if (heldGarrison && hpPct < 0.78 && currentCredits >= 300 && !pOwnBld->IsBeingRepaired)
+					{
+						pOwnBld->SetRepairState(1);
+					}
+					else if (highPriorityBld && hpPct < 0.95 && hpPct >= sellDodgeThresh
+						&& currentCredits >= 300 && !pOwnBld->IsBeingRepaired)
+					{
+						pOwnBld->SetRepairState(1);
+					}
+					else if (!heldGarrison && !highPriorityBld && hpPct < 0.92 && hpPct >= sellDodgeThresh
+						&& currentCredits >= 500 && !pOwnBld->IsBeingRepaired)
+					{
+						pOwnBld->SetRepairState(1);
+					}
+					else if (pOwnBld->IsBeingRepaired && currentCredits < pauseCredits)
+					{
+						pOwnBld->SetRepairState(0);
+					}
 				}
-				// Slot 59 (Smart Wrench Building Repair): Activate engine wrench repair
-				// on damaged key structures when credits are healthy, and pause repair
-				// if credits drop critically low!
-				else if (hpPct < 0.82 && hpPct >= sellDodgeThresh && SlotGateHeld(scores[59], 80, 59, pOwnBld->UniqueID) && currentCredits > 1200
-					&& !pOwnBld->IsBeingRepaired)
+				else
 				{
-					pOwnBld->SetRepairState(1);
-				}
-				else if (pOwnBld->IsBeingRepaired && currentCredits < 450)
-				{
-					pOwnBld->SetRepairState(0);
+					// A garrison we hold is a free bunker (user): repaired below 75% whenever 600 credits are
+					// there, not left to the slot 59 gate (at red health the engine evicts the soldiers).
+					if (heldGarrison && hpPct < 0.75 && currentCredits > 600 && !pOwnBld->IsBeingRepaired)
+					{
+						pOwnBld->SetRepairState(1);
+					}
+					// Slot 59 (Smart Wrench Building Repair): Activate engine wrench repair
+					// on damaged key structures when credits are healthy, and pause repair
+					// if credits drop critically low!
+					else if (hpPct < 0.82 && hpPct >= sellDodgeThresh && SlotGateHeld(scores[59], 80, 59, pOwnBld->UniqueID) && currentCredits > 1200
+						&& !pOwnBld->IsBeingRepaired)
+					{
+						pOwnBld->SetRepairState(1);
+					}
+					else if (pOwnBld->IsBeingRepaired && currentCredits < pauseCredits)
+					{
+						pOwnBld->SetRepairState(0);
+					}
 				}
 			}
 		}
