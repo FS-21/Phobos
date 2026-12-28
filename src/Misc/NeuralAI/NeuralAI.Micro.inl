@@ -22129,6 +22129,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				// A garrison we hold is a free bunker (user): repaired below 75% whenever 600 credits are
 				// there, not left to the slot 59 gate (at red health the engine evicts the soldiers).
 				const bool heldGarrison = pOwnBld->Type->CanBeOccupied && pOwnBld->Occupants.Count > 0;
+				const int repairPauseCredits = pOwnBld->Type->ConstructionYard ? 100 : 450;
 
 				if (heldGarrison && hpPct < 0.75 && currentCredits > 600 && !pOwnBld->IsBeingRepaired)
 				{
@@ -22136,13 +22137,13 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				}
 				// Slot 59 (Smart Wrench Building Repair): Activate engine wrench repair
 				// on damaged key structures when credits are healthy, and pause repair
-				// if credits drop critically low!
+				// if credits drop critically low (keep Construction Yard repair active down to 100 credits).
 				else if (hpPct < 0.82 && hpPct >= sellDodgeThresh && SlotGateHeld(scores[59], 80, 59, pOwnBld->UniqueID) && currentCredits > 1200
 					&& !pOwnBld->IsBeingRepaired)
 				{
 					pOwnBld->SetRepairState(1);
 				}
-				else if (pOwnBld->IsBeingRepaired && currentCredits < 450)
+				else if (pOwnBld->IsBeingRepaired && currentCredits < repairPauseCredits)
 				{
 					pOwnBld->SetRepairState(0);
 				}
