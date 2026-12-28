@@ -126,7 +126,9 @@ namespace NeuralAIv2
 		uint16_t NumScenarioOverrides;
 		uint16_t Reserved0;
 		uint32_t HeaderCrc32;
-		uint8_t ReservedPad[2856];
+		int32_t ScenarioCreditsA;
+		int32_t ScenarioCreditsB;
+		uint8_t ReservedPad[2848];
 	};
 
 	// Header for RAM-only PHV2BRN model handoff (Local\PhobosAIv2_Brain_<slot>)
@@ -508,6 +510,8 @@ namespace NeuralAIv2
 	static_assert(offsetof(V2ControlShm, V1FrozenDir) == 204);
 	static_assert(offsetof(V2ControlShm, ScenarioOverrides) == 464);
 	static_assert(offsetof(V2ControlShm, HeaderCrc32) == 1236);
+	static_assert(offsetof(V2ControlShm, ScenarioCreditsA) == 1240);
+	static_assert(offsetof(V2ControlShm, ScenarioCreditsB) == 1244);
 
 	static_assert(sizeof(V2BrainShmHeader) == 256);
 	static_assert(offsetof(V2BrainShmHeader, WriteSeq) == 20);
