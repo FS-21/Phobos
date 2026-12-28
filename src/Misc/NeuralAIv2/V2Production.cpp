@@ -1076,6 +1076,7 @@ namespace NeuralAIv2
 			int CrossingAirDanger { 0 };
 			int OwnedHarvesters { 0 };
 			int MaxHarvs { 2 };
+			int WantedWaveFerries { 0 };
 			bool MapNeedsWaterTransport { false };
 			bool HasActiveWaterCrossingNeed { false };
 			bool HasBuildableHeavyFerry { false };
@@ -1083,6 +1084,7 @@ namespace NeuralAIv2
 			bool HasBuildableSurfaceOrSubForReq { false };
 			bool NeedFirstShipyard { false };
 			bool ProtectBeachheadShipyard { false };
+			bool ProtectBankWarFactory { false };
 			bool CounterFleetPriority { false };
 		};
 
@@ -1120,7 +1122,7 @@ namespace NeuralAIv2
 
 			const int totalWaterAir = ctx.OwnedWaterSurfaceTrans + ctx.OwnedAirTransports;
 
-			if (totalWaterAir >= 8)
+			if (totalWaterAir >= 12)
 				return false;
 
 			const int candDangerPenalty = NeuralAIv1Muscles::GetOpCrossingDangerPenaltyForV2(pHouse, pCandType);
@@ -1163,7 +1165,9 @@ namespace NeuralAIv2
 			}
 
 			const bool isCandNeeded = IsCandInTypeListV2(ctx.CrossingNeedTypes, pCandType);
-			const bool hasWaveDemand = ctx.WaitingWaterTotalSize > 0 || isCandNeeded;
+			const bool hasWaveDemand = ctx.WaitingWaterTotalSize > 0
+				|| isCandNeeded
+				|| (ctx.WantedWaveFerries > totalWaterAir && ctx.IdleWaterAirTransTotal == 0);
 			const int modalityOwned = isAirCand ? ctx.OwnedAirTransports : ctx.OwnedWaterSurfaceTrans;
 			const bool needFirstHeavy = ctx.MapNeedsWaterTransport && ctx.OwnedHeavyFerrySeats == 0 && candLimit >= 3;
 
@@ -1178,7 +1182,7 @@ namespace NeuralAIv2
 				return modalityOwned < standbyCap || needFirstHeavy;
 			}
 
-			const int activeModalityCap = isAirCand ? 4 : 6;
+			const int activeModalityCap = isAirCand ? 6 : 10;
 
 			if (modalityOwned >= activeModalityCap)
 				return false;
@@ -1244,6 +1248,9 @@ namespace NeuralAIv2
 				{
 					return true;
 				}
+
+				if (pFerryCtx->ProtectBankWarFactory && FactoryCapCategoryV2(pBld) == 1)
+					return true;
 
 				return false;
 			}
@@ -1327,6 +1334,64 @@ namespace NeuralAIv2
 				{
 					bestCost = e.Cost;
 					bestIdx = e.EngineTypeIdx;
+				}
+			}
+
+			return bestIdx;
+		}
+
+		// Best affordable legal wave transport in a queue (preferring SizeLimit >= reqSizeLimit, then cheapest).
+		int16_t PickWaveFerryCandidateV2(const std::vector<V2CandEntry>& legal, int reqSizeLimit,
+			int money, bool allowSurface) noexcept
+		{
+			int16_t bestIdx = -1;
+			bool bestMeetsSize = false;
+			int bestCost = INT32_MAX;
+
+			for (auto const& e : legal)
+			{
+				if (!e.Type || e.EngineTypeIdx < 0 || e.Cost > money)
+					continue;
+
+				bool isWaveFerry = false;
+				bool isAirOrSub = false;
+
+				if (e.Type->WhatAmI() == AbstractType::UnitType)
+				{
+					auto const* const pUnit = static_cast<const UnitTypeClass*>(e.Type);
+
+					if (!IsUnitCarryallV2(pUnit)
+						&& IsTransportUnitV2(pUnit)
+						&& NeuralAIv1Muscles::IsWaterOrAirPassengerTransportTypeForV2(pUnit))
+					{
+						isWaveFerry = true;
+						isAirOrSub = IsFlyingWaveTransportV2(pUnit) || IsSubterraneanTransportUnitV2(pUnit);
+					}
+				}
+				else if (e.Type->WhatAmI() == AbstractType::AircraftType)
+				{
+					auto const* const pAir = static_cast<const AircraftTypeClass*>(e.Type);
+
+					if (IsAirTransportV2(pAir) && !IsCarryallAircraftV2(pAir))
+					{
+						isWaveFerry = true;
+						isAirOrSub = true;
+					}
+				}
+
+				if (!isWaveFerry || (!allowSurface && !isAirOrSub))
+					continue;
+
+				const bool meetsSize = GetFerrySizeLimitBucketV2(e.Type) >= reqSizeLimit;
+
+				if (bestIdx < 0
+					|| (meetsSize && !bestMeetsSize)
+					|| (meetsSize == bestMeetsSize
+						&& (e.Cost < bestCost || (e.Cost == bestCost && e.EngineTypeIdx < bestIdx))))
+				{
+					bestIdx = e.EngineTypeIdx;
+					bestMeetsSize = meetsSize;
+					bestCost = e.Cost;
 				}
 			}
 
@@ -2342,7 +2407,9 @@ namespace NeuralAIv2
 			AddUniqueZoneV2(ownShipyardWaterZones, sz);
 			const bool yardOnUsefulWater = NeuralAIv1Muscles::IsUsefulWaterCellForV2(pOwnB->GetMapCoords());
 			const bool hitsNavy = IsZoneInListV2(enemyNavalWaterZones, sz)
-				|| (enemyNavalWaterZones.empty() && knownEnemyNavalVal > 0 && yardOnUsefulWater);
+				|| (enemyNavalWaterZones.empty()
+					&& (knownEnemyNavalVal > 0 || crossingSurfaceDanger >= 200)
+					&& yardOnUsefulWater);
 			const int minDist = lookupMinDistForWaterZone(sz);
 			const bool hitsShore = minDist <= maxHouseShipLandRange + 1;
 			const bool unscoutedUseful = (knownHostileBuildings == 0) && yardOnUsefulWater;
@@ -2836,13 +2903,16 @@ namespace NeuralAIv2
 		ferryCtx.MaxHarvs = std::clamp(effectiveRefineries * 2, 2, 32);
 		ferryCtx.MapNeedsWaterTransport = mapNeedsWaterTransport;
 		ferryCtx.HasActiveWaterCrossingNeed = hasActiveWaterCrossingNeed;
+		const bool seaBlockadedOrContested = (knownEnemyNavalVal > ownNavalPower)
+			|| (crossingSurfaceDanger >= 200 && ownedNavalCombatShips < 8);
 		ferryCtx.NeedFirstShipyard = pHouse->NumShipyards == 0 && (mapNeedsWaterTransport || hasActiveWaterCrossingNeed);
 		ferryCtx.ProtectBeachheadShipyard = ferryCtx.NeedFirstShipyard
-			|| ((mapNeedsWaterTransport || hasActiveWaterCrossingNeed || knownEnemyNavalVal > ownNavalPower)
+			|| ((mapNeedsWaterTransport || hasActiveWaterCrossingNeed || seaBlockadedOrContested)
 				&& pHouse->NumShipyards < 4 && effectiveRefineries >= 3 && money >= 2500);
-		ferryCtx.CounterFleetPriority = knownEnemyNavalVal > ownNavalPower;
+		ferryCtx.CounterFleetPriority = seaBlockadedOrContested;
 
-		const bool contestWaterOrBeachhead = mapNeedsWaterTransport || hasActiveWaterCrossingNeed || knownEnemyNavalVal > 0;
+		const bool contestWaterOrBeachhead = mapNeedsWaterTransport || hasActiveWaterCrossingNeed
+			|| knownEnemyNavalVal > 0 || seaBlockadedOrContested;
 		const bool strandedWithoutCrossing = graphNodes > 1u
 			&& !anyGroundReachFront
 			&& (mapNeedsWaterTransport || hasActiveWaterCrossingNeed)
@@ -3452,6 +3522,7 @@ namespace NeuralAIv2
 		uint8_t poolCursor = 0u;
 		int blackoutPowerReserve = 0;
 		int minWarFactoryCost = INT32_MAX;
+		int minExpandRefCost = INT32_MAX;
 
 		// Q0: Buildings
 		if (pHouse->ConYards.Count > 0)
@@ -3522,6 +3593,40 @@ namespace NeuralAIv2
 			else
 			{
 				const bool hasBuildableWater = NeuralAIv1Muscles::HasBuildableWaterNearBase(pHouse);
+				const bool bankScaleAllowed = !campaignRestricted && !outPool.InBlackout && !remnantFocusEcoAndProd;
+				const int wantedBankWfs = bankScaleAllowed
+					? std::min(facCatCaps[1],
+						(money >= 30000) ? 6 : ((money >= 12000) ? 4 : ((money >= 6000 && effectiveRefineries >= 4) ? 2 : 0)))
+					: 0;
+				const bool needBankWarFactory = wantedBankWfs > 0 && pHouse->NumWarFactories < wantedBankWfs
+					&& pHouse->NumConYards > 0;
+				const bool activeNavalContest = contestWaterOrBeachhead
+					&& (seaBlockadedOrContested || mapNeedsWaterTransport || hasActiveWaterCrossingNeed);
+				int rawWantedBankYards = activeNavalContest
+					? ((money >= 30000) ? 6 : ((money >= 12000) ? 4 : ((money >= 6000) ? 2 : 0)))
+					: 0;
+
+				if (seaBlockadedOrContested && mapNeedsWaterTransport && money >= 6000 && rawWantedBankYards < 3)
+					rawWantedBankYards = 3;
+
+				const int wantedBankYards = bankScaleAllowed ? std::min(facCatCaps[2], rawWantedBankYards) : 0;
+				const bool needBankShipyard = wantedBankYards > 0 && pHouse->NumShipyards < wantedBankYards
+					&& hasBuildableWater && pHouse->NumConYards > 0;
+				const bool factoryBankBottleneck = bankScaleAllowed && (money >= 10000) && (effectiveRefineries >= 6)
+					&& (needBankWarFactory || needBankShipyard);
+				const bool needBlockadeBeachheadYards = bankScaleAllowed
+					&& seaBlockadedOrContested
+					&& mapNeedsWaterTransport
+					&& pHouse->NumShipyards < std::min(3, facCatCaps[2])
+					&& hasBuildableWater
+					&& pHouse->NumConYards > 0
+					&& money >= 5000;
+				const bool suppressRedundantGroundDefsQ0 = factoryBankBottleneck || needBlockadeBeachheadYards;
+
+				if (needBankShipyard || needBlockadeBeachheadYards)
+					ferryCtx.ProtectBeachheadShipyard = true;
+
+				ferryCtx.ProtectBankWarFactory = needBankWarFactory;
 				bool hasLegalWarFactory = false;
 
 				if (pHouse->NumWarFactories == 0)
@@ -3681,10 +3786,10 @@ namespace NeuralAIv2
 									2 + effectiveRefineries / 2 + extraOutposts * 2
 										+ (money >= 6000 ? 3 : 0)
 										+ (money >= 18000 ? 4 : 0)
-										+ (knownEnemyNavalVal > ownNavalPower ? 3 : 0),
+										+ (seaBlockadedOrContested ? 3 : 0),
 									3, 10);
 
-								if (diffIdx == 0 && (money >= 6000 || knownEnemyNavalVal > ownNavalPower))
+								if (diffIdx == 0 && (money >= 6000 || seaBlockadedOrContested))
 									effCatCap = std::max(effCatCap, std::min(10, ecoIslandYards));
 							}
 
@@ -3727,6 +3832,9 @@ namespace NeuralAIv2
 					// or whenever uncolonized expansion zones exist with healthy cash so V2 never deadlocks at 2 refineries.
 					if (!outPool.InBlackout && isPurePowerPlant && !isInProg)
 					{
+						if (factoryBankBottleneck && netPower >= 250)
+							continue;
+
 						const bool baseCrawlActive = (CountActiveBuildDirectives(pHouse) > 0
 								|| (uncolonizedExpandNodes > 0 && money >= 4000))
 							&& effectiveRefineries >= 2 && pHouse->NumWarFactories >= 1;
@@ -3821,6 +3929,9 @@ namespace NeuralAIv2
 					// Refinery Spam Shield: require army production before 2nd refinery, War Factory before 3rd, and enforce hard cap
 					if (!isInProg && isRefineryBld)
 					{
+						if (factoryBankBottleneck)
+							continue;
+
 						if (effectiveRefineries >= 1 && pHouse->NumBarracks == 0 && pHouse->NumWarFactories == 0)
 							continue;
 
@@ -3897,10 +4008,10 @@ namespace NeuralAIv2
 							2 + effectiveRefineries / 2 + extraOutposts * 2
 								+ (money >= 6000 ? 3 : 0)
 								+ (money >= 18000 ? 4 : 0)
-								+ (knownEnemyNavalVal > ownNavalPower ? 3 : 0),
+								+ (seaBlockadedOrContested ? 3 : 0),
 							3, 10);
 						const bool bypassHardYardCap = diffIdx == 0
-							&& (money >= 6000 || knownEnemyNavalVal > ownNavalPower);
+							&& (money >= 6000 || seaBlockadedOrContested);
 						const int islandYardCap = bypassHardYardCap
 							? std::min(10, ecoIslandYards)
 							: std::min(facCatCaps[2], ecoIslandYards);
@@ -3927,6 +4038,9 @@ namespace NeuralAIv2
 					// counters (8+ enemy aircraft) are never starved by a single cramped global turret ceiling.
 					if (!isInProg && IsBaseDefenseStructV2(pBld))
 					{
+						if (suppressRedundantGroundDefsQ0 && !CanDefenseShootAirV2(pBld) && ownedGroundDefenses >= 6)
+							continue;
+
 						const bool isAAOnly = IsAAOnlyDefenseV2(pBld);
 						const bool canShootAir = CanDefenseShootAirV2(pBld);
 						const int extraOutposts = std::max(0, pHouse->ConYards.Count - 1);
@@ -3990,12 +4104,14 @@ namespace NeuralAIv2
 						}
 					}
 
-					if (!isInProg
-						&& (!HasStartableFactoryForCandidateV2(pHouse, pBld, AbstractType::BuildingType, false, ownedDockingAircraft)
-							|| !CanStartCandidateWithCreditsV2(money, cost, false)))
-					{
+					const bool hasStartableBldFac = isInProg
+						|| HasStartableFactoryForCandidateV2(pHouse, pBld, AbstractType::BuildingType, false, ownedDockingAircraft);
+
+					if (!isInProg && isRefineryBld && hasStartableBldFac && cost < minExpandRefCost)
+						minExpandRefCost = cost;
+
+					if (!isInProg && (!hasStartableBldFac || !CanStartCandidateWithCreditsV2(money, cost, false)))
 						continue;
-					}
 
 					V2CandEntry entry {};
 					entry.EngineTypeIdx = static_cast<int16_t>(pBld->ArrayIndex);
@@ -4086,6 +4202,59 @@ namespace NeuralAIv2
 					}
 				}
 
+				// Under an active or cloaked-sub naval blockade on an isolated water map with < 3 Shipyards
+				// and healthy bank, narrow Q0 to placeable Naval Yards (plus Power when netPower < 100) so
+				// we establish a 3-yard beachhead rapidly instead of stalling on 1 Shipyard.
+				bool prioritizeBeachheadShipyardQ0 = false;
+
+				if (!prioritizeFirstShipyardQ0
+					&& bankScaleAllowed
+					&& seaBlockadedOrContested
+					&& mapNeedsWaterTransport
+					&& !anyGroundReachFront
+					&& pHouse->NumShipyards < std::min(3, facCatCaps[2])
+					&& hasBuildableWater
+					&& money >= 4000
+					&& inProg[0] < 0
+					&& inProgDef < 0)
+				{
+					for (auto const& e : allLegal)
+					{
+						auto const* const pCandBld = static_cast<const BuildingTypeClass*>(e.Type);
+
+						if (pCandBld && FactoryCapCategoryV2(pCandBld) == 2)
+						{
+							prioritizeBeachheadShipyardQ0 = true;
+
+							if (e.Cost < minLegalShipyardCost)
+								minLegalShipyardCost = e.Cost;
+						}
+					}
+
+					if (prioritizeBeachheadShipyardQ0)
+					{
+						const bool allowPowerForYard = netPower < 100;
+						std::erase_if(allLegal, [allowPowerForYard](const V2CandEntry& e)
+						{
+							if (e.IsInProgress)
+								return false;
+
+							auto const* const pCandBld = static_cast<const BuildingTypeClass*>(e.Type);
+
+							if (!pCandBld)
+								return true;
+
+							if (FactoryCapCategoryV2(pCandBld) == 2)
+								return false;
+
+							if (allowPowerForYard && pCandBld->PowerBonus > pCandBld->PowerDrain && !pCandBld->IsBaseDefense)
+								return false;
+
+							return true;
+						});
+					}
+				}
+
 				int minPowerCost = INT32_MAX;
 
 				for (auto const& e : powerLegal)
@@ -4153,11 +4322,14 @@ namespace NeuralAIv2
 						&& money >= std::max(1000, minAllCost);
 					const bool airEmergencyNoWait = severeAirDeficit && hasActiveIncome && !outPool.InBlackout
 						&& minAllCost <= money && ownedAntiAirCapableDefs < 8;
-					const bool firstShipyardNoWait = prioritizeFirstShipyardQ0
+					const bool firstShipyardNoWait = (prioritizeFirstShipyardQ0 || prioritizeBeachheadShipyardQ0)
 						&& minLegalShipyardCost < INT32_MAX && money >= minLegalShipyardCost;
 					const bool floatingCashNoWait = hasCashOrIncome && !outPool.InBlackout
 						&& minAllCost <= money
-						&& (money >= 5000 || ((effectiveRefineries < 2 || pHouse->NumWarFactories < 2) && money >= 1500));
+						&& (money >= 5000
+							|| ((effectiveRefineries < 2
+								|| (pHouse->ConYards.Count >= 2 && effectiveRefineries < 3)
+								|| pHouse->NumWarFactories < 2) && money >= 1500));
 					const bool noWait = zeroIncNoWait || openingNoWait || airEmergencyNoWait
 						|| firstShipyardNoWait || floatingCashNoWait;
 
@@ -4174,6 +4346,73 @@ namespace NeuralAIv2
 					q0.LayerALocked = true;
 					q0.LayerAForcedTypeIdx = -1;
 					outPool.LayerAMask |= (1u << 0);
+				}
+			}
+		}
+
+		// Early Expansion Refinery Reserve: once a minimal defense force exists (>= 4 real combat units)
+		// and home is quiet with Q0 idle and a legal Refinery buildable, prevent Q1/Q2 from draining
+		// credits below the expansion Refinery cost (bounded by a deterministic per-house timer).
+		const bool rawEarlyRefExpandReserve = !campaignRestricted
+			&& !outPool.InBlackout
+			&& !remnantFocusEcoAndProd
+			&& !severeAirDeficit
+			&& homeQuietForRemnant
+			&& !savingForSoleMcv
+			&& !savingForMcvFerry
+			&& pHouse->ConYards.Count >= 1
+			&& pHouse->NumWarFactories > 0
+			&& ownedHarvesters > 0
+			&& ownedRealCombatUnits >= 4
+			&& inProg[0] < 0
+			&& inProgDef < 0
+			&& effectiveRefineries >= 1
+			&& (effectiveRefineries < 2 || (pHouse->ConYards.Count >= 2 && effectiveRefineries < 3))
+			&& minExpandRefCost < INT32_MAX
+			&& money < minExpandRefCost + 300;
+		bool earlyRefExpandReserve = false;
+
+		{
+			static int32_t s_RefReserveMatchSerial = -1;
+			static std::array<int32_t, MAX_HOUSES> s_RefReserveStartFrame {};
+			static std::array<int32_t, MAX_HOUSES> s_RefReserveCooldownUntil {};
+			const int32_t matchSerial = graph.MatchSerial;
+			const int32_t nowFrame = Unsorted::CurrentFrame;
+
+			if (s_RefReserveMatchSerial != matchSerial)
+			{
+				s_RefReserveMatchSerial = matchSerial;
+				s_RefReserveStartFrame.fill(-1);
+				s_RefReserveCooldownUntil.fill(-1);
+			}
+
+			const int32_t hSlot = pHouse->ArrayIndex;
+
+			if (hSlot >= 0 && hSlot < static_cast<int32_t>(MAX_HOUSES))
+			{
+				const size_t hs = static_cast<size_t>(hSlot);
+
+				if (s_RefReserveCooldownUntil[hs] > nowFrame + 900)
+					s_RefReserveCooldownUntil[hs] = -1;
+
+				if (!rawEarlyRefExpandReserve)
+				{
+					s_RefReserveStartFrame[hs] = -1;
+				}
+				else if (nowFrame >= s_RefReserveCooldownUntil[hs])
+				{
+					if (s_RefReserveStartFrame[hs] < 0 || nowFrame < s_RefReserveStartFrame[hs])
+						s_RefReserveStartFrame[hs] = nowFrame;
+
+					if (nowFrame - s_RefReserveStartFrame[hs] < 900)
+					{
+						earlyRefExpandReserve = true;
+					}
+					else
+					{
+						s_RefReserveStartFrame[hs] = -1;
+						s_RefReserveCooldownUntil[hs] = nowFrame + 900;
+					}
 				}
 			}
 		}
@@ -4272,9 +4511,62 @@ namespace NeuralAIv2
 				}
 			}
 
+			int16_t bestCashTechEngIdx = -1;
+
+			if (bestObjEngIdx < 0
+				&& knownUncapturedCashTechs > 0
+				&& ownedEngineers == 0
+				&& !outPool.InBlackout
+				&& !savingForSoleMcv
+				&& !savingForMcvFerry
+				&& !homeUnderUrgentAttack
+				&& !hasKnownHostileImmuneCapturable
+				&& inProg[1] < 0)
+			{
+				int bestCashTechEngCost = INT32_MAX;
+
+				for (auto const pInf : InfantryTypeClass::Array)
+				{
+					if (!pInf || !pInf->Engineer || !NeuralAIv1Muscles::CanBuildUnderHumanRules(pHouse, pInf))
+						continue;
+
+					if (NeuralAI::PracticeRefusesFactoryType(pHouse, pInf))
+						continue;
+
+					if (NeuralAIv1Muscles::IsProductionBanned(pHouse, 2, pInf->ArrayIndex))
+						continue;
+
+					if (enforceUnitTierCap && !NeuralAIv1Muscles::IsUnitTierAllowedForV2(pHouse, pInf))
+						continue;
+
+					const int cost = std::max(0, pInf->GetActualCost(pHouse));
+
+					if (money < cost)
+						continue;
+
+					if (!hasActiveIncome && ecoReserveCost > 0
+						&& static_cast<int64_t>(money) < static_cast<int64_t>(ecoReserveCost) + cost)
+					{
+						continue;
+					}
+
+					if (!HasStartableFactoryForCandidateV2(pHouse, pInf, AbstractType::InfantryType, false, ownedDockingAircraft)
+						|| !CanStartCandidateWithCreditsV2(money, cost, false))
+					{
+						continue;
+					}
+
+					if (cost < bestCashTechEngCost)
+					{
+						bestCashTechEngCost = cost;
+						bestCashTechEngIdx = static_cast<int16_t>(pInf->ArrayIndex);
+					}
+				}
+			}
+
 			int16_t bestRemnantAntiSubInfIdx = -1;
 
-			if (bestObjEngIdx < 0 && !needHostileObjectiveEngineer
+			if (bestObjEngIdx < 0 && bestCashTechEngIdx < 0 && !needHostileObjectiveEngineer
 				&& remnantNeedAntiSub && homeQuietForRemnant && ownedAmphibAntiSubCount < 3
 				&& inProg[1] < 0 && !savingForSoleMcv)
 			{
@@ -4330,6 +4622,13 @@ namespace NeuralAIv2
 				q1.Open = false;
 				q1.LayerALocked = true;
 				q1.LayerAForcedTypeIdx = bestObjEngIdx;
+				outPool.LayerAMask |= (1u << 1);
+			}
+			else if (bestCashTechEngIdx >= 0)
+			{
+				q1.Open = false;
+				q1.LayerALocked = true;
+				q1.LayerAForcedTypeIdx = bestCashTechEngIdx;
 				outPool.LayerAMask |= (1u << 1);
 			}
 			else if (bestRemnantAntiSubInfIdx >= 0)
@@ -4433,6 +4732,13 @@ namespace NeuralAIv2
 						}
 					}
 
+					if (earlyRefExpandReserve && !isInProg
+						&& !(pInf->Engineer && (needObjectiveEngineer || (ownedEngineers == 0 && knownUncapturedTechs > 0)))
+						&& static_cast<int64_t>(money) - cost < static_cast<int64_t>(minExpandRefCost))
+					{
+						continue;
+					}
+
 					if (!isInProg
 						&& (!HasStartableFactoryForCandidateV2(pHouse, pInf, AbstractType::InfantryType, false, ownedDockingAircraft)
 							|| !CanStartCandidateWithCreditsV2(money, cost, false)))
@@ -4490,6 +4796,7 @@ namespace NeuralAIv2
 					const bool airEmergencyInfNoWait = severeAirDeficit && hasAAInfCand
 						&& hasCashOrIncome && !outPool.InBlackout && !savingForSoleMcv && minInfCost <= money;
 					const bool earlyInfNoWait = hasCashOrIncome && !outPool.InBlackout && !savingForSoleMcv
+						&& !earlyRefExpandReserve
 						&& minInfCost <= money
 						&& ((pHouse->NumWarFactories == 0 && ownedCombatInf < 16 && money >= 1200)
 							|| (ownedCombatInf < 8 && money >= 1600));
@@ -4511,6 +4818,40 @@ namespace NeuralAIv2
 				}
 			}
 		}
+
+		// Wave ferry scaling & Layer-A forcing context (scales proportionally to stranded island armies
+		// and active cross-water cargo demand while yielding surface ferries to escort warships under blockade).
+		const int totalOwnedWaveFerries = ownedWaterSurfaceTrans + ownedAirTransports;
+		int totalOwnedFerrySeats = 0;
+
+		for (int lim = 1; lim <= 15; ++lim)
+			totalOwnedFerrySeats += ownedFerrySeatsByLimit[static_cast<size_t>(lim)];
+
+		int wantedWaveFerries = 0;
+
+		if ((mapNeedsWaterTransport || hasActiveWaterCrossingNeed) && !remnantFocusEcoAndProd)
+		{
+			if (mapNeedsWaterTransport && !anyGroundReachFront)
+				wantedWaveFerries = std::clamp(2 + ownedRealCombatUnits / 16, 2, 10);
+			else if (waitingWaterTotalSize > 0 || !crossingNeedTypes.empty())
+				wantedWaveFerries = std::clamp(1 + waitingWaterTotalSize / 12, 1, 6);
+		}
+
+		ferryCtx.WantedWaveFerries = wantedWaveFerries;
+		const bool needFirstWaveFerry = (totalOwnedWaveFerries == 0)
+			&& (waitingWaterTotalSize > 0
+				|| !crossingNeedTypes.empty()
+				|| (mapNeedsWaterTransport && !anyGroundReachFront && ownedRealCombatUnits >= 6));
+		const bool needMoreWaveFerries = (wantedWaveFerries > 0)
+			&& (totalOwnedWaveFerries < wantedWaveFerries)
+			&& (waitingWaterTotalSize > totalOwnedFerrySeats
+				|| (!anyGroundReachFront && ownedRealCombatUnits >= 20 && idleWaterAirTransTotal == 0))
+			&& (ownNavalPower * 2 >= knownEnemyNavalVal || ownedWaterSurfaceTrans < 2);
+		const bool needWaveFerryForce = (needFirstWaveFerry || needMoreWaveFerries)
+			&& !outPool.InBlackout
+			&& !savingForSoleMcv
+			&& hasCashOrIncome;
+		bool waveFerryForced = false;
 
 		// Q2: Ground Vehicles & Q3: Naval Ships
 		if (pHouse->NumWarFactories > 0 || pHouse->NumShipyards > 0)
@@ -4746,9 +5087,12 @@ namespace NeuralAIv2
 
 							const int landRange = GetLandBombardRangeCellsV2(pUnit);
 							const bool isPureAntiShip = landRange == 0 && !CanUnitShootAirV2(pUnit);
-							const bool needFirstAntiSubShip = knownHostileUnderwaterUnits > 0
-								&& ownedUnderwaterCapableShips == 0
-								&& CanUnitHitUnderwaterV2(pUnit);
+							const bool needFirstAntiSubShip = (knownHostileUnderwaterUnits > 0
+									&& ownedUnderwaterCapableShips == 0
+									&& CanUnitHitUnderwaterV2(pUnit))
+								|| (crossingSurfaceDanger >= 200
+									&& ownedUnderwaterCapableShips < 4
+									&& (CanUnitHitUnderwaterV2(pUnit) || pUnit->Sensors || pUnit->SensorsSight > 0));
 
 							// Cap pure anti-ship warships proportionally to real enemy naval force so Q3
 							// channels production into shore-bombardment vessels once sea control is secured.
@@ -4814,6 +5158,12 @@ namespace NeuralAIv2
 						}
 					}
 
+					if (!isNaval && earlyRefExpandReserve && !isInProg && !isHarvUnit
+						&& static_cast<int64_t>(money) - cost < static_cast<int64_t>(minExpandRefCost))
+					{
+						continue;
+					}
+
 					if (!isInProg
 						&& (!HasStartableFactoryForCandidateV2(pHouse, pUnit, AbstractType::UnitType, isNaval, ownedDockingAircraft)
 							|| !CanStartCandidateWithCreditsV2(money, cost, false)))
@@ -4842,6 +5192,36 @@ namespace NeuralAIv2
 				}
 			}
 
+			bool hasArmedNavalCombatInQ3 = false;
+
+			for (auto const& e : shipLegal)
+			{
+				auto const* const pShipType = static_cast<const UnitTypeClass*>(e.Type);
+
+				if (pShipType && !IsTransportUnitV2(pShipType) && !pShipType->DeploysInto
+					&& IsArmedNavalUnitV2(pShipType))
+				{
+					hasArmedNavalCombatInQ3 = true;
+					break;
+				}
+			}
+
+			const bool deferSurfaceFerryForEscorts = seaBlockadedOrContested
+				&& ownedNavalCombatShips < 4
+				&& hasArmedNavalCombatInQ3;
+			const bool highSeaDangerPreferAir = crossingSurfaceDanger >= 600
+				&& crossingAirDanger * 2 < crossingSurfaceDanger
+				&& ferryCtx.HasBuildableAirOrSubForReq;
+			const int16_t q3McvFerryPreview = (needMcvFerry && pHouse->NumShipyards > 0
+					&& !lockQ3SoleMcv && !lockBusyQ3)
+				? PickMcvFerryCandidateV2(shipLegal, waitingFerryMcvSize)
+				: static_cast<int16_t>(-1);
+			const int16_t q3WaveFerryIdx = (needWaveFerryForce && !savingForMcvFerry && q3McvFerryPreview < 0
+					&& !deferSurfaceFerryForEscorts && !highSeaDangerPreferAir
+					&& pHouse->NumShipyards > 0 && !lockQ3SoleMcv && !lockBusyQ3 && inProg[3] < 0)
+				? PickWaveFerryCandidateV2(shipLegal, reqSizeLimit, money, true)
+				: static_cast<int16_t>(-1);
+
 			if (pHouse->NumWarFactories > 0)
 			{
 				auto& q2 = outPool.Queues[2];
@@ -4849,6 +5229,12 @@ namespace NeuralAIv2
 				const int16_t q2McvFerryIdx = (needMcvFerry && !lockBusyQ2 && !needSoleMcv && !savingForSoleMcv
 						&& !harvStarveUnlockQ2 && inProg[2] < 0)
 					? PickMcvFerryCandidateV2(vehLegal, waitingFerryMcvSize)
+					: static_cast<int16_t>(-1);
+				const int16_t q2WaveFerryIdx = (q3WaveFerryIdx < 0 && q2McvFerryIdx < 0 && !waveFerryForced
+						&& needWaveFerryForce && !earlyRefExpandReserve && !lockBusyQ2 && !needSoleMcv
+						&& !savingForSoleMcv && !savingForMcvFerry && !harvStarveUnlockQ2 && inProg[2] < 0)
+					? PickWaveFerryCandidateV2(vehLegal, reqSizeLimit, money,
+						!deferSurfaceFerryForEscorts && !highSeaDangerPreferAir)
 					: static_cast<int16_t>(-1);
 
 				if (lockBusyQ2)
@@ -4872,6 +5258,14 @@ namespace NeuralAIv2
 					q2.LayerALocked = true;
 					q2.LayerAForcedTypeIdx = -1;
 					outPool.LayerAMask |= (1u << 2);
+				}
+				else if (q2WaveFerryIdx >= 0)
+				{
+					q2.Open = false;
+					q2.LayerALocked = true;
+					q2.LayerAForcedTypeIdx = q2WaveFerryIdx;
+					outPool.LayerAMask |= (1u << 2);
+					waveFerryForced = true;
 				}
 				else
 				{
@@ -4917,6 +5311,7 @@ namespace NeuralAIv2
 						const bool airEmergencyVehNoWait = severeAirDeficit && hasAAVehCand
 							&& hasCashOrIncome && !outPool.InBlackout && !savingForSoleMcv && minVehCost <= money;
 						const bool floatingCashNoWait = hasCashOrIncome && !outPool.InBlackout && !savingForSoleMcv
+							&& !earlyRefExpandReserve
 							&& money >= 1000 && minVehCost <= money;
 						const bool noWait = soleMcvNow || harvRecNoWait || airEmergencyVehNoWait || floatingCashNoWait;
 
@@ -4967,31 +5362,29 @@ namespace NeuralAIv2
 					q3.LayerAForcedTypeIdx = -1;
 					outPool.LayerAMask |= (1u << 3);
 				}
+				else if (q3WaveFerryIdx >= 0 && !waveFerryForced)
+				{
+					q3.Open = false;
+					q3.LayerALocked = true;
+					q3.LayerAForcedTypeIdx = q3WaveFerryIdx;
+					outPool.LayerAMask |= (1u << 3);
+					waveFerryForced = true;
+				}
 				else if (!shipLegal.empty())
 				{
-					bool hasArmedNavalCombatInQ3 = false;
-
-					for (auto const& e : shipLegal)
-					{
-						auto const* const pShipType = static_cast<const UnitTypeClass*>(e.Type);
-
-						if (pShipType && !IsTransportUnitV2(pShipType) && !pShipType->DeploysInto
-							&& IsArmedNavalUnitV2(pShipType))
-						{
-							hasArmedNavalCombatInQ3 = true;
-							break;
-						}
-					}
-
 					// When enemy subs/ships blockade our coast and outnumber our fleet > 2:1, OR when contesting
 					// naval waters with < 4 combat warships and no urgent crossing ferry need, keep unarmed
-					// surface ferries capped so Q3 builds warships before extra transports.
+					// surface ferries capped so Q3 builds warships before extra transports (never suppressing
+					// needed wave ferries unless deferring naked surface ferries for blockade escort warships).
 					const bool urgentCrossingForShipCap = !crossingNeedTypes.empty()
 						|| (waitingWaterTotalSize > 0 && idleWaterAirTransTotal == 0);
 					const bool suppressExtraUnarmedFerries = hasArmedNavalCombatInQ3
-						&& ((ownNavalPower * 2 < knownEnemyNavalVal && ownedWaterSurfaceTrans >= 1)
-							|| (!urgentCrossingForShipCap && !mapNeedsWaterTransport && ownedNavalCombatShips < 4)
-							|| (!urgentCrossingForShipCap && ownedNavalCombatShips < 4 && ownedWaterSurfaceTrans >= 1));
+						&& (deferSurfaceFerryForEscorts
+							|| (!needWaveFerryForce
+								&& (((ownNavalPower * 2 < knownEnemyNavalVal || seaBlockadedOrContested)
+										&& ownedWaterSurfaceTrans >= 1)
+									|| (!urgentCrossingForShipCap && !mapNeedsWaterTransport && ownedNavalCombatShips < 4)
+									|| (!urgentCrossingForShipCap && ownedNavalCombatShips < 4 && ownedWaterSurfaceTrans >= 1))));
 
 					if (suppressExtraUnarmedFerries)
 					{
@@ -5005,6 +5398,77 @@ namespace NeuralAIv2
 								&& !IsArmedNavalUnitV2(pShipType)
 								&& !IsSubterraneanTransportUnitV2(pShipType);
 						});
+					}
+
+					// Active-match underwater counter-fleet filter: when enemy navy is predominantly underwater
+					// and our underwater-capable ship count trails theirs, erase surface-only combat warships
+					// (preserving AA escorts under enemy air, transports, deployers, and in-progress vessels).
+					// Under a cloaked-sub blockade (crossingSurfaceDanger >= 200), prioritize underwater-capable
+					// or sensor-equipped warships until at least 4 anti-sub warships exist.
+					const bool enemyNavyMostlyUnderwater = knownHostileUnderwaterUnits >= 2
+						&& knownHostileUnderwaterUnits * 2 >= std::max(1, knownHostileNavalUnits);
+
+					if (enemyNavyMostlyUnderwater && ownedUnderwaterCapableShips < knownHostileUnderwaterUnits
+						&& !shipLegal.empty())
+					{
+						bool hasAntiSubWarshipInQ3 = false;
+
+						for (auto const& e : shipLegal)
+						{
+							auto const* const pShipType = static_cast<const UnitTypeClass*>(e.Type);
+
+							if (pShipType && !IsTransportUnitV2(pShipType) && !pShipType->DeploysInto
+								&& CanUnitHitUnderwaterV2(pShipType))
+							{
+								hasAntiSubWarshipInQ3 = true;
+								break;
+							}
+						}
+
+						if (hasAntiSubWarshipInQ3)
+						{
+							std::erase_if(shipLegal, [enemyAirPresent, ownedNavalAABoats](const V2CandEntry& e)
+							{
+								if (e.IsInProgress)
+									return false;
+
+								auto const* const pShipType = static_cast<const UnitTypeClass*>(e.Type);
+								return pShipType && !IsTransportUnitV2(pShipType) && !pShipType->DeploysInto
+									&& !CanUnitHitUnderwaterV2(pShipType)
+									&& !(enemyAirPresent && CanUnitShootAirV2(pShipType) && ownedNavalAABoats < 3);
+							});
+						}
+					}
+					else if (crossingSurfaceDanger >= 200 && ownedUnderwaterCapableShips < 4 && !shipLegal.empty())
+					{
+						bool hasAntiSubOrSensorWarshipInQ3 = false;
+
+						for (auto const& e : shipLegal)
+						{
+							auto const* const pShipType = static_cast<const UnitTypeClass*>(e.Type);
+
+							if (pShipType && !IsTransportUnitV2(pShipType) && !pShipType->DeploysInto
+								&& (CanUnitHitUnderwaterV2(pShipType) || pShipType->Sensors || pShipType->SensorsSight > 0))
+							{
+								hasAntiSubOrSensorWarshipInQ3 = true;
+								break;
+							}
+						}
+
+						if (hasAntiSubOrSensorWarshipInQ3)
+						{
+							std::erase_if(shipLegal, [enemyAirPresent, ownedNavalAABoats](const V2CandEntry& e)
+							{
+								if (e.IsInProgress)
+									return false;
+
+								auto const* const pShipType = static_cast<const UnitTypeClass*>(e.Type);
+								return pShipType && !IsTransportUnitV2(pShipType) && !pShipType->DeploysInto
+									&& !CanUnitHitUnderwaterV2(pShipType)
+									&& !pShipType->Sensors && pShipType->SensorsSight <= 0
+									&& !(enemyAirPresent && CanUnitShootAirV2(pShipType) && ownedNavalAABoats < 3);
+							});
+						}
 					}
 
 					// Under anti-sub remnant cleanup with a yard reaching enemy waters, focus naval
@@ -5085,7 +5549,7 @@ namespace NeuralAIv2
 							|| !crossingNeedTypes.empty());
 					const bool urgentFerryNoWait = urgentShipFerryDemand && hasCashOrIncome
 						&& !outPool.InBlackout && !savingForSoleMcv && money >= minShipTransportCost;
-					const bool counterFleetNoWait = (knownEnemyNavalVal > ownNavalPower)
+					const bool counterFleetNoWait = seaBlockadedOrContested
 						&& minArmedWarshipCost < INT32_MAX
 						&& hasCashOrIncome && !outPool.InBlackout && !savingForSoleMcv
 						&& money >= minArmedWarshipCost;
@@ -5093,7 +5557,8 @@ namespace NeuralAIv2
 						? std::max(1000, minArmedWarshipCost)
 						: std::max(2400, maxShipCost + 400);
 					const bool q3NeedsActiveBuild = anyShipyardUseful
-						&& (anyShipyardReachesEnemyNavy || anyShipyardReachesEnemyShore || enemyNavalIntelPresent);
+						&& (anyShipyardReachesEnemyNavy || anyShipyardReachesEnemyShore
+							|| enemyNavalIntelPresent || seaBlockadedOrContested);
 					const bool onlyPureAntiShipCapped = hasPureAntiShipWarship && !hasNonPureAntiShipWarship
 						&& ownedPureAntiShipCount >= 4 && ownedPureAntiShipVal >= pureAntiShipBudget;
 					const bool floatingCashNoWait = q3NeedsActiveBuild && !onlyPureAntiShipCapped
@@ -5226,7 +5691,20 @@ namespace NeuralAIv2
 					legal.push_back(entry);
 				}
 
-				if (!legal.empty())
+				const int16_t q4WaveFerryIdx = (!waveFerryForced && needWaveFerryForce
+						&& !savingForMcvFerry && !legal.empty())
+					? PickWaveFerryCandidateV2(legal, reqSizeLimit, money, false)
+					: static_cast<int16_t>(-1);
+
+				if (q4WaveFerryIdx >= 0)
+				{
+					q4.Open = false;
+					q4.LayerALocked = true;
+					q4.LayerAForcedTypeIdx = q4WaveFerryIdx;
+					outPool.LayerAMask |= (1u << 4);
+					waveFerryForced = true;
+				}
+				else if (!legal.empty())
 				{
 					int minAirCost = INT32_MAX;
 
