@@ -26,12 +26,15 @@
 #include <Ext/Building/Body.h>
 #include <Ext/BuildingType/Body.h>
 #include <Ext/House/Body.h>
+#include <Ext/Rules/Body.h>
 #include <Ext/TechnoType/Body.h>
 #include <Ext/Unit/Body.h>
 #include <Ext/WeaponType/Body.h>
 #include <Utilities/Debug.h>
 
 #include <algorithm>
+#include <cstdlib>
+#include <unordered_map>
 #include <vector>
 
 namespace NeuralAIv2
@@ -92,6 +95,9 @@ namespace NeuralAIv2
 			if (pBld->Type->Factory != factoryKind || pBld->Type->Naval != naval)
 				return false;
 
+			if (pBld->Type->Powered && !pBld->HasPower)
+				return false;
+
 			return !pBld->IsUnderEMP()
 				&& !pBld->Deactivated
 				&& pBld->CurrentMission != Mission::Selling
@@ -114,7 +120,7 @@ namespace NeuralAIv2
 		}
 
 		bool HasStartableFactoryForCandidateV2(const HouseClass* pHouse, const TechnoTypeClass* pType,
-			AbstractType factoryKind, bool naval, int ownedDockingAircraft) noexcept
+			AbstractType factoryKind, bool naval, int ownedDockingAircraft, bool requireIdleFactory = true) noexcept
 		{
 			if (!pHouse || !pType || !pHouse->Production)
 				return false;
@@ -159,7 +165,13 @@ namespace NeuralAIv2
 					if (pBld->Type->Factory != AbstractType::AircraftType || pBld->Type->Naval)
 						continue;
 
+					if (pBld->Type->Powered && !pBld->HasPower)
+						continue;
+
 					operationalAirFactoryDocks += std::max(0, pBld->Type->NumberOfDocks);
+
+					if (requireIdleFactory && pBld->Factory != nullptr)
+						continue;
 
 					if (pBuiltAt && !pBuiltAt->Contains(pBld->Type))
 						continue;
@@ -233,6 +245,9 @@ namespace NeuralAIv2
 			for (auto const pBld : pHouse->Buildings)
 			{
 				if (!IsOperationalFactoryBuildingV2(pBld, factoryKind, naval))
+					continue;
+
+				if (requireIdleFactory && pBld->Factory != nullptr)
 					continue;
 
 				if (pBuiltAt && !pBuiltAt->Contains(pBld->Type))
@@ -2517,7 +2532,7 @@ namespace NeuralAIv2
 						continue;
 					}
 
-					if (HasStartableFactoryForCandidateV2(pHouse, pUT, AbstractType::UnitType, pUT->Naval, ownedDockingAircraft))
+					if (HasStartableFactoryForCandidateV2(pHouse, pUT, AbstractType::UnitType, pUT->Naval, ownedDockingAircraft, false))
 					{
 						hasBuildableMcvFerry = true;
 						break;
@@ -2548,7 +2563,7 @@ namespace NeuralAIv2
 						continue;
 					}
 
-					if (HasStartableFactoryForCandidateV2(pHouse, pAT, AbstractType::AircraftType, false, ownedDockingAircraft))
+					if (HasStartableFactoryForCandidateV2(pHouse, pAT, AbstractType::AircraftType, false, ownedDockingAircraft, false))
 					{
 						hasBuildableMcvFerry = true;
 						break;
@@ -4524,6 +4539,188 @@ namespace NeuralAIv2
 		outPool.TotalTickCands = poolCursor;
 	}
 
+	namespace
+	{
+		// Clears stale single-queue factory ownership held by Ares/Phobos (e.g. a full 1-dock helipad
+		// or destroyed/switched factory) right before publishing a new pick on an idle queue.
+		void ReleaseStaleFactoryQueueLockV2(HouseClass* pHouse, const TechnoTypeClass* pWantedType) noexcept
+		{
+			if (!pHouse || !pWantedType || RulesExt::Global()->AllowParallelAIQueues)
+				return;
+
+			auto* const pRelease = GameCreate<FactoryClass>();
+
+			if (!pRelease)
+				return;
+
+			if (pRelease->DemandProduction(pWantedType, pHouse, false))
+				pRelease->AbandonProduction();
+
+			GameDelete(pRelease);
+		}
+
+		struct V2HarvStallTrack
+		{
+			CellStruct LastCell { CellStruct::Empty };
+			int32_t StillSinceFrame { -1 };
+		};
+
+		// Deterministic idle/stalled harvester wakeup covering all standard harvesters (including
+		// cloaked/low-storage harvesters that may stall in Guard or at 0 ore near crowded/distant fields).
+		void WakeIdleOrStalledHarvestersV2(HouseClass* pHouse) noexcept
+		{
+			if (!pHouse || pHouse->Defeated)
+				return;
+
+			const int32_t hSlot = pHouse->ArrayIndex;
+
+			if (hSlot < 0 || hSlot >= static_cast<int32_t>(MAX_HOUSES))
+				return;
+
+			static int32_t s_HarvWakeMatchSerial = -1;
+			static std::array<int32_t, MAX_HOUSES> s_LastHarvWakeFrame {};
+			static std::unordered_map<DWORD, V2HarvStallTrack> s_HarvStallTracks;
+			const int32_t matchSerial = GetSpatialGraph(pHouse).MatchSerial;
+			const int32_t now = Unsorted::CurrentFrame;
+
+			if (s_HarvWakeMatchSerial != matchSerial)
+			{
+				s_HarvWakeMatchSerial = matchSerial;
+				s_LastHarvWakeFrame.fill(-10000);
+				s_HarvStallTracks.clear();
+			}
+
+			auto& lastFrame = s_LastHarvWakeFrame[static_cast<size_t>(hSlot)];
+
+			if (now >= lastFrame && (now - lastFrame) < 60)
+				return;
+
+			lastFrame = now;
+
+			if (s_HarvStallTracks.size() > 256u)
+			{
+				std::erase_if(s_HarvStallTracks, [now](const auto& entry)
+				{
+					return now < entry.second.StillSinceFrame || (now - entry.second.StillSinceFrame) > 1800;
+				});
+			}
+
+			for (auto const pUnit : UnitClass::Array)
+			{
+				if (!pUnit || pUnit->Owner != pHouse || !pUnit->IsAlive || pUnit->InLimbo || !pUnit->Type)
+					continue;
+
+				auto const pUT = pUnit->Type;
+
+				if (!(pUT->Harvester || pUT->Weeder || pUT->ResourceGatherer)
+					|| pUT->DeploysInto != nullptr
+					|| pUT->Teleporter
+					|| pUT->Enslaves != nullptr)
+				{
+					continue;
+				}
+
+				if (pUnit->IsUnderEMP() || pUnit->Deactivated || pUnit->Transporter != nullptr
+					|| pUnit->IsInAir() || NeuralAIv1Muscles::IsFootInTransportOp(pHouse, pUnit->UniqueID))
+				{
+					s_HarvStallTracks.erase(pUnit->UniqueID);
+					continue;
+				}
+
+				const Mission m = pUnit->CurrentMission;
+				const bool isIdleMission = (m == Mission::Guard || m == Mission::Area_Guard
+					|| m == Mission::Sleep || m == Mission::None);
+
+				if (isIdleMission && !pUnit->HasAnyLink() && pUnit->Destination == nullptr)
+				{
+					pUnit->QueueMission(Mission::Harvest, false);
+					continue;
+				}
+
+				const bool emptyLoad = pUnit->Tiberium.GetTotalAmount() <= 0.0f;
+				const bool movingNow = pUnit->Locomotor && pUnit->Locomotor->Is_Moving();
+
+				if (!emptyLoad || movingNow || (m != Mission::Harvest && !isIdleMission))
+				{
+					s_HarvStallTracks.erase(pUnit->UniqueID);
+					continue;
+				}
+
+				const CellStruct here = pUnit->GetMapCoords();
+				auto& track = s_HarvStallTracks[pUnit->UniqueID];
+				const int movedDist = (track.LastCell == CellStruct::Empty)
+					? 999
+					: (std::abs(static_cast<int>(here.X) - static_cast<int>(track.LastCell.X))
+						+ std::abs(static_cast<int>(here.Y) - static_cast<int>(track.LastCell.Y)));
+
+				if (track.StillSinceFrame < 0 || now < track.StillSinceFrame || movedDist > 1)
+				{
+					track.LastCell = here;
+					track.StillSinceFrame = now;
+					continue;
+				}
+
+				if ((now - track.StillSinceFrame) < 240)
+					continue;
+
+				// Stationary at 0 ore for >= 240 frames: break any stale refinery dock link and route to nearest reachable ore.
+				if (pUnit->HasAnyLink())
+				{
+					if (auto* const pPartner = pUnit->GetNthLink(0))
+						pUnit->SendCommand(RadioCommand::NotifyUnlink, pPartner);
+				}
+
+				const MovementZone mz = pUT->MovementZone;
+				const int unitZone = MapClass::Instance.GetMovementZoneType(here, mz, pUnit->OnBridge);
+				CellClass* pBestOre = nullptr;
+				int bestDist = INT32_MAX;
+
+				for (int dy = -96; dy <= 96; dy += 2)
+				{
+					for (int dx = -96; dx <= 96; dx += 2)
+					{
+						const int d = std::abs(dx) + std::abs(dy);
+
+						if (d < 4 || d >= bestDist)
+							continue;
+
+						const CellStruct tc {
+							static_cast<short>(here.X + dx),
+							static_cast<short>(here.Y + dy)
+						};
+
+						if (!MapClass::Instance.IsWithinUsableArea(tc, true))
+							continue;
+
+						auto* const pCell = MapClass::Instance.TryGetCellAt(tc);
+
+						if (!pCell || pCell->GetContainedTiberiumValue() <= 0)
+							continue;
+
+						if (unitZone > 1 && MapClass::Instance.GetMovementZoneType(tc, mz, false) != unitZone)
+							continue;
+
+						bestDist = d;
+						pBestOre = pCell;
+					}
+				}
+
+				if (pBestOre)
+				{
+					pUnit->SetDestination(pBestOre, true);
+					pUnit->QueueMission(Mission::Move, true);
+				}
+				else if (!pUnit->HasAnyLink())
+				{
+					pUnit->QueueMission(Mission::Harvest, false);
+				}
+
+				track.LastCell = here;
+				track.StillSinceFrame = now;
+			}
+		}
+	}
+
 	void PublishV2ProductionPicks(HouseClass* pHouse, const V2ProductionDecision& decision) noexcept
 	{
 		if (!pHouse)
@@ -4744,6 +4941,7 @@ namespace NeuralAIv2
 		}
 
 		bool hasRecoveryBuildInProg = false;
+		std::array<bool, NUM_PROD_QUEUES> hasActiveFac {};
 
 		for (auto const pFac : FactoryClass::Array)
 		{
@@ -4754,6 +4952,7 @@ namespace NeuralAIv2
 
 			if (objKind == AbstractType::Building)
 			{
+				hasActiveFac[0] = true;
 				auto const pInProgBld = static_cast<BuildingTypeClass*>(pFac->Object->GetTechnoType());
 
 				if (pInProgBld)
@@ -4811,6 +5010,8 @@ namespace NeuralAIv2
 				if (!pInProgUnit)
 					continue;
 
+				hasActiveFac[pInProgUnit->Naval ? 3u : 2u] = true;
+
 				if (!pInProgUnit->Naval)
 				{
 					const bool isHarvUnit = pInProgUnit->Harvester || pInProgUnit->ResourceGatherer
@@ -4851,6 +5052,8 @@ namespace NeuralAIv2
 			}
 			else if (objKind == AbstractType::Infantry || objKind == AbstractType::Aircraft)
 			{
+				hasActiveFac[objKind == AbstractType::Infantry ? 1u : 4u] = true;
+
 				if (holdSecondaryQueues)
 				{
 					if (!pFac->IsDone() && !pFac->IsSuspended)
@@ -4995,6 +5198,52 @@ namespace NeuralAIv2
 			}
 		}
 
+		const int prevInfIdx = pHouse->ProducingInfantryTypeIndex;
+		const int prevUnitIdx = pHouse->ProducingUnitTypeIndex;
+		const int prevNavalIdx = pExt->ProducingNavalUnitTypeIndex;
+
+		auto needsQueueLockRelease = [](const TechnoTypeClass* pWanted, const BuildingClass* pTrackedFac, int prevIdx) noexcept -> bool
+		{
+			if (!pWanted)
+				return false;
+
+			if (pTrackedFac != nullptr || prevIdx >= 0)
+				return true;
+
+			auto const* const pWantedExt = TechnoTypeExt::TryFetch(pWanted);
+			return pWantedExt && !pWantedExt->BuiltAt.empty();
+		};
+
+		// Release any stale Ares/Phobos factory owner lock BEFORE publishing new indices on idle queues.
+		// On 1-dock helipads every completed aircraft fills its pad and forces a pad switch; clearing the
+		// stale lock here prevents Ares' BuildingClass_Update_Factory from refusing the new pad for 30-945f.
+		if (airIdx >= 0 && !hasActiveFac[4])
+			ReleaseStaleFactoryQueueLockV2(pHouse, AircraftTypeClass::Array.GetItem(airIdx));
+
+		if (infIdx >= 0 && !hasActiveFac[1])
+		{
+			auto* const pInfWanted = InfantryTypeClass::Array.GetItem(infIdx);
+
+			if (needsQueueLockRelease(pInfWanted, pExt->Factory_InfantryType, prevInfIdx))
+				ReleaseStaleFactoryQueueLockV2(pHouse, pInfWanted);
+		}
+
+		if (unitIdx >= 0 && !hasActiveFac[2])
+		{
+			auto* const pUnitWanted = UnitTypeClass::Array.GetItem(unitIdx);
+
+			if (needsQueueLockRelease(pUnitWanted, pExt->Factory_VehicleType, prevUnitIdx))
+				ReleaseStaleFactoryQueueLockV2(pHouse, pUnitWanted);
+		}
+
+		if (navalIdx >= 0 && !hasActiveFac[3])
+		{
+			auto* const pNavalWanted = UnitTypeClass::Array.GetItem(navalIdx);
+
+			if (needsQueueLockRelease(pNavalWanted, pExt->Factory_NavyType, prevNavalIdx))
+				ReleaseStaleFactoryQueueLockV2(pHouse, pNavalWanted);
+		}
+
 		pExt->NeuralAI_NextBuildingTarget = bldIdx;
 		pExt->NeuralAI_NextInfantryTarget = infIdx;
 		pExt->NeuralAI_NextUnitTarget = unitIdx;
@@ -5019,6 +5268,8 @@ namespace NeuralAIv2
 
 		if (airIdx >= 0)
 			NeuralAIv1Muscles::WatchUndeliveredPick(pHouse, AircraftTypeClass::Array.GetItem(airIdx), pHouse->NumAirpads);
+
+		WakeIdleOrStalledHarvestersV2(pHouse);
 	}
 
 	void NotifyProductionTechnoProduced(HouseClass* pHouse, TechnoClass* pTechno) noexcept
@@ -5055,7 +5306,11 @@ namespace NeuralAIv2
 			break;
 
 		case AbstractType::Unit:
-			if (static_cast<const UnitTypeClass*>(pType)->Naval)
+		{
+			auto* const pUnit = static_cast<UnitClass*>(pTechno);
+			auto const* const pUT = static_cast<const UnitTypeClass*>(pType);
+
+			if (pUT->Naval)
 			{
 				if (pExt->NeuralAI_NextNavalTarget == idx)
 					pExt->NeuralAI_NextNavalTarget = -1;
@@ -5070,10 +5325,22 @@ namespace NeuralAIv2
 
 				if (pHouse->ProducingUnitTypeIndex == idx)
 					pHouse->ProducingUnitTypeIndex = -1;
+
+				if ((pUT->Harvester || pUT->Weeder || pUT->ResourceGatherer)
+					&& pUT->DeploysInto == nullptr && !pUT->Teleporter && pUT->Enslaves == nullptr
+					&& !pUnit->InLimbo && pUnit->IsAlive && !pUnit->HasAnyLink()
+					&& (pUnit->CurrentMission == Mission::Guard
+						|| pUnit->CurrentMission == Mission::Area_Guard
+						|| pUnit->CurrentMission == Mission::Sleep
+						|| pUnit->CurrentMission == Mission::None))
+				{
+					pUnit->QueueMission(Mission::Harvest, false);
+				}
 			}
 
 			RequestImmediateProdTickV2(pHouse);
 			break;
+		}
 
 		case AbstractType::Aircraft:
 			if (pExt->NeuralAI_NextAircraftTarget == idx)

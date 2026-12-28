@@ -68,6 +68,7 @@ namespace NeuralAIv2
 			std::array<V2IncomeSample, 64> IncomeRing {};
 			uint32_t IncomeHead { 0u };
 			uint32_t IncomeCount { 0u };
+			int32_t TotalHarvestIncome { 0 };
 			int32_t ConsecutivePlacementFails { 0 };
 
 			void Reset() noexcept
@@ -78,6 +79,7 @@ namespace NeuralAIv2
 				IncomeRing.fill(V2IncomeSample {});
 				IncomeHead = 0u;
 				IncomeCount = 0u;
+				TotalHarvestIncome = 0;
 				ConsecutivePlacementFails = 0;
 			}
 		};
@@ -1107,8 +1109,21 @@ namespace NeuralAIv2
 
 				if (role == V2RoleId::HarvesterMCV)
 				{
-					if (outHarvesters < 65535u)
-						outHarvesters++;
+					// Exclude MCVs/base deployers and Yuri Slaves so critic harvester counts match policy observation
+					const bool isSlave = (pTech->SlaveOwner != nullptr) || pType->Slaved;
+					const bool isNonHarvDeployer = (pType->DeploysInto != nullptr)
+						&& !pType->ResourceGatherer
+						&& !pType->DeploysInto->Refinery
+						&& !pType->DeploysInto->ResourceDestination;
+					const bool isUnitHarv = (pTech->WhatAmI() == AbstractType::Unit)
+						&& (static_cast<const UnitTypeClass*>(pType)->Harvester
+							|| static_cast<const UnitTypeClass*>(pType)->Enslaves != nullptr);
+
+					if (!isSlave && !isNonHarvDeployer && (pType->ResourceGatherer || isUnitHarv))
+					{
+						if (outHarvesters < 65535u)
+							outHarvesters++;
+					}
 				}
 				else
 				{
@@ -1361,6 +1376,21 @@ namespace NeuralAIv2
 
 		if (obs.IncomeCount < 64u)
 			obs.IncomeCount++;
+
+		if (obs.TotalHarvestIncome <= INT32_MAX - money)
+			obs.TotalHarvestIncome += money;
+		else
+			obs.TotalHarvestIncome = INT32_MAX;
+	}
+
+	int32_t GetTotalObservedHarvestIncome(const HouseClass* pHouse) noexcept
+	{
+		const int32_t slot = ValidHouseSlot(pHouse);
+
+		if (slot < 0)
+			return 0;
+
+		return g_HouseObsStates[static_cast<size_t>(slot)].TotalHarvestIncome;
 	}
 
 	void NoteObservationPlacementResult(const HouseClass* pHouse, bool succeeded) noexcept
@@ -1603,8 +1633,83 @@ namespace NeuralAIv2
 		sit[83] = ScaleLinearQ10(intel.NeutralTechIslandCount, 3, 2048);
 		sit[84] = ScaleLinearQ10(intel.EmptyUrbanCount, 6, 2048);
 		sit[85] = ScaleLinearQ10(intel.EnemyUrbanCount, 6, 2048);
-		// Ally beacons arrive asynchronously across LAN clients; keep ABI slot 86 deterministic.
-		sit[86] = 0;
+
+		// Deterministic fog-fair cue: ACT_ONE when house has an idle Engineer/capturer
+		// and zero known/explored capturable tech buildings, signaling early scouting need.
+		bool hasIdleEngineer = false;
+
+		for (auto const pInf : InfantryClass::Array)
+		{
+			if (!pInf || !pInf->IsAlive || pInf->InLimbo || pInf->Owner != pHouse || !pInf->Type)
+				continue;
+
+			if (!pInf->Type->Engineer)
+				continue;
+
+			bool idle = false;
+
+			if (ctx.IsHumanRecorded)
+			{
+				idle = pInf->Target == nullptr
+					&& pInf->Destination == nullptr
+					&& pInf->CurrentMission != Mission::Move
+					&& pInf->CurrentMission != Mission::Enter
+					&& pInf->CurrentMission != Mission::Attack
+					&& pInf->CurrentMission != Mission::Unload
+					&& pInf->CurrentMission != Mission::Repair;
+			}
+			else
+			{
+				idle = (ClassifyV2CommitState(pHouse, pInf) == V2CommitState::Idle);
+			}
+
+			if (idle)
+			{
+				hasIdleEngineer = true;
+				break;
+			}
+		}
+
+		bool hasKnownCapturableTech = (intel.NeutralTechHomeCount > 0 || intel.NeutralTechIslandCount > 0);
+
+		if (hasIdleEngineer && !hasKnownCapturableTech)
+		{
+			auto const knownFn = ctx.IsEnemyBuildingKnownFn ? ctx.IsEnemyBuildingKnownFn : DefaultEnemyBuildingKnown;
+
+			for (auto const pBld : BuildingClass::Array)
+			{
+				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Type->Capturable || !pBld->Owner)
+					continue;
+
+				if (pBld->Owner == pHouse || pHouse->IsAlliedWith(pBld->Owner))
+					continue;
+
+				const bool isTechBld = (pBld->Type->ProduceCashAmount > 0
+					|| pBld->Type->ProduceCashStartup > 0
+					|| pBld->Type->Hospital
+					|| pBld->Type->Armory
+					|| (pBld->Type->TechLevel < 0 && !pBld->Type->CanBeOccupied && !pBld->Type->ConstructionYard));
+
+				if (!isTechBld)
+					continue;
+
+				if (pBld->Owner->IsNeutral())
+				{
+					if (!ctx.IsHumanRecorded && IsCellExploredByV2(pHouse, pBld->GetMapCoords()))
+					{
+						hasKnownCapturableTech = true;
+						break;
+					}
+				}
+				else if (knownFn(pHouse, pBld, ctx.VisionUserData))
+				{
+					hasKnownCapturableTech = true;
+					break;
+				}
+			}
+		}
+
+		sit[86] = (hasIdleEngineer && !hasKnownCapturableTech) ? ACT_ONE : 0;
 		sit[87] = ComputeFogFairEnemySwUrgencyQ10(pHouse,
 			ctx.IsEnemyBuildingKnownFn ? ctx.IsEnemyBuildingKnownFn : DefaultEnemyBuildingKnown,
 			ctx.VisionUserData);
