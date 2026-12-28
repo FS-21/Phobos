@@ -1161,9 +1161,37 @@ namespace
 			return value;
 		};
 
+		bool homeHasIntactExitBridge = false;
+
+		if (homeZone > 1)
+		{
+			for (int i = 0; i < spanCount; ++i)
+			{
+				auto const& span = BridgeSpans[i];
+
+				if (span.Duplicate || !span.Charted || state.Spans[i].Known != 0)
+					continue;
+
+				const int zA = FirstZoneOf(span.BankA, MovementZone::Normal);
+				const int zB = FirstZoneOf(span.BankB, MovementZone::Normal);
+
+				if (zA > 1 && zB > 1 && zA != zB && (zA == homeZone || zB == homeZone))
+				{
+					homeHasIntactExitBridge = true;
+					break;
+				}
+			}
+		}
+
+		const bool homeIsolatedFromEnemies = homeZone > 1
+			&& !homeHasIntactExitBridge
+			&& !hasZone(enemyGroundZones, homeZone)
+			&& (!enemyGroundZones.empty() || now >= 1800);
+
 		const bool destroyable = AreBridgesDestroyable();
 		int bestSeaLaneFleet = 0;
 		int bestFleetThreat = 0;
+		int bestRouteTier = INT_MAX;
 		int bestRouteDist = INT_MAX;
 		int bestMoatThreat = 0;
 
@@ -1294,6 +1322,9 @@ namespace
 			if (span.Low && valueNear(ownShips, span.Center, 15) > 0)
 				continue;
 
+			BuildingClass* const pHut = GetBridgeHut(span, homeZone);
+			int routeTier = 0;
+
 			if (span.Charted)
 			{
 				const int zoneA = FirstZoneOf(span.BankA, MovementZone::Normal);
@@ -1307,21 +1338,46 @@ namespace
 					if (zoneA <= 1 || zoneB <= 1 || zoneA == zoneB || (homeZone != zoneA && homeZone != zoneB))
 						continue;
 
-					if (!hasZone(enemyGroundZones, homeZone == zoneA ? zoneB : zoneA))
-						continue;
+					const int otherZone = (homeZone == zoneA) ? zoneB : zoneA;
+
+					if (!hasZone(enemyGroundZones, otherZone))
+					{
+						const int hutZone = pHut
+							? MapClass::Instance.GetMovementZoneType(pHut->GetMapCoords(), MovementZone::Normal, false)
+							: -1;
+
+						if (!homeIsolatedFromEnemies || !pHut || (hutZone > 1 && hutZone != homeZone))
+							continue;
+
+						routeTier = 1;
+					}
 				}
 			}
-			else if (MapClass::Instance.GetMovementZoneType(span.HutCell, MovementZone::Normal, false) != homeZone
-				|| enemyGroundZones.empty() || hasZone(enemyGroundZones, homeZone))
+			else
 			{
-				// Never seen standing: only a hut on our side, with every known enemy elsewhere.
-				continue;
+				// Never seen standing: only a hut on our side, with every known enemy elsewhere
+				// (or after early shroud when our island has no intact exit bridge).
+				if (homeZone <= 1 || MapClass::Instance.GetMovementZoneType(span.HutCell, MovementZone::Normal, false) != homeZone
+					|| hasZone(enemyGroundZones, homeZone))
+				{
+					continue;
+				}
+
+				if (enemyGroundZones.empty())
+				{
+					if (!homeIsolatedFromEnemies || !pHut)
+						continue;
+
+					routeTier = 1;
+				}
 			}
 
-			const int dist = (home != CellStruct::Empty) ? CellDistanceSq(home, span.HutCell) : 0;
+			const CellStruct routeCell = pHut ? pHut->GetMapCoords() : span.HutCell;
+			const int dist = (home != CellStruct::Empty) ? CellDistanceSq(home, routeCell) : 0;
 
-			if (dist < bestRouteDist)
+			if (routeTier < bestRouteTier || (routeTier == bestRouteTier && dist < bestRouteDist))
 			{
+				bestRouteTier = routeTier;
 				bestRouteDist = dist;
 				state.RouteSpan = i;
 			}
