@@ -8767,6 +8767,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 	int neutralCapturableCount = 0;
 	int neutralCashDerrickCount = 0;
+	bool hasKnownHostileImmuneCapturable = false;
+	bool hasKnownHostileDestructibleBld = false;
 
 	// The resource hoarder (Expert 6) also counts visible enemy oil derricks as engineer work.
 	auto const pHoarderExt = HouseExt::Fetch(pHouse);
@@ -8774,17 +8776,34 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 	for (auto const pMapBld : BuildingClass::Array)
 	{
-		if (!pMapBld || pMapBld->InLimbo || !pMapBld->IsAlive || !pMapBld->Type || !pMapBld->Owner
-			|| !pMapBld->Type->Capturable)
-		{
+		if (!pMapBld || pMapBld->InLimbo || !pMapBld->IsAlive || !pMapBld->Type || !pMapBld->Owner)
 			continue;
+
+		const bool isHostile = pMapBld->Owner != pHouse && !pHouse->IsAlliedWith(pMapBld->Owner)
+			&& !pMapBld->Owner->IsNeutral();
+
+		if (isHostile && !pMapBld->Type->Insignificant && !pMapBld->Type->InvisibleInGame
+			&& IsEnemyBuildingKnown(pHouse, pMapBld))
+		{
+			if (pMapBld->Type->Immune && pMapBld->Type->Capturable)
+			{
+				hasKnownHostileImmuneCapturable = true;
+			}
+			else if (!pMapBld->Type->Immune && !pMapBld->Type->Wall && !pMapBld->Type->FirestormWall
+				&& !pMapBld->Type->Gate && !pMapBld->Type->LaserFence && !pMapBld->Type->LaserFencePost)
+			{
+				hasKnownHostileDestructibleBld = true;
+			}
 		}
+
+		if (!pMapBld->Type->Capturable)
+			continue;
 
 		const bool isCashDerrick = pMapBld->Type->ProduceCashAmount > 0 || pMapBld->Type->ProduceCashStartup > 0;
 		// Fog-fair: only neutral techs this house has seen (and still remembers as neutral).
 		const bool isNeutral = pMapBld->Owner->IsNeutral() && IsKnownNeutralTech(pHouse, pMapBld);
-		const bool isVisibleEnemyDerrick = resourceHoarder && isCashDerrick && !pMapBld->Owner->IsNeutral() && pMapBld->Owner != pHouse
-			&& !pHouse->IsAlliedWith(pMapBld->Owner) && IsCellVisibleToAI(pHouse, pMapBld->GetCell());
+		const bool isVisibleEnemyDerrick = resourceHoarder && isCashDerrick && isHostile
+			&& IsCellVisibleToAI(pHouse, pMapBld->GetCell());
 
 		if (isNeutral || isVisibleEnemyDerrick)
 		{
@@ -9337,6 +9356,57 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		|| strandedIslandBarracks
 		|| (islandInfantryQueueFull && pHouse->OwnedInfantry - garrisonedInfantry >= IslandQueueInfantry);
 
+	// Force a capture Engineer whenever a known hostile immune capturable objective exists
+	// (e.g. Capture The Flag): at least 1 immediately, and up to 2 when no destructible enemy
+	// buildings remain so the match can always finish cleanly.
+	const bool needObjectiveEngineer = hasKnownHostileImmuneCapturable && pHouse->NumBarracks > 0
+		&& (ownedEngineers == 0 || (ownedEngineers < 2 && !hasKnownHostileDestructibleBld));
+
+	if (needObjectiveEngineer)
+	{
+		int bestObjEngIdx = -1;
+		int bestObjEngCost = INT_MAX;
+
+		if (inProgressInfIdx >= 0 && inProgressInfIdx < InfantryTypeClass::Array.Count)
+		{
+			auto const pInProgInf = InfantryTypeClass::Array.GetItem(inProgressInfIdx);
+
+			if (pInProgInf && IsCaptureInfantryType(pInProgInf) && CanBuildUnderHumanRules(pHouse, pInProgInf)
+				&& !PracticeRefusesType(pHouse, pInProgInf))
+			{
+				bestObjEngIdx = inProgressInfIdx;
+			}
+		}
+
+		if (bestObjEngIdx < 0)
+		{
+			for (auto const pInf : InfantryTypeClass::Array)
+			{
+				if (!pInf || !IsCaptureInfantryType(pInf) || !CanBuildUnderHumanRules(pHouse, pInf)
+					|| PracticeRefusesType(pHouse, pInf))
+				{
+					continue;
+				}
+
+				if (IsProductionBanned(pHouse, 2, pInf->ArrayIndex))
+					continue;
+
+				const int engCost = pInf->GetActualCost(pHouse);
+
+				if (engCost < bestObjEngCost)
+				{
+					bestObjEngCost = engCost;
+					bestObjEngIdx = pInf->ArrayIndex;
+				}
+			}
+		}
+
+		if (bestObjEngIdx >= 0)
+			bestInfIdx = bestObjEngIdx;
+	}
+
+	const bool keepObjectiveEngineer = hasKnownHostileImmuneCapturable && ownedEngineers < 2;
+
 	// Only pause secondary queues to ration finite credits when all income
 	// sources are lost (!hasActiveUnitIncome) or when the base is saturated
 	if (!hasActiveUnitIncome
@@ -9346,7 +9416,7 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		|| baseInfantrySaturated)
 	{
 		if (bestInfIdx < 0 || !IsCaptureInfantryType(InfantryTypeClass::Array.GetItem(bestInfIdx))
-			|| ownedEngineers >= std::max(1, neutralCashDerrickCount))
+			|| (!keepObjectiveEngineer && ownedEngineers >= std::max(1, neutralCashDerrickCount)))
 		{
 			bestInfIdx = -1; // Zero-Income Emergency: ration remaining finite credits to
 							// recover Refinery/Harvester/MCV or capture an Oil Derrick!

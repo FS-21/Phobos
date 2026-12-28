@@ -3356,7 +3356,6 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 	static bool checkingCoastalShipyardFit = false;
 
 	if (!checkingCoastalShipyardFit && useV2Placement && !hasV2Directive && !isNavalBld && !pBuildingType->ConstructionYard
-		&& pHouse->NumShipyards == 0
 		&& (pBuildingType->BaseNormal || pBuildingType->IsBaseDefense || BuildingTypeExt::IsAIBaseNormal(pBuildingType)))
 	{
 		CellStruct coastalAnchor = CellStruct::Empty;
@@ -3365,36 +3364,64 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 		if (NeuralAIv2::QueryActiveNavalYardDirectiveForPlacement(pHouse, coastalAnchor, coastalZone)
 			&& coastalAnchor != CellStruct::Empty)
 		{
-			bool waterWithinShipyardAdj = false;
-			checkingCoastalShipyardFit = true;
+			bool allowCrawlForAnchor = pHouse->NumShipyards == 0;
 
-			for (auto const pBT : BuildingTypeClass::Array)
+			if (!allowCrawlForAnchor)
 			{
-				if (!pBT || !pBT->Selectable || pBT->Factory != AbstractType::UnitType || !pBT->Naval)
-					continue;
+				allowCrawlForAnchor = true;
 
-				if (HouseExt::IsDisabledFromShell(pHouse, pBT)
-					|| NeuralAI::PracticeRefusesFactoryType(pHouse, pBT)
-					|| !CanBuildUnderHumanRules(pHouse, pBT))
+				for (auto const pOwnB : pHouse->Buildings)
 				{
-					continue;
-				}
+					if (!pOwnB || pOwnB->InLimbo || !pOwnB->IsAlive || !pOwnB->Type
+						|| pOwnB->Type->Factory != AbstractType::UnitType || !pOwnB->Type->Naval)
+					{
+						continue;
+					}
 
-				if (NeuralAI::FindSpatialTetrisBuildCell(pHouse, pBT) != CellStruct::Empty)
-				{
-					waterWithinShipyardAdj = true;
-					break;
+					if (pOwnB->GetMapCoords().DistanceFrom(coastalAnchor) <= 16.0)
+					{
+						allowCrawlForAnchor = false;
+						break;
+					}
 				}
 			}
 
-			checkingCoastalShipyardFit = false;
-
-			if (!waterWithinShipyardAdj)
+			if (allowCrawlForAnchor)
 			{
-				hasV2Directive = true;
-				v2CoastalCrawlActive = true;
-				v2DirectiveAnchor = coastalAnchor;
-				v2DirectiveZone = coastalZone;
+				bool waterWithinShipyardAdj = false;
+				checkingCoastalShipyardFit = true;
+
+				for (auto const pBT : BuildingTypeClass::Array)
+				{
+					if (!pBT || !pBT->Selectable || pBT->Factory != AbstractType::UnitType || !pBT->Naval)
+						continue;
+
+					if (HouseExt::IsDisabledFromShell(pHouse, pBT)
+						|| NeuralAI::PracticeRefusesFactoryType(pHouse, pBT)
+						|| !CanBuildUnderHumanRules(pHouse, pBT))
+					{
+						continue;
+					}
+
+					const CellStruct fitCell = NeuralAI::FindSpatialTetrisBuildCell(pHouse, pBT);
+
+					if (fitCell != CellStruct::Empty
+						&& (pHouse->NumShipyards == 0 || fitCell.DistanceFrom(coastalAnchor) <= 18.0))
+					{
+						waterWithinShipyardAdj = true;
+						break;
+					}
+				}
+
+				checkingCoastalShipyardFit = false;
+
+				if (!waterWithinShipyardAdj)
+				{
+					hasV2Directive = true;
+					v2CoastalCrawlActive = true;
+					v2DirectiveAnchor = coastalAnchor;
+					v2DirectiveZone = coastalZone;
+				}
 			}
 		}
 	}
@@ -4524,10 +4551,97 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 		return chosen;
 	};
 	std::vector<int> strategicWaterZones;
+	std::vector<int> ownShipyardWaterZones;
 	if (isNavalBld)
 	{
 		const bool isV2NavalPlace = NeuralAIv2::UseV2Commander(pHouse);
 		int scannedLandEnemyBlds = 0;
+
+		for (auto const pOwnB : pHouse->Buildings)
+		{
+			if (!pOwnB || pOwnB->InLimbo || !pOwnB->IsAlive || !pOwnB->Type
+				|| pOwnB->Type->Factory != AbstractType::UnitType || !pOwnB->Type->Naval)
+			{
+				continue;
+			}
+
+			int owz = ObjectZone(pOwnB, MovementZone::Water);
+
+			if (owz <= 1)
+			{
+				const CellStruct obc = pOwnB->GetMapCoords();
+
+				for (int dy = -2; dy <= 2 && owz <= 1; ++dy)
+				{
+					for (int dx = -2; dx <= 2; ++dx)
+					{
+						const CellStruct wc { static_cast<short>(obc.X + dx), static_cast<short>(obc.Y + dy) };
+
+						if (!MapClass::Instance.CoordinatesLegal(wc))
+							continue;
+
+						const int z = MapClass::Instance.GetMovementZoneType(wc, MovementZone::Water, false);
+
+						if (z > 1)
+						{
+							owz = z;
+							break;
+						}
+					}
+				}
+			}
+
+			if (owz >= 0)
+			{
+				bool alreadyInOwn = false;
+
+				for (size_t wi = 0; wi < ownShipyardWaterZones.size(); ++wi)
+				{
+					if (ownShipyardWaterZones[wi] == owz)
+					{
+						alreadyInOwn = true;
+						break;
+					}
+				}
+
+				if (!alreadyInOwn)
+					ownShipyardWaterZones.push_back(owz);
+			}
+		}
+
+		if (isV2NavalPlace && hasV2Directive && v2DirectiveAnchor != CellStruct::Empty)
+		{
+			for (int dy = -3; dy <= 3; ++dy)
+			{
+				for (int dx = -3; dx <= 3; ++dx)
+				{
+					const CellStruct wc { static_cast<short>(v2DirectiveAnchor.X + dx), static_cast<short>(v2DirectiveAnchor.Y + dy) };
+
+					if (!MapClass::Instance.CoordinatesLegal(wc))
+						continue;
+
+					const int dwz = MapClass::Instance.GetMovementZoneType(wc, MovementZone::Water, false);
+					auto const pWC = MapClass::Instance.TryGetCellAt(wc);
+
+					if (dwz > 1 && pWC && pWC->LandType == LandType::Water && !pWC->ContainsBridge())
+					{
+						bool alreadyInStrat = false;
+
+						for (size_t si = 0; si < strategicWaterZones.size(); ++si)
+						{
+							if (strategicWaterZones[si] == dwz)
+							{
+								alreadyInStrat = true;
+								break;
+							}
+						}
+
+						if (!alreadyInStrat)
+							strategicWaterZones.push_back(dwz);
+					}
+				}
+			}
+		}
 
 		for (auto const pEB : BuildingClass::Array)
 		{
@@ -4640,9 +4754,25 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 				if (placingCaptureBarracks && MapClass::Instance.GetMovementZoneType(candidate, MovementZone::Normal, false) != captureSiteZone)
 					continue;
 
-				// Naval structures only on useful water (no enclosed ponds).
+				// Naval structures only on useful water (no enclosed ponds), unless a strategic
+				// enemy naval basin sits in this water zone.
 				if (isNavalBld && !IsUsefulWaterCell(candidate))
-					continue;
+				{
+					const int candWz = MapClass::Instance.GetMovementZoneType(candidate, MovementZone::Water, false);
+					bool inStrategicZone = false;
+
+					for (size_t si = 0; si < strategicWaterZones.size(); ++si)
+					{
+						if (strategicWaterZones[si] == candWz)
+						{
+							inStrategicZone = true;
+							break;
+						}
+					}
+
+					if (!inStrategicZone)
+						continue;
+				}
 
 				// Never across a channel: both opposite sides of the footprint closed (less than half
 				// open water in the 2-cell strip beside it) means it would cut the waterway (match
@@ -5087,7 +5217,8 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 
 					// Expert 4 (Naval) -> Expert 1 (BaseBuild) Strategic Water-Body Signaling:
 					// Prefer placing Naval Yards in water bodies (MovementZone::Water) that contain
-					// enemy Naval Yards / warships or border enemy/resource islands, and penalize isolated inland ponds!
+					// enemy Naval Yards / warships or border enemy/resource islands, strongly favoring
+					// uncovered strategic basins over basins where we already have a Naval Yard.
 					if (!strategicWaterZones.empty())
 					{
 						const int candWaterZone
@@ -5097,10 +5228,26 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 							const bool isStrategicSea
 								= std::find(strategicWaterZones.begin(), strategicWaterZones.end(), candWaterZone)
 								!= strategicWaterZones.end();
+
 							if (isStrategicSea)
-								spatialScore += 3500;
+							{
+								bool alreadyCoveredByOwnYard = false;
+
+								for (size_t wi = 0; wi < ownShipyardWaterZones.size(); ++wi)
+								{
+									if (ownShipyardWaterZones[wi] == candWaterZone)
+									{
+										alreadyCoveredByOwnYard = true;
+										break;
+									}
+								}
+
+								spatialScore += alreadyCoveredByOwnYard ? 3500 : 7500;
+							}
 							else
+							{
 								spatialScore -= 6000;
+							}
 						}
 					}
 				}
