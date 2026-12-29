@@ -2173,6 +2173,7 @@ namespace NeuralAIv2
 		int ownedGroundDefenses = 0;
 		int ownedAADefenses = 0;
 		int ownedAntiAirCapableDefs = 0;
+		int ownGroundNavalAACap = 0;
 		int ownedTankBunkers = 0;
 		int emptyOwnedTankBunkers = 0;
 		int ownedBattleBunkers = 0;
@@ -2238,7 +2239,10 @@ namespace NeuralAIv2
 					ownedGroundDefenses++;
 
 				if (CanDefenseShootAirV2(pBld->Type))
+				{
 					ownedAntiAirCapableDefs++;
+					ownGroundNavalAACap += GetCombatValueV2(pBld->Type, true);
+				}
 			}
 
 			if (pBld->Type->Bunker)
@@ -2361,6 +2365,7 @@ namespace NeuralAIv2
 		int knownHostileUnderwaterUnits = 0;
 		int knownHostileNavalUnits = 0;
 		int knownHostileAirUnits = 0;
+		int liveSeenEnemyAirVal = 0;
 		int knownHostileGroundUnits = 0;
 		int scannedBombardBlds = 0;
 		bool hasUndefeatedHostile = false;
@@ -2509,6 +2514,12 @@ namespace NeuralAIv2
 			if (!IsCellKnownToV2(pHouse, ec))
 				continue;
 
+			if (pEU->Type->Spawns != nullptr && pEU->Type->Spawns->WhatAmI() == AbstractType::AircraftType)
+			{
+				enemyAirPresent = true;
+				liveSeenEnemyAirVal += std::max(400, std::max(1, pEU->Type->SpawnsNumber) * 300);
+			}
+
 			if (pEU->Type->Underwater)
 				++knownHostileUnderwaterUnits;
 
@@ -2524,6 +2535,8 @@ namespace NeuralAIv2
 			else if (pEU->Type->ConsideredAircraft || pEU->Type->JumpJet || pEU->Type->MovementZone == MovementZone::Fly)
 			{
 				++knownHostileAirUnits;
+				enemyAirPresent = true;
+				liveSeenEnemyAirVal += std::max(250, pEU->Type->Cost / 2);
 			}
 			else
 			{
@@ -2546,15 +2559,20 @@ namespace NeuralAIv2
 				continue;
 
 			if (pEI->Type->JumpJet || pEI->Type->ConsideredAircraft || pEI->Type->MovementZone == MovementZone::Fly)
+			{
 				++knownHostileAirUnits;
+				enemyAirPresent = true;
+				liveSeenEnemyAirVal += std::max(200, pEI->Type->Cost / 2);
+			}
 			else
+			{
 				++knownHostileGroundUnits;
+			}
 		}
 
 		for (auto const pEA : AircraftClass::Array)
 		{
 			if (!pEA || !pEA->IsAlive || pEA->InLimbo || !pEA->Type || pEA->Type->Insignificant
-				|| pEA->SpawnOwner != nullptr
 				|| !pEA->Owner || pEA->Owner == pHouse || pEA->Owner->IsNeutral() || pHouse->IsAlliedWith(pEA->Owner))
 			{
 				continue;
@@ -2566,18 +2584,25 @@ namespace NeuralAIv2
 			if (!IsCellKnownToV2(pHouse, pEA->GetMapCoords()))
 				continue;
 
+			enemyAirPresent = true;
+
+			if (pEA->SpawnOwner != nullptr)
+			{
+				liveSeenEnemyAirVal += 250;
+				continue;
+			}
+
 			++knownHostileAirUnits;
+			liveSeenEnemyAirVal += std::max(300, pEA->Type->Cost / 2);
 		}
 
-		knownEnemyAirVal = std::max(knownEnemyAirVal, nodeEnemyAirSum) + knownEnemyAirBases * 1000;
+		knownEnemyAirVal = std::max({ knownEnemyAirVal, nodeEnemyAirSum, liveSeenEnemyAirVal }) + knownEnemyAirBases * 1000;
 		const int enemyKnownShipsVal = std::max(std::max<int>(0, graph.Intel.EnemyCategoryVal[3]), nodeEnemyNavalSum);
 		const int knownEnemyNavalVal = enemyKnownShipsVal + knownEnemyNavalBases * 800;
 		const int pureAntiShipBudget = std::max(5000, knownEnemyNavalVal * 2);
 		const bool enemyNavalIntelPresent = knownEnemyNavalVal > 0 || knownEnemyNavalBases > 0
 			|| !enemyNavalWaterZones.empty();
-		const bool severeAirDeficit = enemyAirPresent
-			&& knownEnemyAirVal >= 1200
-			&& force.OwnAACapacity < knownEnemyAirVal;
+		bool severeAirDeficit = false;
 
 		// Propagate naval reachability across destroyable low bridges (a fleet can blow a low bridge to pass through)
 		NeuralAIv1Muscles::ExpandDestroyableLowBridgeZonesForV2(pHouse, enemyNavalWaterZones, minEnemyBldDistByWaterZone);
@@ -2793,6 +2818,7 @@ namespace NeuralAIv2
 		int ownedMindControlInf = 0;
 		int ownedHealerInf = 0;
 		int ownedAAOnlyInf = 0;
+		int ownedMobileAAInf = 0;
 		int ownedCombatInf = 0;
 
 		for (auto const pInf : InfantryClass::Array)
@@ -2848,6 +2874,12 @@ namespace NeuralAIv2
 			{
 				ownedCombatInf++;
 
+				if (CanUnitShootAirV2(pInf->Type))
+				{
+					ownedMobileAAInf++;
+					ownGroundNavalAACap += GetCombatValueV2(pInf->Type, true);
+				}
+
 				if (IsAAOnlyTechnoTypeV2(pInf->Type))
 					ownedAAOnlyInf++;
 			}
@@ -2858,6 +2890,7 @@ namespace NeuralAIv2
 		int ownedParasiteOrSuicideVeh = 0;
 		int ownedMindControlVeh = 0;
 		int ownedAAOnlyUnits = 0;
+		int ownedMobileAAVehs = 0;
 		int ownedCombatVehs = 0;
 		int ownedBunkerableTanks = 0;
 		int mobileRefineryUnits = 0;
@@ -2909,6 +2942,14 @@ namespace NeuralAIv2
 					const int mcvSize = std::clamp(static_cast<int>(pUnit->Type->TechnoTypeClass::Size), 1, 15);
 					waitingFerryMcvSize = std::max(waitingFerryMcvSize, mcvSize);
 				}
+			}
+
+			if (!isHarv && !isMcv && !IsBaseDeployerUnitV2(pUnit->Type) && CanUnitShootAirV2(pUnit->Type))
+			{
+				ownGroundNavalAACap += GetCombatValueV2(pUnit->Type, true);
+
+				if (!pUnit->Type->Naval && !IsUnitCarryallV2(pUnit->Type))
+					ownedMobileAAVehs++;
 			}
 
 			if (IsUnitCarryallV2(pUnit->Type))
@@ -3010,6 +3051,11 @@ namespace NeuralAIv2
 					ownedAAOnlyUnits++;
 			}
 		}
+
+		const int effectiveOwnAACap = std::min(force.OwnAACapacity, ownGroundNavalAACap);
+		severeAirDeficit = enemyAirPresent
+			&& knownEnemyAirVal >= 1200
+			&& effectiveOwnAACap < knownEnemyAirVal;
 
 		// Account for in-flight transport builds in Q2, Q3, and Q4 so sibling queues see pending capacity
 		for (const size_t uq : { 2u, 3u })
@@ -4750,9 +4796,9 @@ namespace NeuralAIv2
 						barracksLegal.push_back(entry);
 				}
 
-				// Under severe active air deficit (e.g. enemy strike-aircraft swarm exceeding our total AA capacity),
-				// never spend Q0's single building slot on ground-only turrets (such as GAVULC) while AA defenses are legal.
-				if (severeAirDeficit && effectiveRefineries >= 1
+				// Under severe active air deficit (e.g. enemy strike-aircraft or carrier swarm exceeding our real
+				// ground+naval AA capacity), never spend Q0's single building slot on ground-only turrets while AA defenses are legal.
+				if (severeAirDeficit && hasActiveIncome
 					&& (pHouse->NumBarracks > 0 || pHouse->NumWarFactories > 0))
 				{
 					bool hasLegalAADefense = false;
@@ -5071,6 +5117,41 @@ namespace NeuralAIv2
 				}
 				else if (!allLegal.empty())
 				{
+					const int desiredStaticAADefs = std::clamp(2 + knownEnemyAirVal / 1000, 3, 10);
+
+					if (severeAirDeficit && hasActiveIncome && !outPool.InBlackout
+						&& pHouse->NumWarFactories >= 1
+						&& !prioritizeNativeTechUnlockQ0
+						&& !prioritizeFirstShipyardQ0
+						&& !prioritizeBeachheadShipyardQ0
+						&& ownedAntiAirCapableDefs < desiredStaticAADefs)
+					{
+						bool hasAffordableAADef = false;
+
+						for (auto const& e : allLegal)
+						{
+							auto const* const pCandBld = static_cast<const BuildingTypeClass*>(e.Type);
+							const bool powerFits = !pCandBld || pCandBld->PowerDrain <= 0
+								|| (nominalPowerOutput - pHouse->PowerDrain >= pCandBld->PowerDrain + 50);
+
+							if (pCandBld && IsBaseDefenseStructV2(pCandBld) && CanDefenseShootAirV2(pCandBld)
+								&& e.Cost <= money && powerFits)
+							{
+								hasAffordableAADef = true;
+								break;
+							}
+						}
+
+						if (hasAffordableAADef)
+						{
+							std::erase_if(allLegal, [](const V2CandEntry& e)
+							{
+								auto const* const pCandBld = static_cast<const BuildingTypeClass*>(e.Type);
+								return !e.IsInProgress && (!pCandBld || !IsBaseDefenseStructV2(pCandBld) || !CanDefenseShootAirV2(pCandBld));
+							});
+						}
+					}
+
 					int minAllCost = INT32_MAX;
 
 					for (auto const& e : allLegal)
@@ -5623,6 +5704,37 @@ namespace NeuralAIv2
 								&& !(needBridgeEngineer && pInfType->Engineer)
 								&& !IsAmphibiousAntiSubV2(e.Type)
 								&& !e.Type->Sensors && e.Type->SensorsSight <= 0;
+						});
+					}
+				}
+
+				const int desiredMobileAAInf = std::clamp(knownEnemyAirVal / 500, 4, 16);
+
+				if (severeAirDeficit && !savingForSoleMcv && !earlyRefExpandReserve
+					&& !(remnantNeedAntiSub && homeQuietForRemnant)
+					&& ownedMobileAAInf < desiredMobileAAInf
+					&& ownedMobileAAInf * 100 < (ownedCombatInf + 6) * 40
+					&& !legal.empty())
+				{
+					bool hasBuildAAInf = false;
+
+					for (auto const& e : legal)
+					{
+						if (e.Type && CanUnitShootAirV2(e.Type) && e.Cost <= std::max(money, 1000))
+						{
+							hasBuildAAInf = true;
+							break;
+						}
+					}
+
+					if (hasBuildAAInf)
+					{
+						std::erase_if(legal, [needBridgeEngineer, needObjectiveEngineer](const V2CandEntry& e)
+						{
+							const auto* const pInfType = static_cast<const InfantryTypeClass*>(e.Type);
+							return !e.IsInProgress && e.Type
+								&& !((needBridgeEngineer || needObjectiveEngineer) && pInfType->Engineer)
+								&& !CanUnitShootAirV2(e.Type);
 						});
 					}
 				}
@@ -6203,13 +6315,21 @@ namespace NeuralAIv2
 				}
 				else
 				{
-					if (remnantNeedAntiAir && homeQuietForRemnant && !vehLegal.empty())
+					const int desiredMobileAAVehs = std::clamp(knownEnemyAirVal / 700, 3, 14);
+					const bool activeCombatNeedAAVeh = severeAirDeficit
+						&& !needSoleMcv && !savingForSoleMcv && !harvStarveUnlockQ2
+						&& !(remnantNeedAntiSub && homeQuietForRemnant)
+						&& ownedMobileAAVehs < desiredMobileAAVehs
+						&& ownedMobileAAVehs * 100 < (ownedCombatVehs + 4) * 35;
+
+					if (((remnantNeedAntiAir && homeQuietForRemnant) || activeCombatNeedAAVeh) && !vehLegal.empty())
 					{
 						bool hasBuildAAVeh = false;
 
 						for (auto const& e : vehLegal)
 						{
-							if (CanUnitShootAirV2(e.Type))
+							if (CanUnitShootAirV2(e.Type)
+								&& (!activeCombatNeedAAVeh || e.Cost <= std::max(money, 1500)))
 							{
 								hasBuildAAVeh = true;
 								break;
@@ -6232,6 +6352,7 @@ namespace NeuralAIv2
 					if (!needSoleMcv && !savingForSoleMcv && !harvStarveUnlockQ2
 						&& !(remnantNeedAntiSub && homeQuietForRemnant)
 						&& !(remnantNeedAntiAir && homeQuietForRemnant)
+						&& !activeCombatNeedAAVeh
 						&& ownedCombatVehs >= 8 && vehLegal.size() > 1u)
 					{
 						auto isMonotonyCombatVeh = [](const UnitTypeClass* pUT) noexcept -> bool
@@ -6508,6 +6629,40 @@ namespace NeuralAIv2
 								return pShipType && !IsTransportUnitV2(pShipType) && !pShipType->DeploysInto
 									&& !CanUnitHitUnderwaterV2(pShipType)
 									&& !pShipType->Sensors && pShipType->SensorsSight <= 0;
+							});
+						}
+					}
+
+					const int desiredNavalAABoats = std::clamp(knownEnemyAirVal / 900, 2, 8);
+
+					if (severeAirDeficit && !(remnantNeedAntiSub && homeQuietForRemnant)
+						&& ownedNavalAABoats < desiredNavalAABoats
+						&& !shipLegal.empty())
+					{
+						bool hasBuildAAShip = false;
+
+						for (auto const& e : shipLegal)
+						{
+							auto const* const pShipType = static_cast<const UnitTypeClass*>(e.Type);
+
+							if (pShipType && !IsTransportUnitV2(pShipType) && !pShipType->DeploysInto
+								&& CanUnitShootAirV2(pShipType) && e.Cost <= std::max(money, 2000))
+							{
+								hasBuildAAShip = true;
+								break;
+							}
+						}
+
+						if (hasBuildAAShip)
+						{
+							std::erase_if(shipLegal, [](const V2CandEntry& e)
+							{
+								if (e.IsInProgress)
+									return false;
+
+								auto const* const pShipType = static_cast<const UnitTypeClass*>(e.Type);
+								return pShipType && !IsTransportUnitV2(pShipType) && !pShipType->DeploysInto
+									&& !CanUnitShootAirV2(pShipType);
 							});
 						}
 					}

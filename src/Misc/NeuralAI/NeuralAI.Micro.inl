@@ -10103,9 +10103,10 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			if (pType->Cloakable && pUnit->GetHealthPercentage() < 0.45 && homeCoords != CellStruct::Empty
 				&& pUnit->CurrentMission != Mission::Move)
 			{
-				if (auto const pHC = MapClass::Instance.TryGetCellAt(homeCoords))
+				if (auto const pSafeSea = CapitalSeaRallyCell(pHouse, MapClass::Instance.TryGetCellAt(homeCoords));
+					pSafeSea && pUnit->GetMapCoords().DistanceFrom(pSafeSea->MapCoords) > 10.0)
 				{
-					pUnit->SetDestination(pHC, true);
+					pUnit->SetDestination(pSafeSea, true);
 
 					pUnit->QueueMission(Mission::Move, true);
 					NoteOrderCaller(pUnit, "move");
@@ -16846,7 +16847,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// it can set out with too few again (user, 2026-12-02: «Sí, todas», decision 6, 1A).
 		auto const sendLetGoShipHome = [pHouse](UnitClass* pShip)
 		{
-			auto const pRally = CapitalRallyCell(pHouse);
+			auto const pRally = CapitalSeaRallyCell(pHouse, CapitalRallyCell(pHouse));
 
 			if (!pRally || pShip->GetMapCoords().DistanceFrom(pRally->MapCoords) <= 8.0)
 				return false;
