@@ -1088,6 +1088,7 @@ namespace NeuralAIv2
 			bool NeedFirstShipyard { false };
 			bool ProtectBeachheadShipyard { false };
 			bool ProtectBankWarFactory { false };
+			bool ProtectBankBarracks { false };
 			bool CounterFleetPriority { false };
 		};
 
@@ -1265,6 +1266,9 @@ namespace NeuralAIv2
 				}
 
 				if (pFerryCtx->ProtectBankWarFactory && FactoryCapCategoryV2(pBld) == 1)
+					return true;
+
+				if (pFerryCtx->ProtectBankBarracks && FactoryCapCategoryV2(pBld) == 0)
 					return true;
 
 				return false;
@@ -1490,6 +1494,8 @@ namespace NeuralAIv2
 					bool hasHeavyMbt = false;
 					bool hasArtillery = false;
 					bool hasAntiInfVeh = false;
+					bool hasHeavyAirVeh = false;
+					bool hasHeavyShip = false;
 
 					for (auto const& sel : selected)
 					{
@@ -1545,6 +1551,16 @@ namespace NeuralAIv2
 								{
 									hasAntiInfVeh = true;
 								}
+								else if (role == V2RoleId::AirStrike
+									&& (pUnit->ConsideredAircraft || pUnit->BalloonHover || pUnit->JumpJet
+										|| pUnit->MovementZone == MovementZone::Fly))
+								{
+									hasHeavyAirVeh = true;
+								}
+							}
+							else if (!IsTransportUnitV2(pUnit) && !pUnit->DeploysInto && IsArmedNavalUnitV2(pUnit))
+							{
+								hasHeavyShip = true;
 							}
 						}
 					}
@@ -1594,6 +1610,8 @@ namespace NeuralAIv2
 					size_t bestHeavyMbtIdx = rawReal.size();
 					size_t bestArtyIdx = rawReal.size();
 					size_t bestAntiInfIdx = rawReal.size();
+					size_t bestHeavyAirVehIdx = rawReal.size();
+					size_t bestHeavyShipIdx = rawReal.size();
 
 					for (size_t i = 0; i < rawReal.size(); ++i)
 					{
@@ -1667,14 +1685,27 @@ namespace NeuralAIv2
 									{
 										bestAntiInfIdx = i;
 									}
+									else if (!hasHeavyAirVeh && role == V2RoleId::AirStrike
+										&& (pUnit->ConsideredAircraft || pUnit->BalloonHover || pUnit->JumpJet
+											|| pUnit->MovementZone == MovementZone::Fly)
+										&& betterHeavyPick(i, bestHeavyAirVehIdx))
+									{
+										bestHeavyAirVehIdx = i;
+									}
 								}
+							}
+							else if (!hasHeavyShip && !IsTransportUnitV2(pUnit) && !pUnit->DeploysInto
+								&& IsArmedNavalUnitV2(pUnit) && betterHeavyPick(i, bestHeavyShipIdx))
+							{
+								bestHeavyShipIdx = i;
 							}
 						}
 					}
 
-					const size_t protectOrder[11] {
+					const size_t protectOrder[13] {
 						bestPowerIdx, bestRefIdx, bestWfIdx, bestBarIdx, bestAADefIdx, bestHarvIdx,
-						bestFastMbtIdx, bestHeavyMbtIdx, bestArtyIdx, bestMobAAIdx, bestAntiInfIdx
+						bestFastMbtIdx, bestHeavyMbtIdx, bestHeavyAirVehIdx, bestArtyIdx, bestMobAAIdx,
+						bestAntiInfIdx, bestHeavyShipIdx
 					};
 
 					for (size_t pickIdx : protectOrder)
@@ -1957,10 +1988,13 @@ namespace NeuralAIv2
 			{
 				ownedDockingAircraft++;
 
-				if (!pOwnAir->IsInAir()
+				const bool hasReadyAmmo = pOwnAir->Type->Ammo <= 0 || pOwnAir->Ammo > 0;
+
+				if (hasReadyAmmo
+					&& !pOwnAir->Target
 					&& (pOwnAir->CurrentMission == Mission::Guard
 						|| pOwnAir->CurrentMission == Mission::Sleep
-						|| (pOwnAir->CurrentMission == Mission::Area_Guard && !pOwnAir->Target)))
+						|| pOwnAir->CurrentMission == Mission::Area_Guard))
 				{
 					idleDockedAircraft++;
 				}
@@ -2008,6 +2042,7 @@ namespace NeuralAIv2
 		int ownedAntiAirCapableDefs = 0;
 		int ownedBunkers = 0;
 		int ownedAirpads = 0;
+		int ownedPureSilos = 0;
 		int ownedHarvesters = 0;
 		int ownsUndeployedMcv = 0;
 		int ownsIdleUndeployedMcv = 0;
@@ -2075,6 +2110,16 @@ namespace NeuralAIv2
 
 			if (IsAirpadStructV2(pBld->Type))
 				ownedAirpads++;
+
+			if (pBld->Type->Storage > 0 && !IsRefineryOrMinerBldV2(pBld->Type)
+				&& !(pBld->Type->PowerBonus > pBld->Type->PowerDrain && !pBld->Type->IsBaseDefense)
+				&& !HasResourceProductionV2(pBld->Type)
+				&& !pBld->Type->IsBaseDefense && pBld->Type->Factory == AbstractType::None
+				&& !pBld->Type->HasSuperWeapon() && !pBld->Type->Radar && !pBld->Type->SpySat
+				&& !pBld->Type->UnitRepair)
+			{
+				ownedPureSilos++;
+			}
 
 			const int cat = FactoryCapCategoryV2(pBld->Type);
 
@@ -3285,6 +3330,174 @@ namespace NeuralAIv2
 			}
 		}
 
+		// Enemy-island beachhead & forward-production tracker (100% fog-fair, mod-agnostic):
+		// detects off-home islands holding known enemy bases; when we hold a build hub there (via
+		// beachhead MCV or Engineer capture) lacking a local War Factory or Barracks, immediately
+		// arm ForwardFactory (Priority 5) so Q0 builds factories on the enemy island and Primary
+		// factory switching spawns new armies directly inside enemy territory instead of by boat.
+		std::vector<int> enemyIslandZones;
+		std::vector<int> enemyIslandOwnCombat;
+		bool hasEnemyIslandWarFactory = false;
+		bool enemyIslandNeedsWf = false;
+		bool enemyIslandNeedsBar = false;
+		bool needEnemyIslandBeachheadMcv = false;
+		CellStruct beachheadHubCell = CellStruct::Empty;
+		int beachheadHubZone = -1;
+
+		for (uint8_t ni = 1u; ni < graphNodes; ++ni)
+		{
+			const int nz = graph.NodeMeta[ni].GroundZone;
+
+			if (nz <= 1 || nz == homeGroundZone)
+				continue;
+
+			if ((graph.EdgeMatrix[0][ni] & (EdgeBit::SameGroundZone | EdgeBit::IntactBridge)) != 0u)
+				continue;
+
+			if (graph.NodeStats[ni].EnemyBuildingCost > 0
+				|| (graph.NodeMeta[ni].AnchorFlags & AnchorEnemyBase) != 0u)
+			{
+				if (!IsZoneInListV2(enemyIslandZones, nz))
+				{
+					enemyIslandZones.push_back(nz);
+					enemyIslandOwnCombat.push_back(0);
+				}
+			}
+		}
+
+		if (!enemyIslandZones.empty())
+		{
+			for (uint8_t ni = 1u; ni < graphNodes; ++ni)
+			{
+				const int nz = graph.NodeMeta[ni].GroundZone;
+
+				for (size_t ei = 0u; ei < enemyIslandZones.size(); ++ei)
+				{
+					if (enemyIslandZones[ei] == nz)
+					{
+						enemyIslandOwnCombat[ei] += graph.NodeStats[ni].OwnGroundPower;
+						break;
+					}
+				}
+			}
+
+			std::vector<bool> zoneHasHub(enemyIslandZones.size(), false);
+			std::vector<bool> zoneHasWf(enemyIslandZones.size(), false);
+			std::vector<bool> zoneHasBar(enemyIslandZones.size(), false);
+			std::vector<CellStruct> zoneHubCell(enemyIslandZones.size(), CellStruct::Empty);
+
+			for (auto const pOwnB : pHouse->Buildings)
+			{
+				if (!pOwnB || !pOwnB->IsAlive || pOwnB->InLimbo || !pOwnB->Type)
+					continue;
+
+				const CellStruct bc = pOwnB->GetMapCoords();
+				const int bz = MapClass::Instance.GetMovementZoneType(bc, MovementZone::Normal, pOwnB->OnBridge);
+
+				if (bz <= 1 || bz == homeGroundZone)
+					continue;
+
+				for (size_t ei = 0u; ei < enemyIslandZones.size(); ++ei)
+				{
+					if (enemyIslandZones[ei] != bz)
+						continue;
+
+					if (pOwnB->Type->ConstructionYard || pOwnB->Type->BaseNormal
+						|| BuildingTypeExt::IsAIBaseNormal(pOwnB->Type))
+					{
+						zoneHasHub[ei] = true;
+
+						if (zoneHubCell[ei] == CellStruct::Empty || pOwnB->Type->ConstructionYard)
+							zoneHubCell[ei] = bc;
+					}
+
+					if (pOwnB->Type->Factory == AbstractType::UnitType && !pOwnB->Type->Naval)
+					{
+						zoneHasWf[ei] = true;
+						hasEnemyIslandWarFactory = true;
+					}
+
+					if (pOwnB->Type->Factory == AbstractType::InfantryType)
+						zoneHasBar[ei] = true;
+
+					break;
+				}
+			}
+
+			const bool ownsAnyHeavyMcvCarrier = ownedCarryalls > 0 || ownedHeavyFerrySeats >= 3;
+
+			for (size_t ei = 0u; ei < enemyIslandZones.size(); ++ei)
+			{
+				if (zoneHasHub[ei])
+				{
+					if (!zoneHasWf[ei] || !zoneHasBar[ei])
+					{
+						if (!zoneHasWf[ei])
+							enemyIslandNeedsWf = true;
+
+						if (!zoneHasBar[ei])
+							enemyIslandNeedsBar = true;
+
+						if (beachheadHubCell == CellStruct::Empty && zoneHubCell[ei] != CellStruct::Empty)
+						{
+							beachheadHubCell = zoneHubCell[ei];
+							beachheadHubZone = enemyIslandZones[ei];
+						}
+					}
+				}
+				else if (ownsAnyHeavyMcvCarrier
+					&& (enemyIslandOwnCombat[ei] >= 1000 || (ownedCombatVehs + ownedCombatInf / 2) >= 18))
+				{
+					needEnemyIslandBeachheadMcv = true;
+				}
+			}
+		}
+
+		if ((enemyIslandNeedsWf || enemyIslandNeedsBar) && beachheadHubCell != CellStruct::Empty
+			&& beachheadHubZone > 1 && pHouse->ConYards.Count > 0)
+		{
+			const int32_t beachNowFrame = Unsorted::CurrentFrame;
+			ZoneBuildDirective fwdDir {};
+			fwdDir.TaskId = 0u;
+			fwdDir.TargetNodeId = 251u;
+			fwdDir.Kind = V2BuildDirectiveKind::ForwardFactory;
+			fwdDir.Priority = 5u;
+			fwdDir.AnchorCell = beachheadHubCell;
+			fwdDir.GroundZone = beachheadHubZone;
+			fwdDir.CreatedFrame = beachNowFrame;
+			fwdDir.UntilFrame = beachNowFrame + 2400;
+			fwdDir.NoRoomUntilFrame = -1;
+			fwdDir.BuildingsPlaced = 0u;
+			fwdDir.BuildingsWanted = 2u;
+
+			if (pTaskState)
+			{
+				for (auto const& d : pTaskState->BuildDirectives)
+				{
+					if (d.Kind == V2BuildDirectiveKind::ForwardFactory
+						&& d.TargetNodeId == 251u
+						&& d.GroundZone == beachheadHubZone
+						&& d.UntilFrame > beachNowFrame
+						&& d.BuildingsPlaced < d.BuildingsWanted)
+					{
+						fwdDir.CreatedFrame = d.CreatedFrame;
+						fwdDir.BuildingsPlaced = d.BuildingsPlaced;
+						break;
+					}
+				}
+			}
+
+			SetZoneBuildDirective(pHouse, fwdDir);
+		}
+		else if (auto* const pTaskStateMut = GetHouseTaskState(pHouse))
+		{
+			for (auto& d : pTaskStateMut->BuildDirectives)
+			{
+				if (d.Kind == V2BuildDirectiveKind::ForwardFactory && d.TargetNodeId == 251u)
+					d.Kind = V2BuildDirectiveKind::None;
+			}
+		}
+
 		// Fog-fair Remnant-Cleanup Production mode: once every known hostile production/defense
 		// structure is gone (neutral captures like oil derricks do not block cleanup), focus
 		// production onto anti-sub/amphibious hunters, uncovered-basin Naval Yards, or AA.
@@ -3582,6 +3795,15 @@ namespace NeuralAIv2
 				|| (Unsorted::CurrentFrame >= 900 && exploredPctQ10 >= 80 && knownUncapturedCashTechs > 0));
 		const bool extremeOreScarcity = !hasLegalRefinery || groundOreExhausted;
 
+		const int storedTiberiumCredits = std::max(0, pHouse->OwnedTiberium.GetTotalValue());
+		const bool storageFill65 = houseUsesStorage && pHouse->TotalStorage > 0
+			&& static_cast<int64_t>(pHouse->OwnedTiberium.GetTotalAmount()) * 100LL
+				>= static_cast<int64_t>(pHouse->TotalStorage) * 65LL;
+		const bool storageFill75 = houseUsesStorage && pHouse->TotalStorage > 0
+			&& static_cast<int64_t>(pHouse->OwnedTiberium.GetTotalAmount()) * 100LL
+				>= static_cast<int64_t>(pHouse->TotalStorage) * 75LL;
+		const bool storageBurnPressure = storageFill65 && money >= 3500 && !outPool.InBlackout && !remnantFocusEcoAndProd;
+
 		// Q0: Buildings
 		if (pHouse->ConYards.Count > 0)
 		{
@@ -3652,11 +3874,27 @@ namespace NeuralAIv2
 			{
 				const bool hasBuildableWater = NeuralAIv1Muscles::HasBuildableWaterNearBase(pHouse);
 				const bool bankScaleAllowed = !campaignRestricted && !outPool.InBlackout && !remnantFocusEcoAndProd;
-				const int wantedBankWfs = bankScaleAllowed
+				const int rawWantedBankWfs = bankScaleAllowed
 					? std::min(facCatCaps[1],
-						(money >= 30000) ? 6 : ((money >= 12000) ? 4 : ((money >= 6000 && effectiveRefineries >= 4) ? 2 : 0)))
+						storageBurnPressure
+							? ((money >= 15000) ? 6 : ((money >= 7000) ? 4 : 2))
+							: ((money >= 25000) ? 6 : ((money >= 10000) ? 4 : ((money >= 5000 && effectiveRefineries >= 3) ? 2 : 0))))
 					: 0;
+				const int wantedBankWfs = (enemyIslandNeedsWf && !campaignRestricted && !outPool.InBlackout)
+					? std::max(rawWantedBankWfs, std::min(facCatCaps[1], pHouse->NumWarFactories + 1))
+					: rawWantedBankWfs;
 				const bool needBankWarFactory = wantedBankWfs > 0 && pHouse->NumWarFactories < wantedBankWfs
+					&& pHouse->NumConYards > 0;
+				const int rawWantedBankBarracks = bankScaleAllowed
+					? std::min(facCatCaps[0],
+						storageBurnPressure
+							? ((money >= 18000) ? 4 : ((money >= 9000) ? 3 : ((money >= 4500) ? 2 : 0)))
+							: ((money >= 30000) ? 4 : ((money >= 16000) ? 3 : ((money >= 8000 && effectiveRefineries >= 4) ? 2 : 0))))
+					: 0;
+				const int wantedBankBarracks = (enemyIslandNeedsBar && !campaignRestricted && !outPool.InBlackout)
+					? std::max(rawWantedBankBarracks, std::min(facCatCaps[0], pHouse->NumBarracks + 1))
+					: rawWantedBankBarracks;
+				const bool needBankBarracks = wantedBankBarracks > 0 && pHouse->NumBarracks < wantedBankBarracks
 					&& pHouse->NumConYards > 0;
 				const bool activeNavalContest = contestWaterOrBeachhead
 					&& (seaBlockadedOrContested || mapNeedsWaterTransport || hasActiveWaterCrossingNeed);
@@ -3670,8 +3908,9 @@ namespace NeuralAIv2
 				const int wantedBankYards = bankScaleAllowed ? std::min(facCatCaps[2], rawWantedBankYards) : 0;
 				const bool needBankShipyard = wantedBankYards > 0 && pHouse->NumShipyards < wantedBankYards
 					&& hasBuildableWater && pHouse->NumConYards > 0;
-				const bool factoryBankBottleneck = bankScaleAllowed && (money >= 10000) && (effectiveRefineries >= 6)
-					&& (needBankWarFactory || needBankShipyard);
+				const bool factoryBankBottleneck = bankScaleAllowed
+					&& (needBankWarFactory || needBankBarracks || needBankShipyard)
+					&& (money >= 12000 || (money >= 5000 && (effectiveRefineries >= 4 || storageBurnPressure)));
 				const bool needBlockadeBeachheadYards = bankScaleAllowed
 					&& seaBlockadedOrContested
 					&& mapNeedsWaterTransport
@@ -3685,6 +3924,7 @@ namespace NeuralAIv2
 					ferryCtx.ProtectBeachheadShipyard = true;
 
 				ferryCtx.ProtectBankWarFactory = needBankWarFactory;
+				ferryCtx.ProtectBankBarracks = needBankBarracks;
 				bool hasLegalWarFactory = false;
 
 				if (pHouse->NumWarFactories == 0)
@@ -3872,12 +4112,17 @@ namespace NeuralAIv2
 						&& !pBld->IsBaseDefense && pBld->Factory == AbstractType::None
 						&& !pBld->HasSuperWeapon() && !pBld->Radar && !pBld->SpySat && !pBld->UnitRepair;
 
-					// Storage Silo Guard (TO-DO #5): allow Silos only on Refinery.UseStorage=yes mods when storage >= 75% full
+					// Storage Silo Guard: allow pure storage silos on Refinery.UseStorage=yes mods while
+					// silos are >= 75% full up to 50,000 stored credits (safety fuse 20 silos). When storage
+					// already holds >= 15,000 credits and factoryBankBottleneck is active, prioritize building
+					// War Factories / Barracks first so surplus ore is burned into combat units instead of lost.
 					if (!isInProg && isPureSilo)
 					{
-						const bool storageNearlyFull = houseUsesStorage && pHouse->TotalStorage > 0
-							&& static_cast<int64_t>(pHouse->OwnedTiberium.GetTotalAmount()) * 100LL
-								>= static_cast<int64_t>(pHouse->TotalStorage) * 75LL;
+						const bool preferFactoryBurnFirst = factoryBankBottleneck && storedTiberiumCredits >= 15000;
+						const bool storageNearlyFull = storageFill75
+							&& storedTiberiumCredits < 50000
+							&& ownedPureSilos < 20
+							&& !preferFactoryBurnFirst;
 
 						if (!storageNearlyFull)
 							continue;
@@ -3963,8 +4208,11 @@ namespace NeuralAIv2
 						}
 					}
 
-					// Airpad / Helipad Dock-Demand Rule (v1 parity): never cap 1-dock helipads at 2; follow real
-					// pHouse->AirportDocks vs ownedDockingAircraft so air fleets scale freely while keeping free docks.
+					// Airpad / Helipad Real-Demand Rule: scale docks organically with active air usage.
+					// Armed idle aircraft (landed OR hovering in Guard/Area_Guard with no target) count as
+					// available unused air supply: once >= 6 armed aircraft sit unused, dock demand is 0.
+					// Keep a generous anti-runaway ceiling (32/24/16, 12 in remnant hunt) so active fleets
+					// scale freely while broken/edge mods can never spam 80+ helipads.
 					if (!isInProg && IsAirpadStructV2(pBld) && !isMissingCrossingPrereq)
 					{
 						if (pHouse->NumWarFactories == 0 && hasLegalWarFactory)
@@ -3976,11 +4224,15 @@ namespace NeuralAIv2
 						const int diffIdx = static_cast<int>(pHouse->GetAIDifficultyIndex());
 						const int airDocksFloor = diffIdx >= 2 ? 2 : 4;
 						const int wantedFreeDocks = diffIdx >= 2 ? 1 : 2;
+						const int maxAirDocks = remnantFocusEcoAndProd
+							? 12
+							: (diffIdx >= 2 ? 16 : (diffIdx == 1 ? 24 : 32));
 						const int freeAirDocks = pHouse->AirportDocks - ownedDockingAircraft;
 						const bool needsMoreDocks = (pHouse->AirportDocks < airDocksFloor)
-							|| (freeAirDocks < wantedFreeDocks && idleDockedAircraft < 16);
+							|| (pHouse->AirportDocks < maxAirDocks && freeAirDocks < wantedFreeDocks && idleDockedAircraft < 6);
 						const int ownedThisPad = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pBld, pHouse);
-						const bool isNewForeignPad = ownedThisPad == 0 && effectiveRefineries >= 2 && ownedAirpads < 6;
+						const bool isNewForeignPad = ownedThisPad == 0 && effectiveRefineries >= 2 && ownedAirpads < 6
+							&& pHouse->AirportDocks < maxAirDocks && idleDockedAircraft < 12;
 
 						if (!isNewForeignPad && !needsMoreDocks)
 							continue;
@@ -4469,6 +4721,7 @@ namespace NeuralAIv2
 					const bool floatingCashNoWait = hasCashOrIncome && !outPool.InBlackout
 						&& minAllCost <= money
 						&& (money >= 5000
+							|| storageBurnPressure
 							|| ((effectiveRefineries < 2
 								|| (pHouse->ConYards.Count >= 2 && effectiveRefineries < 3)
 								|| pHouse->NumWarFactories < 2) && money >= 1500));
@@ -5008,7 +5261,11 @@ namespace NeuralAIv2
 						&& minInfCost <= money
 						&& ((pHouse->NumWarFactories == 0 && ownedCombatInf < 16 && money >= 1200)
 							|| (ownedCombatInf < 8 && money >= 1600));
-					const bool floatingCashNoWait = airEmergencyInfNoWait || earlyInfNoWait;
+					const bool storageOrBankBurnInfNoWait = hasCashOrIncome && !outPool.InBlackout && !savingForSoleMcv
+						&& !earlyRefExpandReserve && !throttleStrandedGroundSpam
+						&& minInfCost <= money
+						&& (storageBurnPressure || (money >= 8000 && pHouse->NumWarFactories >= 2));
+					const bool floatingCashNoWait = airEmergencyInfNoWait || earlyInfNoWait || storageOrBankBurnInfNoWait;
 
 					if (floatingCashNoWait)
 						outPool.LayerAMask |= (1u << 1);
@@ -5040,9 +5297,28 @@ namespace NeuralAIv2
 		if ((mapNeedsWaterTransport || hasActiveWaterCrossingNeed) && !remnantFocusEcoAndProd)
 		{
 			if (mapNeedsWaterTransport && !anyGroundReachFront)
-				wantedWaveFerries = std::clamp(2 + ownedRealCombatUnits / 16, 2, 10);
+			{
+				if (hasEnemyIslandWarFactory)
+				{
+					// Local War Factory on the enemy island is online: keep a light reserve fleet
+					// and pour credits directly into forward-spawned combat armies.
+					wantedWaveFerries = std::clamp(2 + ownedRealCombatUnits / 24, 2, 6);
+				}
+				else
+				{
+					// No forward factory on the enemy island yet: scale up a large simultaneous transport
+					// armada (up to 18 ferries/carryalls) so amphibious landings overwhelm island defenses.
+					wantedWaveFerries = std::clamp(
+						3 + ownedRealCombatUnits / 8
+							+ (money >= 10000 ? 4 : 0)
+							+ (money >= 25000 ? 4 : 0),
+						3, 18);
+				}
+			}
 			else if (waitingWaterTotalSize > 0 || !crossingNeedTypes.empty())
-				wantedWaveFerries = std::clamp(1 + waitingWaterTotalSize / 12, 1, 6);
+			{
+				wantedWaveFerries = std::clamp(2 + waitingWaterTotalSize / 8, 2, 12);
+			}
 		}
 
 		ferryCtx.WantedWaveFerries = wantedWaveFerries;
@@ -5053,8 +5329,11 @@ namespace NeuralAIv2
 		const bool needMoreWaveFerries = (wantedWaveFerries > 0)
 			&& (totalOwnedWaveFerries < wantedWaveFerries)
 			&& (waitingWaterTotalSize > totalOwnedFerrySeats
+				|| (!anyGroundReachFront && !hasEnemyIslandWarFactory && ownedRealCombatUnits >= 14
+					&& (idleWaterAirTransTotal < 2 || totalOwnedWaveFerries * 2 < wantedWaveFerries))
 				|| (!anyGroundReachFront && ownedRealCombatUnits >= 20 && idleWaterAirTransTotal == 0))
-			&& (ownNavalPower * 2 >= knownEnemyNavalVal || ownedWaterSurfaceTrans < 2);
+			&& (ownNavalPower * 2 >= knownEnemyNavalVal || ownedWaterSurfaceTrans < 2
+				|| ferryCtx.HasBuildableAirOrSubForReq);
 		const bool needWaveFerryForce = (needFirstWaveFerry || needMoreWaveFerries)
 			&& !outPool.InBlackout
 			&& !savingForSoleMcv
@@ -5120,7 +5399,9 @@ namespace NeuralAIv2
 
 						const int ownedCyOfThisType = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pUnit->DeploysInto, pHouse);
 						const bool rebuildMissingFactionCy = (ownedCyOfThisType == 0) && (pHouse->ConYards.Count < 8);
-						const int baseMaxNativeCy = effectiveRefineries >= 6 ? 6 : (effectiveRefineries >= 3 ? 4 : 3);
+						const int baseMaxNativeCy = effectiveRefineries >= 6
+							? 6
+							: ((effectiveRefineries >= 3 || storageBurnPressure || money >= 20000) ? 4 : 3);
 						// Nomadic expansion MCVs in active ExpandFortify/transport transit stay outside stationary ConYard
 						// limits, and uncolonized ore/island nodes grant up to +3 extra nomadic expansion slots.
 						const int nomadExtraSlots = (uncolonizedExpandNodes > 0 || hasActiveExpandTask)
@@ -5448,6 +5729,53 @@ namespace NeuralAIv2
 					? PickWaveFerryCandidateV2(vehLegal, reqSizeLimit, money,
 						!deferSurfaceFerryForEscorts && !highSeaDangerPreferAir)
 					: static_cast<int16_t>(-1);
+				// Scale Construction Yards under silo-overflow pressure, large bank surpluses, or when
+				// establishing an enemy-island beachhead ConYard for forward local factory production.
+				int wantedBankConYards = (!campaignRestricted && !outPool.InBlackout && !remnantFocusEcoAndProd
+						&& !earlyRefExpandReserve && !homeUnderThreat
+						&& effectiveRefineries >= 2 && ownedRealCombatUnits >= 6
+						&& ownsIdleUndeployedMcv == 0 && ownsNomadTransitMcv == 0)
+					? (storageBurnPressure
+						? ((money >= 22000) ? 4 : ((money >= 12000) ? 3 : ((money >= 6000) ? 2 : 0)))
+						: ((money >= 35000) ? 4 : ((money >= 18000) ? 3 : ((money >= 10000 && effectiveRefineries >= 4) ? 2 : 0))))
+					: 0;
+
+				if (needEnemyIslandBeachheadMcv && !campaignRestricted && !outPool.InBlackout
+					&& !remnantFocusEcoAndProd && !earlyRefExpandReserve && !homeUnderThreat
+					&& effectiveRefineries >= 2 && ownedRealCombatUnits >= 10
+					&& ownsIdleUndeployedMcv == 0 && ownsNomadTransitMcv == 0 && money >= 3000)
+				{
+					wantedBankConYards = std::max(wantedBankConYards, std::min(6, pHouse->ConYards.Count + 1));
+				}
+				int16_t q2BankMcvIdx = -1;
+
+				if (wantedBankConYards > 0 && pHouse->ConYards.Count < wantedBankConYards
+					&& !lockBusyQ2 && !needSoleMcv && !savingForSoleMcv && !savingForMcvFerry
+					&& !harvStarveUnlockQ2 && inProg[2] < 0 && q2McvFerryIdx < 0 && q2WaveFerryIdx < 0)
+				{
+					int bestMcvCost = INT32_MAX;
+					bool bestMcvNative = false;
+
+					for (auto const& e : vehLegal)
+					{
+						if (!e.Type || e.Cost > money)
+							continue;
+
+						auto const* const pU = static_cast<const UnitTypeClass*>(e.Type);
+
+						if (!pU->DeploysInto || !pU->DeploysInto->ConstructionYard)
+							continue;
+
+						if (q2BankMcvIdx < 0
+							|| (e.OwnsNativeSide && !bestMcvNative)
+							|| (e.OwnsNativeSide == bestMcvNative && e.Cost < bestMcvCost))
+						{
+							q2BankMcvIdx = e.EngineTypeIdx;
+							bestMcvCost = e.Cost;
+							bestMcvNative = e.OwnsNativeSide;
+						}
+					}
+				}
 
 				if (lockBusyQ2)
 				{
@@ -5478,6 +5806,13 @@ namespace NeuralAIv2
 					q2.LayerAForcedTypeIdx = q2WaveFerryIdx;
 					outPool.LayerAMask |= (1u << 2);
 					waveFerryForced = true;
+				}
+				else if (q2BankMcvIdx >= 0)
+				{
+					q2.Open = false;
+					q2.LayerALocked = true;
+					q2.LayerAForcedTypeIdx = q2BankMcvIdx;
+					outPool.LayerAMask |= (1u << 2);
 				}
 				else
 				{
@@ -5932,11 +6267,13 @@ namespace NeuralAIv2
 							|| (waitingWaterTotalSize > 0 && idleWaterAirTransTotal == 0));
 					const bool q4HasActiveDemand = hasCombatAirInQ4 || pendingCarryallDemand > 0 || urgentAirFerryDemand;
 					const bool q4HasFreeDocks = ownedDockingAircraft < pHouse->AirportDocks;
+					const bool idleAirSurplus = !urgentAirFerryDemand && pendingCarryallDemand == 0
+						&& idleDockedAircraft >= 8;
 					const int q4NoWaitFloor = (q4HasFreeDocks && hasCombatAirInQ4)
 						? std::max(900, minAirCost)
 						: 1600;
 					const bool floatingCashNoWait = hasCashOrIncome && !outPool.InBlackout && !savingForSoleMcv
-						&& q4HasActiveDemand && money >= q4NoWaitFloor && minAirCost <= money;
+						&& q4HasActiveDemand && !idleAirSurplus && money >= q4NoWaitFloor && minAirCost <= money;
 
 					if (floatingCashNoWait)
 						outPool.LayerAMask |= (1u << 4);
