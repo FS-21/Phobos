@@ -5593,6 +5593,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 		const CellStruct fc = pFoot->GetMapCoords();
 		const bool isNavalFoot = pFType->Naval || (pFType->SpeedType == SpeedType::Float);
+		const bool isTeleporterFoot = pFType->Teleporter && pFType->Locomotor == LocomotionClass::CLSIDs::Teleport;
 		const bool canCrossWater = isNavalFoot || pFType->JumpJet
 			|| pFType->MovementZone == MovementZone::Fly
 			|| pFType->MovementZone == MovementZone::Amphibious
@@ -5603,59 +5604,93 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		const int footZone = MapClass::Instance.GetMovementZoneType(fc, isNavalFoot ? MovementZone::Water : MovementZone::Normal, pFoot->OnBridge);
 
 		CellClass* pBestCrateCell = nullptr;
-		int bestDistSq = (maxRadiusCells * maxRadiusCells) + 1;
+		int bestDistSq = (maxRadiusCells >= 10000) ? INT_MAX : ((maxRadiusCells * maxRadiusCells) + 1);
 
-		for (int dy = -maxRadiusCells; dy <= maxRadiusCells; ++dy)
+		for (auto const& crate : MapClass::Instance.Crates)
 		{
-			for (int dx = -maxRadiusCells; dx <= maxRadiusCells; ++dx)
+			const CellStruct tc = crate.Location;
+
+			if (tc == CellStruct::Empty || !MapClass::Instance.CoordinatesLegal(tc))
+				continue;
+
+			const int dx = static_cast<int>(tc.X) - static_cast<int>(fc.X);
+			const int dy = static_cast<int>(tc.Y) - static_cast<int>(fc.Y);
+			const int dSq = dx * dx + dy * dy;
+
+			if (dSq >= bestDistSq)
+				continue;
+
+			auto const pC = MapClass::Instance.TryGetCellAt(tc);
+
+			if (!pC || pC->OverlayTypeIndex < 0 || pC->OverlayTypeIndex >= OverlayTypeClass::Array.Count
+				|| !IsCellVisibleToAI(pHouse, pC))
 			{
-				const int dSq = dx * dx + dy * dy;
-				if (dSq >= bestDistSq)
-					continue;
-
-				const CellStruct tc { static_cast<short>(fc.X + dx), static_cast<short>(fc.Y + dy) };
-				auto const pC = MapClass::Instance.TryGetCellAt(tc);
-				if (!pC || pC->OverlayTypeIndex < 0 || pC->OverlayTypeIndex >= OverlayTypeClass::Array.Count
-					|| !IsCellVisibleToAI(pHouse, pC))
-				{
-					continue;
-				}
-
-				auto const pOvl = OverlayTypeClass::Array.GetItem(pC->OverlayTypeIndex);
-				if (!pOvl || !pOvl->Crate)
-					continue;
-
-				if (std::find(claimedCrateCellsThisTick.begin(), claimedCrateCellsThisTick.end(), tc)
-					!= claimedCrateCellsThisTick.end())
-				{
-					continue;
-				}
-
-				const bool crateOnWater = (pC->LandType == LandType::Water);
-				if (isNavalFoot && !crateOnWater)
-					continue;
-				if (!canCrossWater && crateOnWater)
-					continue;
-
-				if (!pC->IsClearToMove(pFType->SpeedType, false, false, -1, pFType->MovementZone, -1, false))
-					continue;
-
-				if (!canCrossWater && footZone >= 0)
-				{
-					const int crateZone = MapClass::Instance.GetMovementZoneType(tc, MovementZone::Normal, false);
-					if (crateZone != footZone)
-						continue;
-				}
-				else if (isNavalFoot && footZone >= 0)
-				{
-					const int crateWaterZone = MapClass::Instance.GetMovementZoneType(tc, MovementZone::Water, false);
-					if (crateWaterZone != footZone)
-						continue;
-				}
-
-				bestDistSq = dSq;
-				pBestCrateCell = pC;
+				continue;
 			}
+
+			auto const pOvl = OverlayTypeClass::Array.GetItem(pC->OverlayTypeIndex);
+
+			if (!pOvl || !pOvl->Crate)
+				continue;
+
+			if (std::find(claimedCrateCellsThisTick.begin(), claimedCrateCellsThisTick.end(), tc)
+				!= claimedCrateCellsThisTick.end())
+			{
+				continue;
+			}
+
+			const bool crateOnWater = (pC->LandType == LandType::Water);
+
+			if (isNavalFoot && !crateOnWater)
+				continue;
+
+			if (!canCrossWater && crateOnWater)
+				continue;
+
+			if (!pC->IsClearToMove(pFType->SpeedType, false, false, -1, pFType->MovementZone, -1, false))
+				continue;
+
+			if (!canCrossWater && !isTeleporterFoot && footZone >= 0)
+			{
+				const int crateZone = MapClass::Instance.GetMovementZoneType(tc, MovementZone::Normal, false);
+
+				if (crateZone != footZone && !IsSameGroundForFoot(pFoot, tc))
+					continue;
+			}
+			else if (isNavalFoot && footZone >= 0)
+			{
+				const int crateWaterZone = MapClass::Instance.GetMovementZoneType(tc, MovementZone::Water, false);
+
+				if (crateWaterZone != footZone)
+					continue;
+			}
+
+			// Skip crates heavily guarded by known enemy base defenses (fog-fair).
+			int defCount = 0;
+
+			for (auto const pDef : BuildingClass::Array)
+			{
+				if (!pDef || !pDef->IsAlive || pDef->InLimbo || !pDef->Type || !pDef->Owner
+					|| !pDef->Type->IsBaseDefense || pDef->Owner == pHouse || pHouse->IsAlliedWith(pDef->Owner)
+					|| pDef->Owner->IsNeutral() || !IsEnemyBuildingKnown(pHouse, pDef))
+				{
+					continue;
+				}
+
+				const CellStruct dc = pDef->GetMapCoords();
+
+				if (std::abs(static_cast<int>(dc.X) - static_cast<int>(tc.X))
+					+ std::abs(static_cast<int>(dc.Y) - static_cast<int>(tc.Y)) <= 8)
+				{
+					++defCount;
+				}
+			}
+
+			if (defCount >= 2)
+				continue;
+
+			bestDistSq = dSq;
+			pBestCrateCell = pC;
 		}
 
 		if (pBestCrateCell)
@@ -9242,13 +9277,13 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			}
 		}
 
-		// Slot 59 (Crate Pickup): Send any idle vehicle (or non-engaged vehicle near a crate)
-		// to collect the nearest visible reachable Crate within 18 cells!
+		// Slot 59 (Crate Pickup): Send any idle vehicle (map-wide via MapClass::Crates) or non-engaged
+		// vehicle near a crate (within 24 cells) to collect the nearest visible safe reachable Crate!
 		if ((isUnitIdle || (!IsFootActivelyAttackingOrMovingToEnemy(pUnit) && (IsAITickWindow(45, 15))))
 			&& !pType->Harvester && !pType->ResourceGatherer
 			&& !(pType->DeploysInto && pType->DeploysInto->ConstructionYard))
 		{
-			if (CellClass* pNearCrate = findNearestReachableCrateForFoot(pUnit, 18))
+			if (CellClass* pNearCrate = findNearestReachableCrateForFoot(pUnit, isUnitIdle ? 10000 : 24))
 			{
 				pUnit->SetDestination(pNearCrate, true);
 				pUnit->QueueMission(Mission::Move, true);
@@ -10473,12 +10508,12 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			continue;
 		}
 
-		// Slot 59 (Crate Pickup): Send any idle infantry (or non-engaged infantry near a crate)
-		// to pick up the nearest visible reachable Crate within 14 cells!
+		// Slot 59 (Crate Pickup): Send any idle infantry (map-wide via MapClass::Crates) or non-engaged
+		// infantry near a crate (within 18 cells) to collect the nearest visible safe reachable Crate!
 		if ((isIdle || (!IsFootActivelyAttackingOrMovingToEnemy(pInf) && (IsAITickWindow(45, 15))))
 			&& !pInf->Type->Engineer)
 		{
-			if (CellClass* pNearCrate = findNearestReachableCrateForFoot(pInf, 14))
+			if (CellClass* pNearCrate = findNearestReachableCrateForFoot(pInf, isIdle ? 10000 : 18))
 			{
 				pInf->SetDestination(pNearCrate, true);
 				pInf->QueueMission(Mission::Move, true);
