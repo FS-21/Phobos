@@ -3474,7 +3474,24 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			if (!pOwnB || pOwnB->InLimbo || !pOwnB->IsAlive || !pOwnB->Type)
 				continue;
 
-			if (pOwnB->Type->ProduceCashAmount > 0)
+			bool ownBldHasResProd = (pOwnB->Type->ProduceCashAmount > 0);
+
+			if (!ownBldHasResProd)
+			{
+				if (auto const pOwnExt = TechnoTypeExt::TryFetch(pOwnB->Type))
+				{
+					for (auto const& prod : pOwnExt->ResourceProductions)
+					{
+						if (prod.Amount > 0)
+						{
+							ownBldHasResProd = true;
+							break;
+						}
+					}
+				}
+			}
+
+			if (ownBldHasResProd)
 				ownedCashBuildings++;
 
 			if (pOwnB->Type->ResourceGatherer)
@@ -3940,15 +3957,41 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 
 			const bool isBldInProgress = (pBld->ArrayIndex == inProgressBldIdx || pBld->ArrayIndex == inProgressDefIdx);
 			const bool isRefineryOrSlaveMiner = pBld->Refinery || pBld->ResourceGatherer || pBld->ResourceDestination;
+			bool isResourceGenBld = (pBld->ProduceCashAmount > 0);
 
-			// Dry economy (UpdateEconomyCrisis): no refinery or silo while our gatherers bring nothing in.
-			if (!isBldInProgress && GetMacroState(pHouse).DryEconomyActive && (isRefineryOrSlaveMiner || (pBld->Storage > 0 && !pBld->Refinery)))
+			if (!isResourceGenBld)
+			{
+				if (auto const pGenExt = TechnoTypeExt::TryFetch(pBld))
+				{
+					for (auto const& prod : pGenExt->ResourceProductions)
+					{
+						if (prod.Amount > 0)
+						{
+							isResourceGenBld = true;
+							break;
+						}
+					}
+				}
+			}
+
+			const bool dryOrOrelessEconomy = GetMacroState(pHouse).DryEconomyActive
+				|| (features[19] <= 0 && Unsorted::CurrentFrame >= 2700);
+
+			// Dry economy (UpdateEconomyCrisis): no refinery, purifer, or pure storage silo while gatherers bring nothing in,
+			// but NEVER block resource-generating structures (ProduceCashAmount / Phobos ResourceProductions)!
+			if (!isBldInProgress && GetMacroState(pHouse).DryEconomyActive
+				&& !isResourceGenBld
+				&& (isRefineryOrSlaveMiner || pBld->OrePurifier || (pBld->Storage > 0 && !pBld->Refinery)))
+			{
 				continue;
-			const bool isIncomeRecoveryBld = isRefineryOrSlaveMiner
+			}
+
+			const bool isIncomeRecoveryBld = isResourceGenBld
+				|| (isRefineryOrSlaveMiner && !dryOrOrelessEconomy)
 				|| (pBld->PowerBonus > pBld->PowerDrain && !pBld->IsBaseDefense
 					&& (pHouse->HasLowPower() || hasUnpoweredBuildings))
 				|| (pBld->Factory == AbstractType::UnitType && !pBld->Naval && ownedWarFactories == 0
-					&& ownedHarvestersCount == 0)
+					&& ownedHarvestersCount == 0 && !dryOrOrelessEconomy)
 				|| (pBld->Factory == AbstractType::InfantryType && ownedBarracks == 0 && features[20] > 0)
 				|| (pBld->Factory == AbstractType::UnitType && pBld->Naval && ownedShipyards == 0 && features[19] == 0
 					&& features[21] > 0);
@@ -4964,6 +5007,9 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				score += 900; // Try a compact 2x2 BaseNormal anchor once to expand
 							// legal Adjacent= perimeter out of tight terrain!
 			}
+
+			if (dryOrOrelessEconomy && isResourceGenBld && owned < 6)
+				score += 2200; // Oxygen Mode: under extreme ore scarcity, prioritize resource generators!
 
 			if (!hasActiveBuildingIncome)
 			{
@@ -8733,7 +8779,9 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		const bool isCashDerrick = pMapBld->Type->ProduceCashAmount > 0 || pMapBld->Type->ProduceCashStartup > 0;
 		// Fog-fair: only neutral techs this house has seen (and still remembers as neutral).
 		const bool isNeutral = pMapBld->Owner->IsNeutral() && IsKnownNeutralTech(pHouse, pMapBld);
-		const bool isVisibleEnemyDerrick = resourceHoarder && isCashDerrick && isHostileBld
+		const bool dryMapUrgency = GetMacroState(pHouse).DryEconomyActive
+			|| (features[19] <= 0 && Unsorted::CurrentFrame >= 2700);
+		const bool isVisibleEnemyDerrick = (resourceHoarder || dryMapUrgency) && isCashDerrick && isHostileBld
 			&& IsCellVisibleToAI(pHouse, pMapBld->GetCell());
 
 		if (isNeutral || isVisibleEnemyDerrick)
