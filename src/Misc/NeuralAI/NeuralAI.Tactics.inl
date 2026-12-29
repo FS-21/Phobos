@@ -2200,8 +2200,21 @@ namespace
 			BuildingClass* const pEnterBuilding = pFoot->CurrentMission == Mission::Enter
 				? abstract_cast<BuildingClass*>(pFoot->Destination ? pFoot->Destination : pFoot->Target)
 				: nullptr;
+			// A unit whose pathfinder aborted a Move/AttackMove back to Guard or Area_Guard
+			// often retains a stale non-null Destination far away while MegaMission is cleared.
+			// Track it as a stuck order so UpdateJamBreaker and UpdateEmergencyLanes see base
+			// and bridge jams and clear the phantom destination.
+			const bool guardWithStaleDest = (pFoot->CurrentMission == Mission::Guard
+					|| pFoot->CurrentMission == Mission::Area_Guard)
+				&& pFoot->Destination != nullptr
+				&& !pFoot->Target
+				&& !pFoot->BunkerLinkedItem
+				&& !IsLeavingItsFactory(pFoot)
+				&& !IsFerryParkedToLoad(pHouse, pFoot->UniqueID)
+				&& !IsInLandTaxi(pHouse, pFoot->UniqueID);
 			const bool moving = pFoot->CurrentMission == Mission::Move || pFoot->CurrentMission == Mission::AttackMove
-				|| pFoot->MegaMission == Mission::AttackMove || attackingOutOfReach || pEnterBuilding;
+				|| pFoot->MegaMission == Mission::AttackMove || attackingOutOfReach || pEnterBuilding
+				|| guardWithStaleDest;
 			AbstractClass* const pDest = pEnterBuilding ? pEnterBuilding
 				: (pFoot->Destination ? pFoot->Destination
 					: (pFoot->MegaDestination ? pFoot->MegaDestination : (attackingOutOfReach ? pFoot->Target : nullptr)));
@@ -2263,24 +2276,44 @@ namespace
 				}
 			}
 
-			// Stalled attack-move: the unit fell back to Guard (typically after a fight) with its
-			// attack-move still pending and does not resume it, while the order paths that check
-			// "MegaMission != AttackMove" treat it as already on its way. Drop the stale order after
-			// 150 frames so its owner logic sends it again.
+			// Stalled attack-move or Guard/Area_Guard with a leftover Destination: the engine
+			// fell back to Guard without clearing Destination or MegaMission. Feed non-unreachable
+			// cases into stuckOrders so JamBreaker/EmergencyLanes unjam bases and bridges, clear the
+			// stale destination, and nudge long-held non-deployer vehicles out of friendly crowds.
 			const bool stalledAttackMove = (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard)
 				&& pFoot->MegaMission == Mission::AttackMove;
+			const bool stalledGuardDest = guardWithStaleDest && !stalledAttackMove;
 
-			if ((unreachable && stuckFrames >= 450) || stuckFrames >= 1800 || (stalledAttackMove && stuckFrames >= 150))
+			if ((unreachable && stuckFrames >= 450) || stuckFrames >= 1800
+				|| ((stalledAttackMove || stalledGuardDest) && stuckFrames >= 150))
 			{
+				const bool heldLong = IsFootHeldStill(pHouse, pFoot, 180);
+
+				if (!unreachable && (stalledAttackMove || stalledGuardDest))
+					stuckOrders.push_back({ pFoot, here, destCell });
+
 				pFoot->ClearMegaMissionData();
 				pFoot->SetDestination(nullptr, true);
+				pFoot->ClearNavigationList();
 				pFoot->QueueMission(Mission::Guard, true);
 
-				if (NeuralAIv2::UseV2Commander(pHouse))
+				if (!unreachable && heldLong && (stalledAttackMove || stalledGuardDest)
+					&& pFoot->WhatAmI() == AbstractType::Unit && !pFoot->BunkerLinkedItem)
+				{
+					auto const pU = static_cast<UnitClass*>(pFoot);
+
+					if (pU->Type && !pU->Type->DeploysInto && !pU->Type->Harvester && !pU->Type->ResourceGatherer)
+						pU->Scatter(CoordStruct::Empty, true, false);
+				}
+
+				const bool shouldNotifyV2Abort = unreachable || stuckFrames >= 1800
+					|| IsFootHeldStill(pHouse, pFoot, 450);
+
+				if (shouldNotifyV2Abort && NeuralAIv2::UseV2Commander(pHouse))
 					NeuralAIv2::OnUnitStuckReleased(pHouse, pFoot->UniqueID, destCell);
 
 				CountDecision(unreachable ? NeuralDecision::UnreachableOrderDropped
-					: (stalledAttackMove ? NeuralDecision::AttackMoveStalled : NeuralDecision::StuckUnitReleased),
+					: ((stalledAttackMove || stalledGuardDest) ? NeuralDecision::AttackMoveStalled : NeuralDecision::StuckUnitReleased),
 					pHouse->ArrayIndex);
 				return; // Its next order starts a new track.
 			}
