@@ -526,6 +526,41 @@ namespace
 		return out;
 	}
 
+	// Unloads passengers cleanly: hovercrafts (SpeedType::Hover) keep reporting
+	// Locomotor->Is_Moving() == true while floating, which stalls UnitClass::Mission_Unload
+	// indefinitely; put their cargo ashore directly via PutAshoreNow first.
+	bool UnloadTransportCleanly(FootClass* pTransport, int groundZone = -1, AbstractClass* pUnloadDest = nullptr)
+	{
+		if (!pTransport || !pTransport->IsAlive || pTransport->InLimbo || pTransport->Passengers.NumPassengers <= 0)
+			return false;
+
+		auto const pType = pTransport->GetTechnoType();
+		const bool isAir = pTransport->WhatAmI() == AbstractType::Aircraft;
+
+		if (!isAir && !pTransport->OnBridge && pTransport->GetHeight() >= -16
+			&& pType && pType->SpeedType == SpeedType::Hover
+			&& PutAshoreNow(pTransport, groundZone) > 0)
+		{
+			pTransport->SetDestination(nullptr, true);
+			pTransport->ClearNavigationList();
+			pTransport->QueueMission(Mission::Guard, false);
+			return true;
+		}
+
+		if (pTransport->CurrentMission != Mission::Unload)
+		{
+			pTransport->SetDestination(pUnloadDest, true);
+
+			if (!pUnloadDest)
+				pTransport->ClearNavigationList();
+
+			pTransport->QueueMission(Mission::Unload, true);
+			return true;
+		}
+
+		return false;
+	}
+
 	// TEMP diagnostic: a transport the loader left parked to load (Guard or landing, no destination)
 	// that is found with other orders after a part of the AI tick: that part, or the engine between
 	// two ticks, moved it. Logged once per departure from the parking; the loader parks it again.

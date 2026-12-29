@@ -12170,11 +12170,7 @@ namespace
 					// aboard, the transport is gone or the time is up.
 					if (pTransport && planAboard > 0 && Unsorted::CurrentFrame < plan.Deadline)
 					{
-						if (pTransport->CurrentMission != Mission::Unload)
-						{
-							pTransport->SetDestination(nullptr, true);
-							pTransport->QueueMission(Mission::Unload, true);
-						}
+						UnloadTransportCleanly(pTransport);
 					}
 					else
 					{
@@ -12439,8 +12435,7 @@ namespace
 
 						logDoorPush(doorCells, "unloads where it stands");
 
-						if (pTransport->CurrentMission != Mission::Unload)
-							pTransport->QueueMission(Mission::Unload, true);
+						UnloadTransportCleanly(pTransport);
 
 						// TEMP (user, 2026-12-15, «G con G4»): what guards the target as the engineers get out, once a plan.
 						if (!plan.UnloadLogged)
