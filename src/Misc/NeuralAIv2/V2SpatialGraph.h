@@ -136,6 +136,8 @@ namespace NeuralAIv2
 	uint8_t FindNearestSpatialNode(const V2SpatialGraph& graph, CellStruct cell, int32_t maxDistSq = 0x7FFFFFFF) noexcept;
 	CellStruct GetSpatialNodeCell(const HouseClass* pHouse, uint8_t nodeIdx) noexcept;
 	bool AreGroundZonesBridgeReachableV2(const HouseClass* pHouse, int32_t zoneA, int32_t zoneB) noexcept;
+	void QueryFogFairOreScarcityV2(const HouseClass* pHouse, int32_t& outKnownOreVal,
+		int32_t& outKnownSpawnerTrees, int32_t& outExploredOreBlocks) noexcept;
 
 	// Fog-fair vision and intel queries (pure integer, 32-house safe)
 	bool IsFogOfWarMatchV2() noexcept;
