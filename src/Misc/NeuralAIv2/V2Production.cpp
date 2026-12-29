@@ -399,6 +399,109 @@ namespace NeuralAIv2
 			return pBld && pBld->IsBaseDefense;
 		}
 
+		bool IsCoverageSupportStructV2(const BuildingTypeClass* pBld) noexcept
+		{
+			if (!pBld || pBld->IsBaseDefense)
+				return false;
+
+			auto const pExt = BuildingTypeExt::TryFetch(pBld);
+			auto const pTechExt = TechnoTypeExt::TryFetch(pBld);
+			const bool isGap = pBld->GapGenerator || (pExt && pExt->GapGenerator);
+			const bool isCloak = pBld->CloakGenerator && pBld->CloakRadiusInCells > 0;
+			const bool isInhibitor = pTechExt && pTechExt->InhibitorRange.isset() && pTechExt->InhibitorRange.Get() > 0;
+			const bool isRadarJam = pTechExt && pTechExt->RadarJamRadius.Get() > 0;
+			return isGap || isCloak || isInhibitor || isRadarJam;
+		}
+
+		bool HasUncoveredKeyBldForCoverageV2(const HouseClass* pHouse, const BuildingTypeClass* pSupport) noexcept
+		{
+			if (!pHouse || !pSupport || !IsCoverageSupportStructV2(pSupport))
+				return false;
+
+			auto const pSupExt = BuildingTypeExt::TryFetch(pSupport);
+			auto const pSupTech = TechnoTypeExt::TryFetch(pSupport);
+			const bool wantGap = pSupport->GapGenerator || (pSupExt && pSupExt->GapGenerator);
+			const bool wantCloak = pSupport->CloakGenerator && pSupport->CloakRadiusInCells > 0;
+			const bool wantInhib = pSupTech && pSupTech->InhibitorRange.isset() && pSupTech->InhibitorRange.Get() > 0;
+			const bool wantJam = pSupTech && pSupTech->RadarJamRadius.Get() > 0;
+			int radius = 0;
+
+			if (wantCloak)
+				radius = std::max(radius, static_cast<int>(pSupport->CloakRadiusInCells));
+
+			if (wantGap)
+				radius = std::max(radius, static_cast<int>(pSupport->GapRadiusInCells));
+
+			if (wantInhib)
+				radius = std::max(radius, pSupTech->InhibitorRange.Get());
+
+			if (wantJam)
+				radius = std::max(radius, pSupTech->RadarJamRadius.Get());
+
+			if (radius <= 0)
+				radius = 8;
+
+			std::vector<CellStruct> coverCenters;
+
+			for (auto const pOwn : pHouse->Buildings)
+			{
+				if (!pOwn || !pOwn->IsAlive || pOwn->InLimbo || !pOwn->Type)
+					continue;
+
+				auto const pOwnExt = BuildingTypeExt::TryFetch(pOwn->Type);
+				auto const pOwnTech = TechnoTypeExt::TryFetch(pOwn->Type);
+				const bool ownGap = pOwn->Type->GapGenerator || (pOwnExt && pOwnExt->GapGenerator);
+				const bool ownCloak = pOwn->Type->CloakGenerator && pOwn->Type->CloakRadiusInCells > 0;
+				const bool ownInhib = pOwnTech && pOwnTech->InhibitorRange.isset() && pOwnTech->InhibitorRange.Get() > 0;
+				const bool ownJam = pOwnTech && pOwnTech->RadarJamRadius.Get() > 0;
+
+				if ((wantGap && ownGap) || (wantCloak && ownCloak) || (wantInhib && ownInhib) || (wantJam && ownJam))
+					coverCenters.push_back(pOwn->GetMapCoords());
+			}
+
+			if (coverCenters.empty())
+				return true;
+
+			const int coverR2 = radius * radius;
+
+			for (auto const pKey : pHouse->Buildings)
+			{
+				if (!pKey || !pKey->IsAlive || pKey->InLimbo || !pKey->Type)
+					continue;
+
+				const bool isKeyAsset = pKey->Type->ConstructionYard
+					|| pKey->Type->HasSuperWeapon()
+					|| pKey->Type->Refinery
+					|| pKey->Type->ResourceDestination
+					|| (pKey->Type->Factory == AbstractType::UnitType && !pKey->Type->Naval)
+					|| pKey->Type->Radar
+					|| pKey->Type->TechLevel >= 5;
+
+				if (!isKeyAsset)
+					continue;
+
+				const CellStruct kc = pKey->GetMapCoords();
+				bool covered = false;
+
+				for (const CellStruct& cc : coverCenters)
+				{
+					const int dx = static_cast<int>(kc.X) - static_cast<int>(cc.X);
+					const int dy = static_cast<int>(kc.Y) - static_cast<int>(cc.Y);
+
+					if (dx * dx + dy * dy <= coverR2)
+					{
+						covered = true;
+						break;
+					}
+				}
+
+				if (!covered)
+					return true;
+			}
+
+			return false;
+		}
+
 		bool IsUniqueUtilityBuildingV2(const BuildingTypeClass* pBld) noexcept
 		{
 			if (!pBld || pBld->ConstructionYard || pBld->Factory != AbstractType::None
@@ -414,8 +517,6 @@ namespace NeuralAIv2
 				|| pBld->Grinding
 				|| pBld->OrePurifier
 				|| pBld->SensorArray
-				|| pBld->CloakGenerator
-				|| pBld->GapGenerator
 				|| pBld->Radar
 				|| pBld->SpySat;
 		}
@@ -428,6 +529,9 @@ namespace NeuralAIv2
 			auto const pExt = TechnoTypeExt::TryFetch(pBld);
 
 			if (pExt && !pExt->ResourceProductions.empty())
+				return false;
+
+			if (IsCoverageSupportStructV2(pBld))
 				return false;
 
 			return !pBld->ConstructionYard
@@ -1025,20 +1129,34 @@ namespace NeuralAIv2
 				if (IsEcoBoosterBuildingV2(pBld))
 				{
 					const int owned = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pBld, pHouse);
-					const int visLimit = HasResourceProductionV2(pBld) ? 8 : 1;
+					const int visLimit = HasResourceProductionV2(pBld) ? 10 : 1;
 
 					if (owned < visLimit)
 						return true;
 				}
 
+				// Always protect unbuilt native Radar, Tech Centers / Battle Labs, and coverage
+				// support (Gap / Stealth Generators up to 2 copies) in Q0 so they are never
+				// truncated out by Cost DESC or by captured cross-faction buildings.
 				if (e.OwnsNativeSide)
+				{
+					const int owned = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pBld, pHouse);
+
+					if ((pBld->Radar || IsPassiveTechBuildingV2(pBld)) && owned == 0)
+						return true;
+
+					if (IsCoverageSupportStructV2(pBld) && owned < 2)
+						return true;
+
 					return false;
+				}
 
 				const bool isUnlock = pBld->Factory != AbstractType::None
 					|| pBld->UnitRepair
 					|| pBld->HasSuperWeapon()
 					|| IsPassiveTechBuildingV2(pBld)
-					|| IsUniqueUtilityBuildingV2(pBld);
+					|| IsUniqueUtilityBuildingV2(pBld)
+					|| IsCoverageSupportStructV2(pBld);
 
 				return isUnlock && BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pBld, pHouse) == 0;
 			}
@@ -1465,16 +1583,31 @@ namespace NeuralAIv2
 
 					std::sort(unlocks.begin(), unlocks.end(), [&](size_t ia, size_t ib)
 					{
+						if (rawReal[ia].OwnsNativeSide != rawReal[ib].OwnsNativeSide)
+							return rawReal[ia].OwnsNativeSide;
+
 						return cmpHigh(rawReal[ia], rawReal[ib]);
 					});
+
+					size_t foreignQ0Taken = 0u;
 
 					for (size_t idx : unlocks)
 					{
 						if (selected.size() >= maxReal)
 							break;
 
+						const bool isForeignQ0Bld = !rawReal[idx].OwnsNativeSide
+							&& rawReal[idx].Type
+							&& rawReal[idx].Type->WhatAmI() == AbstractType::BuildingType;
+
+						if (isForeignQ0Bld && foreignQ0Taken >= 3u)
+							continue;
+
 						selected.push_back(rawReal[idx]);
 						taken[idx] = 1u;
+
+						if (isForeignQ0Bld)
+							++foreignQ0Taken;
 					}
 				}
 
@@ -2040,7 +2173,10 @@ namespace NeuralAIv2
 		int ownedGroundDefenses = 0;
 		int ownedAADefenses = 0;
 		int ownedAntiAirCapableDefs = 0;
-		int ownedBunkers = 0;
+		int ownedTankBunkers = 0;
+		int emptyOwnedTankBunkers = 0;
+		int ownedBattleBunkers = 0;
+		int emptyOwnedBattleBunkers = 0;
 		int ownedAirpads = 0;
 		int ownedPureSilos = 0;
 		int ownedHarvesters = 0;
@@ -2105,8 +2241,20 @@ namespace NeuralAIv2
 					ownedAntiAirCapableDefs++;
 			}
 
-			if (IsCombatBunkerStructV2(pBld->Type))
-				ownedBunkers++;
+			if (pBld->Type->Bunker)
+			{
+				ownedTankBunkers++;
+
+				if (pBld->BunkerLinkedItem == nullptr)
+					emptyOwnedTankBunkers++;
+			}
+			else if (IsCombatBunkerStructV2(pBld->Type))
+			{
+				ownedBattleBunkers++;
+
+				if (pBld->Occupants.Count == 0)
+					emptyOwnedBattleBunkers++;
+			}
 
 			if (IsAirpadStructV2(pBld->Type))
 				ownedAirpads++;
@@ -2548,6 +2696,9 @@ namespace NeuralAIv2
 		int knownUncapturedTechs = 0;
 		int knownUncapturedCashTechs = 0;
 		int ownedResourceGenBlds = 0;
+		int ownedBuildableResourceGenBlds = 0;
+		int maxEnemyKnownResGen = 0;
+		std::array<int, MAX_HOUSES> enemyKnownResGenByHouse {};
 		bool hasKnownHostileImmuneCapturable = false;
 		bool hasKnownHostileDestructibleBld = false;
 
@@ -2557,6 +2708,9 @@ namespace NeuralAIv2
 				&& HasResourceProductionV2(pOwnBld->Type))
 			{
 				++ownedResourceGenBlds;
+
+				if (pOwnBld->Type->TechLevel >= 0)
+					++ownedBuildableResourceGenBlds;
 			}
 		}
 
@@ -2570,6 +2724,19 @@ namespace NeuralAIv2
 
 			if (isHostile && !pBld->Type->Insignificant && IsEnemyBuildingKnownToV2(pHouse, pBld))
 			{
+				if (pBld->Type->TechLevel >= 0 && HasResourceProductionV2(pBld->Type))
+				{
+					const int ehIdx = pBld->Owner->ArrayIndex;
+
+					if (ehIdx >= 0 && ehIdx < static_cast<int>(MAX_HOUSES))
+					{
+						++enemyKnownResGenByHouse[static_cast<size_t>(ehIdx)];
+
+						if (enemyKnownResGenByHouse[static_cast<size_t>(ehIdx)] > maxEnemyKnownResGen)
+							maxEnemyKnownResGen = enemyKnownResGenByHouse[static_cast<size_t>(ehIdx)];
+					}
+				}
+
 				if (pBld->Type->Immune && pBld->Type->Capturable)
 				{
 					hasKnownHostileImmuneCapturable = true;
@@ -2610,6 +2777,7 @@ namespace NeuralAIv2
 		int ownedDogs = 0;
 		int ownedSuicideInf = 0;
 		int ownedEngineers = 0;
+		int idleEngineers = 0;
 		int ownedSpies = 0;
 		int ownedIvanInf = 0;
 		int ownedMindControlInf = 0;
@@ -2636,7 +2804,28 @@ namespace NeuralAIv2
 			else if (IsSuicideInfantryV2(pInf->Type))
 				ownedSuicideInf++;
 			else if (pInf->Type->Engineer)
+			{
 				ownedEngineers++;
+
+				const bool engInTransportOrEntering = pInf->Transporter != nullptr
+					|| pInf->CurrentMission == Mission::Enter
+					|| pInf->QueuedMission == Mission::Enter
+					|| NeuralAIv1Muscles::IsFootInTransportOp(pHouse, pInf->UniqueID)
+					|| NeuralAIv1Muscles::IsFootInLandTaxi(pHouse, pInf->UniqueID);
+				const V2TaskLease* const pEngLease = pTaskState
+					? FindUnitLeaseConst(*pTaskState, pInf->UniqueID)
+					: nullptr;
+				const bool engInSpecOps = pEngLease && pEngLease->TaskId != V2TaskNone
+					&& pEngLease->PrimitiveId == static_cast<uint8_t>(V2PrimitiveId::SpecOpsZone);
+
+				if (!engInTransportOrEntering && !engInSpecOps
+					&& (pInf->CurrentMission == Mission::Guard
+						|| pInf->CurrentMission == Mission::Area_Guard
+						|| pInf->CurrentMission == Mission::Sleep))
+				{
+					idleEngineers++;
+				}
+			}
 			else if (IsSpyInfantryV2(pInf->Type))
 				ownedSpies++;
 			else if (IsIvanBombInfantryV2(pInf->Type))
@@ -2660,6 +2849,7 @@ namespace NeuralAIv2
 		int ownedMindControlVeh = 0;
 		int ownedAAOnlyUnits = 0;
 		int ownedCombatVehs = 0;
+		int ownedBunkerableTanks = 0;
 		int mobileRefineryUnits = 0;
 		int waitingFerryMcvSize = 0;
 
@@ -2787,6 +2977,24 @@ namespace NeuralAIv2
 			else if (!isHarv && !isMcv && !IsBaseDeployerUnitV2(pUnit->Type))
 			{
 				ownedCombatVehs++;
+
+				if (pUnit->Type->Bunkerable && !pUnit->Type->Naval)
+				{
+					const auto bLoco = pUnit->Type->Locomotor;
+					const bool validBunkerLoco = bLoco == LocomotionClass::CLSIDs::Drive
+						|| bLoco == LocomotionClass::CLSIDs::Walk
+						|| bLoco == LocomotionClass::CLSIDs::Tunnel
+						|| bLoco == LocomotionClass::CLSIDs::Teleport
+						|| bLoco == LocomotionClass::CLSIDs::Jumpjet;
+					auto const pBnkExt = TechnoTypeExt::Fetch(pUnit->Type);
+
+					if (validBunkerLoco
+						&& ((pBnkExt && pBnkExt->BunkerableAnyway)
+							|| (pUnit->Type->Turret && pUnit->Type->SpeedType != SpeedType::Hover)))
+					{
+						ownedBunkerableTanks++;
+					}
+				}
 
 				if (IsAAOnlyTechnoTypeV2(pUnit->Type))
 					ownedAAOnlyUnits++;
@@ -3963,6 +4171,31 @@ namespace NeuralAIv2
 					}
 				}
 
+				int maxWantedCoveragePowerDrain = 0;
+				const int maxCoverageSupportCopies = std::clamp(1 + pHouse->ConYards.Count, 2, 6);
+				const int maxResourceGenBlds = std::clamp(std::max(10, maxEnemyKnownResGen - 1), 10, 32);
+
+				if (pHouse->NumWarFactories > 0 || money >= 6000)
+				{
+					for (auto const pCov : BuildingTypeClass::Array)
+					{
+						if (!pCov || !IsCoverageSupportStructV2(pCov) || pCov->PowerDrain <= 0)
+							continue;
+
+						if (HouseExt::IsDisabledFromShell(pHouse, pCov)
+							|| !NeuralAIv1Muscles::CanBuildUnderHumanRules(pHouse, pCov))
+						{
+							continue;
+						}
+
+						if (BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pCov, pHouse) < maxCoverageSupportCopies
+							&& HasUncoveredKeyBldForCoverageV2(pHouse, pCov))
+						{
+							maxWantedCoveragePowerDrain = std::max(maxWantedCoveragePowerDrain, pCov->PowerDrain);
+						}
+					}
+				}
+
 				std::vector<V2CandEntry> allLegal;
 				std::vector<V2CandEntry> powerLegal;
 				std::vector<V2CandEntry> refineryLegal;
@@ -4112,6 +4345,32 @@ namespace NeuralAIv2
 						&& !pBld->IsBaseDefense && pBld->Factory == AbstractType::None
 						&& !pBld->HasSuperWeapon() && !pBld->Radar && !pBld->SpySat && !pBld->UnitRepair;
 
+					// Buildable Resource / Cash Generators (e.g. ROBOTSILO_GEN1): allow up to 10 by default,
+					// or match rival player - 1 (fog-fair, contractive fixed point so two AIs never escalate
+					// infinitely). Captured map Oil Derricks (TechLevel < 0) never consume this cap.
+					if (!isInProg && isResourceGenBld && !isRefineryBld && !isPowerPlant
+						&& pBld->Factory == AbstractType::None && pBld->TechLevel >= 0)
+					{
+						if (ownedBuildableResourceGenBlds >= maxResourceGenBlds)
+							continue;
+					}
+
+					// Coverage Support (Gap Generators / Stealth Generators): scale 2..6 with ConYards
+					// while uncovered key assets remain and base power surplus covers the drain cleanly.
+					if (!isInProg && IsCoverageSupportStructV2(pBld))
+					{
+						const int ownedCov = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pBld, pHouse);
+						const int reqPower = std::max(100, pBld->PowerDrain);
+
+						if ((pHouse->NumWarFactories == 0 && money < 6000)
+							|| netPower < reqPower
+							|| ownedCov >= maxCoverageSupportCopies
+							|| !HasUncoveredKeyBldForCoverageV2(pHouse, pBld))
+						{
+							continue;
+						}
+					}
+
 					// Storage Silo Guard: allow pure storage silos on Refinery.UseStorage=yes mods while
 					// silos are >= 75% full up to 50,000 stored credits (safety fuse 20 silos). When storage
 					// already holds >= 15,000 credits and factoryBankBottleneck is active, prioritize building
@@ -4148,9 +4407,10 @@ namespace NeuralAIv2
 						const int crawlPwrCap = std::clamp(
 							10 + effectiveRefineries + pHouse->ConYards.Count * 2 + (money >= 15000 ? 8 : 0),
 							10, 26);
+						const int normalPowerCap = std::max(350, maxWantedCoveragePowerDrain + 150);
 						const bool powerOverflow = (baseCrawlActive && isCheapStepStonePlant)
 							? (ownedPowerPlants >= crawlPwrCap || netPower >= 1600)
-							: (ownedPowerPlants >= 1 && netPower >= 350);
+							: (ownedPowerPlants >= 1 && netPower >= normalPowerCap);
 
 						if ((effectiveRefineries == 0 && hasLegalRefinery && ownedPowerPlants >= 1 && netPower >= 50)
 							|| (pHouse->NumBarracks == 0 && pHouse->NumWarFactories == 0 && ownedPowerPlants >= 2 && netPower >= 100)
@@ -4191,20 +4451,36 @@ namespace NeuralAIv2
 						}
 					}
 
-					// Never spam empty tank/battle bunkers: require army infrastructure and scale cap with real combat units (max 3)
+					// Demand-driven Tank / Battle Bunker Guard: never build another bunker while any owned
+					// bunker of that kind is still empty (zero empty-bunker fields), and scale cap directly
+					// with existing ConYards (Tank: 2 per ConYard up to 8; Battle: 2 per ConYard up to 6)
+					// so all other turret defenses stay incentivized.
 					if (!isInProg && IsCombatBunkerStructV2(pBld))
 					{
-						const bool isTankBunker = pBld->Bunker;
-						const int maxBunkers = isTankBunker
-							? std::min(3, ownedCombatVehs / 3)
-							: std::min(3, ownedRealCombatUnits / 4);
-
-						if ((isTankBunker && pHouse->NumWarFactories <= 0)
-							|| (!isTankBunker && pHouse->NumBarracks <= 0)
-							|| (pHouse->NumWarFactories == 0 && hasLegalWarFactory && ownedBunkers >= 1)
-							|| ownedBunkers >= maxBunkers)
+						if (pBld->Bunker)
 						{
-							continue;
+							const int maxTankBunkers = std::clamp(pHouse->ConYards.Count * 2, 2, 8);
+
+							if (pHouse->NumWarFactories <= 0
+								|| emptyOwnedTankBunkers >= 1
+								|| ownedTankBunkers >= maxTankBunkers
+								|| ownedBunkerableTanks < ownedTankBunkers + 2)
+							{
+								continue;
+							}
+						}
+						else
+						{
+							const int maxBattleBunkers = std::clamp(pHouse->ConYards.Count * 2, 2, 6);
+
+							if (pHouse->NumBarracks <= 0
+								|| (pHouse->NumWarFactories == 0 && hasLegalWarFactory && ownedBattleBunkers >= 1)
+								|| emptyOwnedBattleBunkers >= 1
+								|| ownedBattleBunkers >= maxBattleBunkers
+								|| ownedCombatInf < (ownedBattleBunkers + 1) * 4)
+							{
+								continue;
+							}
 						}
 					}
 
@@ -5140,13 +5416,20 @@ namespace NeuralAIv2
 						if (IsSuicideInfantryV2(pInf) && ownedSuicideInf >= 2)
 							continue;
 
-						// Generous Engineer safety fuse (no rigid 2..5 ceiling): allow early engineer rushes,
-						// rapid multi-derrick captures in Oil Control / no-refinery modes, and parallel enemy steals.
+						// Demand-driven Engineer cap: never queue more engineers while >= 2 idle engineers
+						// sit unused in Guard/Area_Guard, and bound total engineers to actual tech/objective
+						// demand (2..8) instead of scaling up to 24 with Barracks count.
+						const int maxIdleEngineers = (needObjectiveEngineer || needBridgeEngineer)
+							? 3
+							: ((knownUncapturedTechs >= 3 && !hasLegalRefinery) ? 3 : 2);
 						const int maxEngineers = std::clamp(
-							8 + knownUncapturedTechs + pHouse->NumBarracks * 2 + (!hasLegalRefinery ? 4 : 0),
-							8, 24);
+							2 + std::min(4, knownUncapturedTechs)
+								+ (needBridgeEngineer ? 1 : 0)
+								+ (needObjectiveEngineer ? 2 : 0)
+								+ (!hasLegalRefinery ? 2 : 0),
+							2, 8);
 
-						if (pInf->Engineer && ownedEngineers >= maxEngineers)
+						if (pInf->Engineer && (ownedEngineers >= maxEngineers || idleEngineers >= maxIdleEngineers))
 							continue;
 
 						if (IsSpyInfantryV2(pInf) && ownedSpies >= 2)

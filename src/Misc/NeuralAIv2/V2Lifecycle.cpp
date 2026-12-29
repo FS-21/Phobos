@@ -70,7 +70,7 @@ namespace NeuralAIv2
 		constexpr size_t TelemetryJsonBufBytes = 260000u;
 		constexpr int TelemetrySightGridSide = 128;
 		constexpr size_t TelemetrySightGridBytes = static_cast<size_t>(TelemetrySightGridSide * TelemetrySightGridSide) / 8u;
-		constexpr int TelemetryVisionSide = 256;
+		constexpr int TelemetryVisionSide = 512;
 		constexpr size_t TelemetryVisionCells = static_cast<size_t>(TelemetryVisionSide * TelemetryVisionSide);
 		constexpr int TelemetryProductionSteps = 54;
 		constexpr int RadarNavalFlag = 16;
