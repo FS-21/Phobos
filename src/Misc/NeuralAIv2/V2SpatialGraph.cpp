@@ -3640,6 +3640,31 @@ namespace NeuralAIv2
 		return false;
 	}
 
+	void QueryFogFairOreScarcityV2(const HouseClass* pHouse, int32_t& outKnownOreVal,
+		int32_t& outKnownSpawnerTrees, int32_t& outExploredOreBlocks) noexcept
+	{
+		outKnownOreVal = 0;
+		outKnownSpawnerTrees = 0;
+		outExploredOreBlocks = 0;
+
+		if (!pHouse || ClampHouseIdx(pHouse) < 0)
+			return;
+
+		const auto& mem = GetHouseOreMemory(pHouse);
+
+		for (auto const& block : mem.Blocks)
+		{
+			if (!IsOreBlockExploredByV2(pHouse, block))
+				continue;
+
+			++outExploredOreBlocks;
+			outKnownOreVal += GetFogFairOreValue(pHouse, block);
+
+			if (block.HasSpawnerTree != 0u)
+				++outKnownSpawnerTrees;
+		}
+	}
+
 	bool IsCellInSightOfV2(const HouseClass* pHouse, CellStruct cell) noexcept
 	{
 		if (ClampHouseIdx(pHouse) < 0)

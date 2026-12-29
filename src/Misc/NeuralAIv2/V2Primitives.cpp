@@ -16,6 +16,7 @@
 #include <InfantryTypeClass.h>
 #include <LocomotionClass.h>
 #include <MapClass.h>
+#include <OverlayTypeClass.h>
 #include <SuperClass.h>
 #include <SuperWeaponTypeClass.h>
 #include <TechnoClass.h>
@@ -12557,8 +12558,17 @@ namespace NeuralAIv2
 						if (!isTechLandmark && dist > 32)
 							continue;
 
+						int32_t sweepOreVal = 0;
+						int32_t sweepTrees = 0;
+						int32_t sweepOreBlocks = 0;
+						QueryFogFairOreScarcityV2(pHouse, sweepOreVal, sweepTrees, sweepOreBlocks);
+						const bool sweepOreScarcity = sweepOreVal <= 600 && sweepTrees == 0
+							&& (graph.Intel.ExploredPctQ10 >= 150 || Unsorted::CurrentFrame >= 2700 || sweepOreBlocks > 0);
+						const bool isCashGen = pBld->Type->ProduceCashAmount > 0 || pBld->Type->ProduceCashStartup > 0;
 						const int danger = countVisibleHostileDefendersNear(capCell, 8);
-						const int maxDanger = isTechLandmark ? (crossIsland ? 1 : 2) : 0;
+						const int maxDanger = isTechLandmark
+							? ((sweepOreScarcity && isCashGen) ? 2 : (crossIsland ? 1 : 2))
+							: 0;
 
 						if (danger > maxDanger)
 							continue;
@@ -12572,7 +12582,16 @@ namespace NeuralAIv2
 						&& sameLandNeutralClaimed >= 1 && pBld->Type->ProduceCashAmount > 0;
 					const int tier = isObjectiveFlag ? 0
 						: (parallelCashIsland ? 0 : ((crossIsland ? 2 : 0) + (isNeutral ? 0 : 1)));
-					const int effDist = (pBld->Type->ProduceCashAmount > 0 || isObjectiveFlag) ? (dist / 2) : dist;
+					int32_t effOreVal = 0;
+					int32_t effTrees = 0;
+					int32_t effOreBlocks = 0;
+					QueryFogFairOreScarcityV2(pHouse, effOreVal, effTrees, effOreBlocks);
+					const bool scarcityCashBoost = (pBld->Type->ProduceCashAmount > 0 || pBld->Type->ProduceCashStartup > 0)
+						&& effOreVal <= 600 && effTrees == 0
+						&& (graph.Intel.ExploredPctQ10 >= 150 || Unsorted::CurrentFrame >= 2700 || effOreBlocks > 0);
+					const int effDist = scarcityCashBoost
+						? (dist / 4)
+						: ((pBld->Type->ProduceCashAmount > 0 || isObjectiveFlag) ? (dist / 2) : dist);
 
 					if (tier < bestTier
 						|| (tier == bestTier && (effDist < bestDist || (effDist == bestDist && pBld->UniqueID < bestUid))))
@@ -15307,6 +15326,294 @@ namespace NeuralAIv2
 								if (NeuralAIv1Muscles::OrderFootToEnter(cand.Inf, pTrans))
 									claimedInfUids.push_back(cand.Uid);
 							}
+						}
+					}
+				}
+			}
+		}
+
+		// Fog-fair deterministic Crate Hunting Sweep ("Oxygen Mode" under extreme ore scarcity):
+		// scans MapClass::Instance.Crates for visible crates and dispatches the best reachable idle
+		// (or under extreme ore scarcity, map-wide Scout/ZoneHold) unit per crate without interrupting combat.
+		{
+			int32_t crateOreVal = 0;
+			int32_t crateTrees = 0;
+			int32_t crateOreBlocks = 0;
+			QueryFogFairOreScarcityV2(pHouse, crateOreVal, crateTrees, crateOreBlocks);
+			const bool oreDepletedNoTrees = crateOreVal <= 600
+				&& crateTrees == 0
+				&& (graph.Intel.ExploredPctQ10 >= 150
+					|| Unsorted::CurrentFrame >= 2700
+					|| crateOreBlocks > 0);
+			const bool lowCashEmergency = pHouse->Available_Money() < 500
+				&& crateOreVal <= 600 && crateTrees == 0;
+			const bool oxygenCrateMode = oreDepletedNoTrees || lowCashEmergency;
+			const int crateCadence = oxygenCrateMode ? 30 : 45;
+
+			if ((Unsorted::CurrentFrame + pHouse->ArrayIndex * 7) % crateCadence == 0)
+			{
+				std::vector<CellStruct> visibleCrates;
+				const bool fogMatch = IsFogOfWarMatchV2();
+
+				for (auto const& crate : MapClass::Instance.Crates)
+				{
+					const CellStruct cc = crate.Location;
+
+					if (cc == CellStruct::Empty || !MapClass::Instance.CoordinatesLegal(cc))
+						continue;
+
+					auto const pCell = MapClass::Instance.TryGetCellAt(cc);
+
+					if (!pCell || pCell->OverlayTypeIndex < 0
+						|| pCell->OverlayTypeIndex >= OverlayTypeClass::Array.Count)
+					{
+						continue;
+					}
+
+					auto const pOvl = OverlayTypeClass::Array.GetItem(pCell->OverlayTypeIndex);
+
+					if (!pOvl || !pOvl->Crate)
+						continue;
+
+					if (!(IsCellInSightOfV2(pHouse, cc) || (!fogMatch && IsCellExploredByV2(pHouse, cc))))
+						continue;
+
+					if (std::find(visibleCrates.begin(), visibleCrates.end(), cc) == visibleCrates.end())
+						visibleCrates.push_back(cc);
+				}
+
+				if (!visibleCrates.empty())
+				{
+					std::sort(visibleCrates.begin(), visibleCrates.end(), [](const CellStruct& a, const CellStruct& b)
+					{
+						if (a.Y != b.Y)
+							return a.Y < b.Y;
+
+						return a.X < b.X;
+					});
+
+					std::vector<DWORD> usedHunterUids;
+					const int maxRadius = INT32_MAX;
+
+					for (auto const cc : visibleCrates)
+					{
+						auto const pCrateCell = MapClass::Instance.TryGetCellAt(cc);
+
+						if (!pCrateCell)
+							continue;
+
+						// Skip if one of our units is already moving straight to this crate.
+						bool alreadyClaimed = false;
+
+						for (auto const pOwn : FootClass::Array)
+						{
+							if (!pOwn || pOwn->Owner != pHouse || !pOwn->IsAlive || pOwn->InLimbo
+								|| pOwn->WhatAmI() == AbstractType::Aircraft)
+							{
+								continue;
+							}
+
+							if (pOwn->Destination != nullptr
+								&& ManhattanDist(CellClass::Coord2Cell(pOwn->Destination->GetCoords()), cc) <= 1)
+							{
+								alreadyClaimed = true;
+								usedHunterUids.push_back(pOwn->UniqueID);
+								break;
+							}
+						}
+
+						if (alreadyClaimed)
+							continue;
+
+						// Fog-fair safety check: skip crates guarded by heavy known enemy defenses/forces.
+						int crateDanger = 0;
+
+						for (auto const pDef : BuildingClass::Array)
+						{
+							if (!pDef || !pDef->IsAlive || pDef->InLimbo || !pDef->Type || !pDef->Owner
+								|| !pDef->Type->IsBaseDefense || !IsHostileHouse(pHouse, pDef->Owner)
+								|| !IsEnemyBuildingKnownToV2(pHouse, pDef))
+							{
+								continue;
+							}
+
+							if (ManhattanDist(pDef->GetMapCoords(), cc) <= 8)
+								crateDanger += 2;
+						}
+
+						if (crateDanger <= 2)
+						{
+							for (auto const pHostile : FootClass::Array)
+							{
+								if (!pHostile || !pHostile->IsAlive || pHostile->InLimbo || !pHostile->Owner
+									|| !IsHostileHouse(pHouse, pHostile->Owner)
+									|| IsHostileTechnoHiddenV2(pHouse, pHostile))
+								{
+									continue;
+								}
+
+								if (ManhattanDist(pHostile->GetMapCoords(), cc) <= 7
+									&& IsCellInSightOfV2(pHouse, pHostile->GetMapCoords()))
+								{
+									++crateDanger;
+								}
+							}
+						}
+
+						const int maxCrateDanger = oxygenCrateMode ? 2 : 1;
+
+						if (crateDanger > maxCrateDanger)
+							continue;
+
+						const bool crateOnWater = (pCrateCell->LandType == LandType::Water);
+						const int crateNormalZone = crateOnWater
+							? -1
+							: MapClass::Instance.GetMovementZoneType(cc, MovementZone::Normal, false);
+						const int crateWaterZone = crateOnWater
+							? MapClass::Instance.GetMovementZoneType(cc, MovementZone::Water, false)
+							: -1;
+
+						FootClass* pBestHunter = nullptr;
+						uint16_t bestDetachTaskId = V2TaskNone;
+						int bestScore = INT32_MAX;
+						DWORD bestUid = UINT32_MAX;
+
+						for (auto const pFoot : FootClass::Array)
+						{
+							if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->InLimbo
+								|| pFoot->Health <= 0 || pFoot->Transporter
+								|| pFoot->Deactivated || pFoot->IsUnderEMP()
+								|| pFoot->WhatAmI() == AbstractType::Aircraft)
+							{
+								continue;
+							}
+
+							if (pFoot->Target != nullptr
+								|| pFoot->CurrentMission == Mission::Attack
+								|| pFoot->CurrentMission == Mission::Enter
+								|| pFoot->CurrentMission == Mission::Capture
+								|| pFoot->CurrentMission == Mission::Sabotage
+								|| pFoot->CurrentMission == Mission::Unload)
+							{
+								continue;
+							}
+
+							auto const pType = pFoot->GetTechnoType();
+
+							if (!pType || pType->Insignificant || pFoot->SlaveOwner != nullptr || pType->Slaved)
+								continue;
+
+							if (IsHarvesterUnit(pFoot) || IsDeployerVehicle(pFoot)
+								|| IsLoadedAssaultTransportV2(pHouse, pFoot)
+								|| IsFootLeavingFactory(pFoot)
+								|| NeuralAIv1Muscles::IsFootInTransportOp(pHouse, pFoot->UniqueID)
+								|| NeuralAIv1Muscles::IsFootInLandTaxi(pHouse, pFoot->UniqueID)
+								|| NeuralAIv1Muscles::IsFootOnRepairTrip(pHouse, pFoot->UniqueID))
+							{
+								continue;
+							}
+
+							if (auto const pInf = abstract_cast<const InfantryClass*>(pFoot))
+							{
+								if (pInf->Type && (pInf->Type->Engineer || (pInf->Type->Infiltrate && pInf->Type->Agent)))
+									continue;
+							}
+
+							if (std::find(usedHunterUids.begin(), usedHunterUids.end(), pFoot->UniqueID) != usedHunterUids.end())
+								continue;
+
+							const bool isIdleMission = pFoot->CurrentMission == Mission::Guard
+								|| pFoot->CurrentMission == Mission::Area_Guard
+								|| pFoot->CurrentMission == Mission::Sleep
+								|| pFoot->CurrentMission == Mission::None;
+							uint16_t detachTaskId = V2TaskNone;
+							auto const* const pLease = FindUnitLeaseConst(*pState, pFoot->UniqueID);
+
+							if (pLease && pLease->TaskId != V2TaskNone)
+							{
+								const auto* const pTask = FindActiveTask(*pState, pLease->TaskId);
+								const bool canBorrowInOxygen = oxygenCrateMode
+									&& pTask != nullptr
+									&& (pTask->Primitive == V2PrimitiveId::ScoutZone
+										|| pTask->Primitive == V2PrimitiveId::DefendOrInterceptZone
+										|| pLease->Mode == V2LeaseMode::ZoneHold);
+
+								if (!canBorrowInOxygen && !IsRoutineDefendOrZoneHoldV2(pLease))
+									continue;
+
+								if (!isIdleMission && !(oxygenCrateMode && pTask && pTask->Primitive == V2PrimitiveId::ScoutZone))
+									continue;
+
+								detachTaskId = pLease->TaskId;
+							}
+							else if (!isIdleMission)
+							{
+								continue;
+							}
+
+							const CellStruct fc = pFoot->GetMapCoords();
+							const int dist = ManhattanDist(fc, cc);
+
+							if (dist > maxRadius)
+								continue;
+
+							const bool isNavalOnly = (pType->Naval || pType->SpeedType == SpeedType::Float)
+								&& !IsAmphibiousLandAndWaterV2(pType) && !IsFlyerFootV2(pFoot);
+							const bool canCrossBoth = IsAmphibiousLandAndWaterV2(pType) || IsFlyerFootV2(pFoot);
+							const bool isTeleporter = IsTrueTeleporterTypeV2(pType);
+
+							if (isNavalOnly && !crateOnWater)
+								continue;
+
+							if (!canCrossBoth && !isNavalOnly && crateOnWater)
+								continue;
+
+							if (!pCrateCell->IsClearToMove(pType->SpeedType, false, false, -1, pType->MovementZone, -1, false))
+								continue;
+
+							if (isNavalOnly)
+							{
+								const int fwz = MapClass::Instance.GetMovementZoneType(fc, MovementZone::Water, false);
+
+								if (fwz > 1 && crateWaterZone > 1 && fwz != crateWaterZone)
+									continue;
+							}
+							else if (!canCrossBoth && !isTeleporter)
+							{
+								const int fnz = MapClass::Instance.GetMovementZoneType(fc, MovementZone::Normal, pFoot->OnBridge);
+
+								if (!IsFootSameGroundCellV2(pHouse, pFoot, cc, fnz, crateNormalZone))
+									continue;
+							}
+
+							// Prefer teleporters (Chrono Legionnaire, instant island/cliff reach!) and fast
+							// scout/raider units over slow heavy siege tanks.
+							const int speed = std::max(1, static_cast<int>(pType->Speed));
+							const int effScore = isTeleporter
+								? std::max(1, (dist * 10) / 18)
+								: ((dist * 10) / std::clamp(speed, 3, 12));
+
+							if (effScore < bestScore
+								|| (effScore == bestScore && pFoot->UniqueID < bestUid))
+							{
+								pBestHunter = pFoot;
+								bestDetachTaskId = detachTaskId;
+								bestScore = effScore;
+								bestUid = pFoot->UniqueID;
+							}
+						}
+
+						if (pBestHunter != nullptr)
+						{
+							if (bestDetachTaskId != V2TaskNone)
+								DetachUnitFromTask(pHouse, pBestHunter->UniqueID, bestDetachTaskId);
+
+							pBestHunter->ClearMegaMissionData();
+							pBestHunter->SetTarget(nullptr);
+							pBestHunter->SetDestination(pCrateCell, true);
+							pBestHunter->QueueMission(Mission::Move, true);
+							V2SyncArchiveTarget(pBestHunter, cc);
+							usedHunterUids.push_back(pBestHunter->UniqueID);
 						}
 					}
 				}

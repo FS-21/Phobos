@@ -1025,7 +1025,7 @@ namespace NeuralAIv2
 				if (IsEcoBoosterBuildingV2(pBld))
 				{
 					const int owned = BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pBld, pHouse);
-					const int visLimit = HasResourceProductionV2(pBld) ? 6 : 1;
+					const int visLimit = HasResourceProductionV2(pBld) ? 8 : 1;
 
 					if (owned < visLimit)
 						return true;
@@ -2502,8 +2502,18 @@ namespace NeuralAIv2
 
 		int knownUncapturedTechs = 0;
 		int knownUncapturedCashTechs = 0;
+		int ownedResourceGenBlds = 0;
 		bool hasKnownHostileImmuneCapturable = false;
 		bool hasKnownHostileDestructibleBld = false;
+
+		for (auto const pOwnBld : pHouse->Buildings)
+		{
+			if (pOwnBld && pOwnBld->IsAlive && !pOwnBld->InLimbo && pOwnBld->Type
+				&& HasResourceProductionV2(pOwnBld->Type))
+			{
+				++ownedResourceGenBlds;
+			}
+		}
 
 		for (auto const pBld : BuildingClass::Array)
 		{
@@ -3557,6 +3567,21 @@ namespace NeuralAIv2
 		int minWarFactoryCost = INT32_MAX;
 		int minExpandRefCost = INT32_MAX;
 
+		// Fog-fair extreme ore scarcity detector ("Oxygen Mode"): triggers when ground ore is gone
+		// and no known regenerating SpawnsTiberium ore trees exist (or in No-Refinery / Oil Control modes).
+		int32_t knownExploredOreVal = 0;
+		int32_t knownSpawnerTrees = 0;
+		int32_t exploredOreBlocks = 0;
+		QueryFogFairOreScarcityV2(pHouse, knownExploredOreVal, knownSpawnerTrees, exploredOreBlocks);
+		const int32_t exploredPctQ10 = graph.Intel.ExploredPctQ10;
+		const bool groundOreExhausted = knownExploredOreVal <= 600
+			&& knownSpawnerTrees == 0
+			&& (exploredPctQ10 >= 150
+				|| Unsorted::CurrentFrame >= 2700
+				|| exploredOreBlocks > 0
+				|| (Unsorted::CurrentFrame >= 900 && exploredPctQ10 >= 80 && knownUncapturedCashTechs > 0));
+		const bool extremeOreScarcity = !hasLegalRefinery || groundOreExhausted;
+
 		// Q0: Buildings
 		if (pHouse->ConYards.Count > 0)
 		{
@@ -3701,6 +3726,8 @@ namespace NeuralAIv2
 				std::vector<V2CandEntry> allLegal;
 				std::vector<V2CandEntry> powerLegal;
 				std::vector<V2CandEntry> refineryLegal;
+				std::vector<V2CandEntry> resourceGenLegal;
+				std::vector<V2CandEntry> barracksLegal;
 
 				for (auto const pBld : BuildingTypeClass::Array)
 				{
@@ -3959,9 +3986,25 @@ namespace NeuralAIv2
 							continue;
 					}
 
-					// Refinery Spam Shield: require army production before 2nd refinery, War Factory before 3rd, and enforce hard cap
-					if (!isInProg && isRefineryBld)
+					// Refinery Spam Shield: require army production before 2nd refinery, War Factory before 3rd, and enforce hard cap.
+					// Under groundOreExhausted (0 known ore and 0 SpawnsTiberium trees), stop wasting credits on empty refineries/purifiers!
+					if (!isInProg && groundOreExhausted && pBld->OrePurifier && !isResourceGenBld)
+						continue;
+
+					if (!isInProg && isRefineryBld && !isResourceGenBld)
 					{
+						if (groundOreExhausted)
+						{
+							if (effectiveRefineries >= 1)
+								continue;
+
+							if ((exploredPctQ10 >= 200 || Unsorted::CurrentFrame >= 3600)
+								&& (knownUncapturedCashTechs > 0 || ownedResourceGenBlds > 0 || !resourceGenLegal.empty()))
+							{
+								continue;
+							}
+						}
+
 						if (factoryBankBottleneck)
 							continue;
 
@@ -4159,6 +4202,12 @@ namespace NeuralAIv2
 
 					if (isRefineryBld || isCashBld)
 						refineryLegal.push_back(entry);
+
+					if (isResourceGenBld)
+						resourceGenLegal.push_back(entry);
+
+					if (cat == 0)
+						barracksLegal.push_back(entry);
 				}
 
 				// Under severe active air deficit (e.g. enemy strike-aircraft swarm exceeding our total AA capacity),
@@ -4296,6 +4345,38 @@ namespace NeuralAIv2
 						minPowerCost = e.Cost;
 				}
 
+				int minResGenCost = INT32_MAX;
+
+				for (auto const& e : resourceGenLegal)
+				{
+					if (e.Cost < minResGenCost)
+						minResGenCost = e.Cost;
+				}
+
+				int minBarracksCost = INT32_MAX;
+
+				for (auto const& e : barracksLegal)
+				{
+					if (e.Cost < minBarracksCost)
+						minBarracksCost = e.Cost;
+				}
+
+				const int wantedScarcityResGen = (money >= 4000) ? 8 : 6;
+				const bool prioritizeScarcityResGenQ0 = extremeOreScarcity
+					&& !outPool.InBlackout
+					&& !savingForSoleMcv
+					&& !savingForMcvFerry
+					&& !resourceGenLegal.empty()
+					&& ownedResourceGenBlds < wantedScarcityResGen
+					&& (!hasActiveIncome || money < 4500 || ownedResourceGenBlds < 3);
+				const bool prioritizeScarcityBarracksQ0 = extremeOreScarcity
+					&& !outPool.InBlackout
+					&& !savingForSoleMcv
+					&& !savingForMcvFerry
+					&& knownUncapturedCashTechs > 0
+					&& pHouse->NumBarracks == 0
+					&& !barracksLegal.empty();
+
 				// Hard Blackout Shield: during actual blackout, restrict Q0 to power-positive buildings if legal
 				if (outPool.InBlackout && !powerLegal.empty())
 				{
@@ -4312,7 +4393,35 @@ namespace NeuralAIv2
 					outPool.OpenMask |= (1u << 0);
 					FinalizeQueueCandidates(q0, powerLegal, QUEUE_MAX_CANDS[0], poolCursor, allowWait, pHouse, &ferryCtx);
 				}
+				else if (prioritizeScarcityResGenQ0 && activeBldInProg < 0)
+				{
+					// Oxygen Mode: under extreme ore scarcity, prioritize buildable resource generators
+					// (ProduceCashAmount / Phobos ResourceProductions) immediately in Q0!
+					const bool allowWait = !(money >= minResGenCost);
+					q0.Open = true;
+					q0.LayerALocked = false;
+
+					if (q0.LayerALocked || !allowWait)
+						outPool.LayerAMask |= (1u << 0);
+
+					outPool.OpenMask |= (1u << 0);
+					FinalizeQueueCandidates(q0, resourceGenLegal, QUEUE_MAX_CANDS[0], poolCursor, allowWait, pHouse, &ferryCtx);
+				}
+				else if (prioritizeScarcityBarracksQ0 && activeBldInProg < 0)
+				{
+					// Oxygen Mode: unlock Barracks immediately when cash-producing tech buildings await capture.
+					const bool allowWait = !(money >= minBarracksCost);
+					q0.Open = true;
+					q0.LayerALocked = false;
+
+					if (q0.LayerALocked || !allowWait)
+						outPool.LayerAMask |= (1u << 0);
+
+					outPool.OpenMask |= (1u << 0);
+					FinalizeQueueCandidates(q0, barracksLegal, QUEUE_MAX_CANDS[0], poolCursor, allowWait, pHouse, &ferryCtx);
+				}
 				else if (!outPool.InBlackout && !hasActiveIncome && effectiveRefineries == 0
+					&& !groundOreExhausted
 					&& minRefCost < INT32_MAX
 					&& (zeroIncUnlockQ0 || static_cast<int64_t>(money) < static_cast<int64_t>(minRefCost) + 600LL)
 					&& !refineryLegal.empty())
@@ -4387,6 +4496,7 @@ namespace NeuralAIv2
 		// and home is quiet with Q0 idle and a legal Refinery buildable, prevent Q1/Q2 from draining
 		// credits below the expansion Refinery cost (bounded by a deterministic per-house timer).
 		const bool rawEarlyRefExpandReserve = !campaignRestricted
+			&& !groundOreExhausted
 			&& !outPool.InBlackout
 			&& !remnantFocusEcoAndProd
 			&& !severeAirDeficit
@@ -4472,10 +4582,12 @@ namespace NeuralAIv2
 			const bool homeUnderUrgentAttack = graphNodes > 0u && graph.NodeStats[0].OwnUnderAttackUrgency > 0;
 			const bool needHostileObjectiveEngineer = hasKnownHostileImmuneCapturable
 				&& (ownedEngineers < (hasKnownHostileDestructibleBld ? (money >= 1500 ? 2 : 1) : 3));
+			const int wantedCashTechEngineers = (knownUncapturedCashTechs > 0)
+				? (extremeOreScarcity ? std::min(knownUncapturedCashTechs, money >= 2000 ? 6 : 3) : 1)
+				: 0;
 			const bool needObjectiveEngineer = needHostileObjectiveEngineer
 				|| needBridgeEngineer
-				|| (knownUncapturedCashTechs > 0
-					&& ownedEngineers < (!hasLegalRefinery ? std::min(8, knownUncapturedCashTechs) : 1));
+				|| (wantedCashTechEngineers > 0 && ownedEngineers < wantedCashTechEngineers);
 			const bool savingForFirstWfQ0 = pHouse->NumWarFactories == 0
 				&& effectiveRefineries >= 1
 				&& minWarFactoryCost < INT32_MAX
@@ -4595,10 +4707,14 @@ namespace NeuralAIv2
 
 			int16_t bestCashTechEngIdx = -1;
 
+			const int forceCashTechEngTarget = (knownUncapturedCashTechs > 0)
+				? (extremeOreScarcity ? std::min(knownUncapturedCashTechs, money >= 2000 ? 4 : 2) : 1)
+				: 0;
+
 			if (bestObjEngIdx < 0
 				&& bestBridgeEngIdx < 0
-				&& knownUncapturedCashTechs > 0
-				&& ownedEngineers == 0
+				&& forceCashTechEngTarget > 0
+				&& ownedEngineers < forceCashTechEngTarget
 				&& !outPool.InBlackout
 				&& !savingForSoleMcv
 				&& !savingForMcvFerry
@@ -4954,7 +5070,7 @@ namespace NeuralAIv2
 			const bool inProgIsHarvester = pInProgVeh && (pInProgVeh->Harvester || pInProgVeh->ResourceGatherer
 				|| pInProgVeh->Weeder || pInProgVeh->Enslaves != nullptr);
 			const bool inProgIsMcv = pInProgVeh && pInProgVeh->DeploysInto && pInProgVeh->DeploysInto->ConstructionYard;
-			const bool harvStarveUnlockQ2 = outPool.ZeroIncome && effectiveRefineries > 0
+			const bool harvStarveUnlockQ2 = outPool.ZeroIncome && !groundOreExhausted && effectiveRefineries > 0
 				&& ownedHarvesters == 0 && minHarvCost < INT32_MAX && money < minHarvCost
 				&& !inProgIsHarvester && !inProgVehNearlyDone;
 			const bool soleMcvUnlockQ2 = (savingForSoleMcv || needSoleMcv) && !inProgIsMcv && !inProgVehNearlyDone;
@@ -5035,15 +5151,19 @@ namespace NeuralAIv2
 					const bool isHarvUnit = pUnit->Harvester || pUnit->ResourceGatherer || pUnit->Weeder
 						|| pUnit->Enslaves != nullptr;
 					const bool isEcoRec = isHarvUnit || isMcv;
-					const bool needSoleHarv = !needSoleMcv && !hasActiveIncome && effectiveRefineries > 0
+					const bool needSoleHarv = !needSoleMcv && !groundOreExhausted && !hasActiveIncome && effectiveRefineries > 0
 						&& ownedHarvesters == 0 && minHarvCost < INT32_MAX;
 
 					if (!isNaval && needSoleHarv && !isHarvUnit && !isInProg)
 						continue;
 
-					// Harvester Spam Shield: scale with refineries up to 32 so multi-outpost expansions boom like v1
+					// Harvester Spam Shield: scale with refineries up to 32 so multi-outpost expansions boom like v1.
+					// Under groundOreExhausted (0 known ore & 0 spawner trees), stop building useless harvesters!
 					if (!isNaval && isHarvUnit && !isInProg)
 					{
+						if (groundOreExhausted && (ownedHarvesters >= 1 || exploredPctQ10 >= 200 || Unsorted::CurrentFrame >= 3600))
+							continue;
+
 						const int maxHarvs = std::clamp(effectiveRefineries * 2, 2, 32);
 
 						if (ownedHarvesters >= maxHarvs)
