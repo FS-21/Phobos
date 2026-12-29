@@ -6651,4 +6651,72 @@ namespace NeuralAIv1Muscles
 
 		return PutAshoreNow(pTransport, groundZone);
 	}
+
+	bool ReleaseStalledTransportForV2(HouseClass* pHouse, DWORD transUid, int idleFrames) noexcept
+	{
+		if (!pHouse || transUid == 0u)
+			return true;
+
+		auto& macro = GetMacroState(pHouse);
+		auto const itOpId = macro.TransportOpOf.find(transUid);
+
+		if (itOpId == macro.TransportOpOf.end())
+			return true;
+
+		const int opId = itOpId->second;
+
+		for (size_t oi = 0u; oi < macro.TransportOps.size(); ++oi)
+		{
+			auto& op = macro.TransportOps[oi];
+
+			if (op.Id != opId)
+				continue;
+
+			size_t tIdx = op.Transports.size();
+
+			for (size_t ti = 0u; ti < op.Transports.size(); ++ti)
+			{
+				if (op.Transports[ti].UniqueID == transUid)
+				{
+					tIdx = ti;
+					break;
+				}
+			}
+
+			// Allow a parked transport actively boarding teammates extra headroom before breaking it out.
+			if (tIdx < op.Transports.size() && op.Transports[tIdx].Leg == NeuralOpLeg::Parked && idleFrames < 450)
+				return false;
+
+			macro.TransportOpOf.erase(transUid);
+
+			if (tIdx < op.Transports.size())
+				op.Transports.erase(op.Transports.begin() + static_cast<std::ptrdiff_t>(tIdx));
+
+			for (size_t mi = op.Members.size(); mi > 0u; --mi)
+			{
+				auto& member = op.Members[mi - 1u];
+
+				if (member.Transport != transUid)
+					continue;
+
+				if (!member.Aboard)
+				{
+					member.Transport = 0u;
+					continue;
+				}
+
+				macro.TransportOpOf.erase(member.UniqueID);
+
+				if (member.Client == NeuralOpClient::CommanderTask)
+					NeuralAIv2::OnTransportMemberReleased(pHouse, member.V2TaskId, member.UniqueID, "stalled_transport_rescue");
+
+				op.Members.erase(op.Members.begin() + static_cast<std::ptrdiff_t>(mi - 1u));
+			}
+
+			return true;
+		}
+
+		macro.TransportOpOf.erase(transUid);
+		return true;
+	}
 }
