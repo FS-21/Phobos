@@ -4640,9 +4640,9 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 					continue;
 				}
 
-				// Never spam unarmed bunkers (Battle Bunkers / Tank Bunkers):
-				// block them completely when under attack or frontline threat, when an empty bunker already exists,
-				// when we already own 2, or when we lack compatible idle units to garrison them!
+				// Never spam empty unarmed bunkers (Battle Bunkers / Tank Bunkers):
+				// block them when under attack or frontline threat, whenever an empty bunker already exists,
+				// when lacking compatible units, or past the organic base-scaled cap (Tank 2..8, Battle 2..6).
 				if (isUnarmedBunker)
 				{
 					if (defendsAsAttacked || frontlineThreatActive || underVehicleAttack || underInfantryAttack
@@ -4651,16 +4651,19 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 						continue;
 					}
 
+					const int maxBattleBunkers = std::clamp(pHouse->ConYards.Count * 2, 2, 6);
+					const int maxTankBunkers = std::clamp(pHouse->ConYards.Count * 2, 2, 8);
+
 					if (pBld->CanBeOccupied
-						&& (emptyOwnedBattleBunkers >= 1 || ownedBattleBunkers >= 2 || owned >= 2
-							|| compatibleOccupierInfCount < 2))
+						&& (emptyOwnedBattleBunkers >= 1 || ownedBattleBunkers >= maxBattleBunkers
+							|| owned >= maxBattleBunkers || compatibleOccupierInfCount < 2))
 					{
 						continue;
 					}
 
 					if (pBld->Bunker
-						&& (emptyOwnedTankBunkers >= 1 || ownedTankBunkers >= 2 || owned >= 2
-							|| compatibleBunkerableTankCount < 1))
+						&& (emptyOwnedTankBunkers >= 1 || ownedTankBunkers >= maxTankBunkers
+							|| owned >= maxTankBunkers || compatibleBunkerableTankCount < 1))
 					{
 						continue;
 					}
@@ -4945,6 +4948,72 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				candSlot = 1;
 				candFree = true;
 			}
+			else if (isResourceGenBld)
+			{
+				// Passive cash / Phobos ResourceProductions generators (e.g. ROBOTSILO_GEN1):
+				// allow up to 10 (or fog-fair rival count - 1 so two AIs never escalate infinitely).
+				int maxEnemyKnownResGen = 0;
+
+				for (auto const pOther : HouseClass::Array)
+				{
+					if (!pOther || pOther == pHouse || pOther->Defeated || pOther->IsNeutral()
+						|| pHouse->IsAlliedWith(pOther))
+					{
+						continue;
+					}
+
+					int enemyResGenCount = 0;
+
+					for (auto const pEB : pOther->Buildings)
+					{
+						if (!pEB || !pEB->IsAlive || pEB->InLimbo || !pEB->Type || pEB->Type->TechLevel < 0)
+							continue;
+
+						if (!IsEnemyBuildingKnown(pHouse, pEB))
+							continue;
+
+						bool ebResGen = (pEB->Type->ProduceCashAmount > 0);
+
+						if (!ebResGen)
+						{
+							if (auto const pEbExt = TechnoTypeExt::TryFetch(pEB->Type))
+							{
+								for (auto const& prod : pEbExt->ResourceProductions)
+								{
+									if (prod.Amount > 0)
+									{
+										ebResGen = true;
+										break;
+									}
+								}
+							}
+						}
+
+						if (ebResGen)
+							++enemyResGenCount;
+					}
+
+					if (enemyResGenCount > maxEnemyKnownResGen)
+						maxEnemyKnownResGen = enemyResGenCount;
+				}
+
+				const int baseMaxResourceGens = dryOrOrelessEconomy
+					? 10
+					: std::clamp(2 + pHouse->ConYards.Count * 2, 4, 10);
+				const int maxResourceGens = std::clamp(
+					std::max(baseMaxResourceGens, maxEnemyKnownResGen - 1),
+					baseMaxResourceGens, 32);
+
+				if (owned >= maxResourceGens)
+					continue;
+
+				if (armyFirstHolds && !dryOrOrelessEconomy && money < 4000)
+					continue;
+
+				score = scores[1] + 950 - std::min(owned, 8) * 90 + (owned < maxEnemyKnownResGen - 1 ? 450 : 0);
+				candSlot = 1;
+				candFree = true;
+			}
 			else
 			{
 				// Tech & Support buildings (Radar, Battle Lab, Ore Purifier, Industrial Plant,
@@ -4964,9 +5033,13 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 				// Gap and cloak generators, inhibitors and radar jammers: one more while a key building
 				// is outside the network and power allows (AdvAI BuildSupport), placed to cover it
 				// (FindSpatialTetrisBuildCell); the other support buildings keep the cap.
-				if (IsCoverageSupport(pBld))
+				const bool isCovSupport = IsCoverageSupport(pBld);
+
+				if (isCovSupport)
 				{
-					if (!SupportCopyWanted(pHouse, pBld, owned))
+					const int maxCovCopies = std::clamp(1 + pHouse->ConYards.Count, 2, 6);
+
+					if (owned >= maxCovCopies || !SupportCopyWanted(pHouse, pBld, owned))
 						continue;
 				}
 				else if (owned >= maxAllowed)
@@ -4974,7 +5047,17 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 					continue;
 				}
 
-				score = scores[4] + 550 + std::min(600, pBld->Cost / 3) - owned * 700;
+				if (isCovSupport)
+				{
+					// Competitive defense-tab score so Gap / Stealth Generators & Anti-SW Inhibitors
+					// (BuildCat=Combat) actually win over redundant turrets once tech & power surplus are ready.
+					const int covBase = (owned == 0) ? 2400 : std::max(900, 2100 - owned * 350);
+					score = scores[4] + covBase + std::min(600, pBld->Cost / 3);
+				}
+				else
+				{
+					score = scores[4] + 550 + std::min(600, pBld->Cost / 3) - owned * 700;
+				}
 				candSlot = 4;
 				candFree = true;
 
@@ -8316,10 +8399,30 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 			}
 
 			if (tankBunkersToFill > 0 && pUnit->Bunkerable && !isEconomyUnit && !isMCV && !isSuicideVehicle
-				&& score > bestBunkerTankScore)
+				&& !pUnit->DeploysInto && !pUnit->Harvester && !pUnit->ResourceGatherer
+				&& !IsRepairerUnitType(pUnit) && !(pUnit->Passengers > 0 && !pUnit->OpenTopped)
+				&& pWpn && pWpn->Damage > 0)
 			{
-				bestBunkerTankScore = score;
-				bestBunkerTankIdx = pUnit->ArrayIndex;
+				const auto bLoco = pUnit->Locomotor;
+				const bool validBunkerLoco = bLoco == LocomotionClass::CLSIDs::Drive
+					|| bLoco == LocomotionClass::CLSIDs::Walk
+					|| bLoco == LocomotionClass::CLSIDs::Tunnel
+					|| bLoco == LocomotionClass::CLSIDs::Teleport
+					|| bLoco == LocomotionClass::CLSIDs::Jumpjet;
+				auto const pBnkExt = TechnoTypeExt::Fetch(pUnit);
+
+				if (validBunkerLoco
+					&& ((pBnkExt && pBnkExt->BunkerableAnyway)
+						|| (pUnit->Turret && pUnit->SpeedType != SpeedType::Hover)))
+				{
+					const int bunkerCandScore = score + std::min(600, pUnit->GetActualCost(pHouse) / 4);
+
+					if (bunkerCandScore > bestBunkerTankScore)
+					{
+						bestBunkerTankScore = bunkerCandScore;
+						bestBunkerTankIdx = pUnit->ArrayIndex;
+					}
+				}
 			}
 		}
 	}

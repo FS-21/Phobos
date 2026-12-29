@@ -9577,52 +9577,6 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			continue;
 		}
 
-		// Prioritize filling any owned empty Tank Bunker with compatible idle Bunkerable tanks
-		if (isUnitIdle && pType->Bunkerable && !pType->Naval && !pType->Harvester && !pType->ResourceGatherer
-			&& pUnit->BunkerLinkedItem == nullptr && pPrimaryWpn && pPrimaryWpn->Damage > 0)
-		{
-			const int unitZoneForBunker
-				= ObjectZone(pUnit, MovementZone::Normal);
-			BuildingClass* pBestTankBunker = nullptr;
-			int bestTankBunkerDist = 4096;
-
-			for (auto const pBld : pHouse->Buildings)
-			{
-				if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type || !pBld->Type->Bunker
-					|| pBld->BunkerLinkedItem != nullptr)
-				{
-					continue;
-				}
-
-				const int bz
-					= ObjectZone(pBld, MovementZone::Normal);
-
-				if (unitZoneForBunker >= 0 && bz >= 0 && bz != unitZoneForBunker)
-					continue;
-
-				const bool anotherTankAlreadyEntering = CountOwnFootsGoingFor(UnitClass::Array, pHouse, pBld, pUnit,
-					GoingForDestination | GoingForArchive | GoingForLink, true,
-					[](const UnitClass* pOtherU) { return pOtherU->CurrentMission == Mission::Enter || pOtherU->QueuedMission == Mission::Enter; }) > 0;
-
-				if (anotherTankAlreadyEntering)
-					continue;
-
-				const int d = pUnit->DistanceFrom(pBld);
-
-				if (d <= bestTankBunkerDist)
-				{
-					bestTankBunkerDist = d;
-					pBestTankBunker = pBld;
-				}
-			}
-
-			if (pBestTankBunker)
-			{
-				OrderFootToEnter(pUnit, pBestTankBunker);
-				continue;
-			}
-		}
-
 		// Slot 68 (Psychedelic Chaos Gas): Target non-berserk heavy enemy tanks!
 		if (pWH && pWH->Psychedelic && isUnitIdle && pEnemyChaosTarget && SlotGateHeld(scores[68], 80, 68, pUnit->UniqueID)
 			&& pUnit->DistanceFrom(pEnemyChaosTarget) <= 3584)
@@ -9857,9 +9811,47 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				continue;
 		}
 
-		// Tank Bunker Garrisoning (Bunkerable=yes into empty owned Tank Bunker):
-		// Fortify base perimeter!
-		if (pType->Bunkerable && isUnitIdle && pUnit->BunkerLinkedItem == nullptr && (IsAITickWindow(90, 20)))
+		// Respond to allied Beacon with idle combat units
+		if (pBeaconCell && isUnitIdle)
+		{
+			DispatchFootToTargetOrTransport(pUnit, pBeaconCell, Mission::AttackMove, false);
+		}
+	}
+
+	// Smart Tank Bunker Garrisoning: for each empty owned Tank Bunker, select the strongest
+	// compatible idle Bunkerable combat tank on the same landmass (favoring heavy powerhouses
+	// like Overlord/Apocalypse/Prism/Rhino plus mixing versatile AA+ground tanks like Gattling
+	// Tank when no bunkered AA exists yet), rather than grabbing the first unit in array order.
+	{
+		int bunkeredAAUnits = 0;
+		bool anyEmptyTankBunker = false;
+
+		for (auto const pBld : pHouse->Buildings)
+		{
+			if (!pBld || pBld->InLimbo || !pBld->IsAlive || !pBld->Type || !pBld->Type->Bunker)
+				continue;
+
+			if (pBld->BunkerLinkedItem == nullptr)
+			{
+				anyEmptyTankBunker = true;
+			}
+			else if (auto const pLinkedType = pBld->BunkerLinkedItem->GetTechnoType())
+			{
+				for (int wi = 0; wi < 2; ++wi)
+				{
+					auto const pWS = pLinkedType->GetWeapon(wi);
+					auto const pW = pWS ? pWS->WeaponType : nullptr;
+
+					if (pW && pW->Damage > 0 && pW->Projectile && pW->Projectile->AA)
+					{
+						++bunkeredAAUnits;
+						break;
+					}
+				}
+			}
+		}
+
+		if (anyEmptyTankBunker)
 		{
 			for (auto const pBld : pHouse->Buildings)
 			{
@@ -9869,19 +9861,144 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 					continue;
 				}
 
-				if (pUnit->DistanceFrom(pBld) <= 3072)
-				{
-					DispatchFootToTargetOrTransport(pUnit, pBld, Mission::Enter, false);
+				bool alreadyEntering = false;
 
-					break;
+				for (auto const pOtherU : UnitClass::Array)
+				{
+					if (!pOtherU || pOtherU->Owner != pHouse || !pOtherU->IsAlive || pOtherU->InLimbo)
+						continue;
+
+					if ((pOtherU->CurrentMission == Mission::Enter || pOtherU->QueuedMission == Mission::Enter)
+						&& (pOtherU->Destination == pBld || pOtherU->ArchiveTarget == pBld || pOtherU->GetNthLink(0) == pBld))
+					{
+						alreadyEntering = true;
+						break;
+					}
+				}
+
+				if (alreadyEntering)
+					continue;
+
+				const int bz = ObjectZone(pBld, MovementZone::Normal);
+				UnitClass* pBestTank = nullptr;
+				int bestTankScore = INT32_MIN;
+				bool bestTankHasAA = false;
+
+				for (auto const pU : UnitClass::Array)
+				{
+					if (!pU || pU->Owner != pHouse || !pU->IsAlive || pU->InLimbo || pU->Transporter
+						|| pU->Deactivated || pU->IsUnderEMP() || pU->BunkerLinkedItem != nullptr
+						|| pU->ParasiteEatingMe != nullptr)
+					{
+						continue;
+					}
+
+					auto const pUT = pU->Type;
+
+					if (!pUT || !pUT->Bunkerable || pUT->Naval || pUT->Harvester || pUT->ResourceGatherer
+						|| pUT->DeploysInto || pUT->Insignificant || pU->SlaveOwner != nullptr || pUT->Slaved
+						|| (pUT->Passengers > 0 && !pUT->OpenTopped))
+					{
+						continue;
+					}
+
+					// Match exact YR + Phobos FootClass_IsBunkerableNow engine rules (excludes turretless
+					// vehicles like BFRT/MGTK and Hover locomotors unless BunkerableAnyway=true).
+					const auto bLoco = pUT->Locomotor;
+					const bool validBunkerLoco = bLoco == LocomotionClass::CLSIDs::Drive
+						|| bLoco == LocomotionClass::CLSIDs::Walk
+						|| bLoco == LocomotionClass::CLSIDs::Tunnel
+						|| bLoco == LocomotionClass::CLSIDs::Teleport
+						|| bLoco == LocomotionClass::CLSIDs::Jumpjet;
+					auto const pUTExt = TechnoTypeExt::Fetch(pUT);
+
+					if (!validBunkerLoco
+						|| (!(pUTExt && pUTExt->BunkerableAnyway)
+							&& (!pUT->Turret || pUT->SpeedType == SpeedType::Hover)))
+					{
+						continue;
+					}
+
+					if (pU->Target != nullptr
+						|| (pU->CurrentMission != Mission::Guard && pU->CurrentMission != Mission::Area_Guard))
+					{
+						continue;
+					}
+
+					const int uz = ObjectZone(pU, MovementZone::Normal);
+
+					if (uz >= 0 && bz >= 0 && uz != bz)
+						continue;
+
+					const int distLeptons = pU->DistanceFrom(pBld);
+
+					if (distLeptons > 10240)
+						continue;
+
+					bool canGround = false;
+					bool canAir = false;
+					bool hasRealWeapon = false;
+					bool isSuicideOrRepair = false;
+					int maxRangeLeptons = 0;
+
+					for (int wi = 0; wi < 2; ++wi)
+					{
+						auto const pWS = pUT->GetWeapon(wi);
+						auto const pW = pWS ? pWS->WeaponType : nullptr;
+
+						if (!pW)
+							continue;
+
+						if (pW->Suicide || pW->Damage < 0)
+						{
+							isSuicideOrRepair = true;
+							continue;
+						}
+
+						if (pW->Damage <= 0)
+							continue;
+
+						hasRealWeapon = true;
+
+						if (pW->Range > maxRangeLeptons)
+							maxRangeLeptons = pW->Range;
+
+						if (!pW->Projectile || pW->Projectile->AG)
+							canGround = true;
+
+						if (pW->Projectile && pW->Projectile->AA)
+							canAir = true;
+					}
+
+					if (!hasRealWeapon || isSuicideOrRepair || !canGround)
+						continue;
+
+					const int unitCost = std::max(0, pUT->GetActualCost(pHouse));
+					int sc = std::min(2400, unitCost)
+						+ std::min(450, (maxRangeLeptons / 256) * 45)
+						- (distLeptons / 256) * 18;
+
+					if (canAir && bunkeredAAUnits == 0)
+						sc += 750;
+					else if (canAir)
+						sc += 200;
+
+					if (!pBestTank || sc > bestTankScore || (sc == bestTankScore && pU->UniqueID < pBestTank->UniqueID))
+					{
+						pBestTank = pU;
+						bestTankScore = sc;
+						bestTankHasAA = canAir;
+					}
+				}
+
+				if (pBestTank)
+				{
+					OrderFootToEnter(pBestTank, pBld);
+
+					if (bestTankHasAA)
+						++bunkeredAAUnits;
 				}
 			}
-		}
-
-		// Respond to allied Beacon with idle combat units
-		if (pBeaconCell && isUnitIdle)
-		{
-			DispatchFootToTargetOrTransport(pUnit, pBeaconCell, Mission::AttackMove, false);
 		}
 	}
 
