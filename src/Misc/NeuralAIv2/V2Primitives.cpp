@@ -48,6 +48,7 @@ namespace NeuralAIv1Muscles
 {
 	bool IsFootOnRepairTrip(const HouseClass* pHouse, DWORD uid) noexcept;
 	int CountActiveCommanderTransportOpsForV2(const HouseClass* pHouse) noexcept;
+	int PutAshoreNowForV2(FootClass* pTransport, int groundZone = -1) noexcept;
 }
 
 namespace NeuralAIv2
@@ -11062,7 +11063,18 @@ namespace NeuralAIv2
 
 					if (arrivedAtDrop && onValidLand && pFoot->GetHeight() >= -16)
 					{
-						if (pFoot->CurrentMission != Mission::Unload)
+						auto const pFootType = pFoot->GetTechnoType();
+
+						if (!isAir && !pFoot->OnBridge && pFootType
+							&& pFootType->SpeedType == SpeedType::Hover
+							&& NeuralAIv1Muscles::PutAshoreNowForV2(pFoot, -1) > 0)
+						{
+							pFoot->SetDestination(nullptr, true);
+							pFoot->ClearNavigationList();
+							pFoot->SetTarget(nullptr);
+							pFoot->QueueMission(Mission::Guard, false);
+						}
+						else if (pFoot->CurrentMission != Mission::Unload)
 						{
 							pFoot->SetDestination(nullptr, true);
 							pFoot->ClearNavigationList();
@@ -13104,7 +13116,10 @@ namespace NeuralAIv2
 
 				const Mission m = pTrans->CurrentMission;
 				const bool isIdleMission = (m == Mission::Guard || m == Mission::Area_Guard || m == Mission::Sleep);
-				const bool movingNow = pTrans->Locomotor && pTrans->Locomotor->Is_Moving();
+				const bool isHover = pType->SpeedType == SpeedType::Hover;
+				// HoverLocomotionClass keeps Is_Moving() true while floating/bobbing in place;
+				// rely on mission + Destination check for hovercrafts so stranded cargo still recovers.
+				const bool movingNow = !isHover && pTrans->Locomotor && pTrans->Locomotor->Is_Moving();
 				const CellStruct here = pTrans->GetMapCoords();
 				const bool hasActiveDest = pTrans->Destination != nullptr
 					&& ManhattanDist(here, CellClass::Coord2Cell(pTrans->Destination->GetCoords())) > 2;
@@ -13247,15 +13262,29 @@ namespace NeuralAIv2
 					return pCell;
 				};
 
-				if (!isCarryall && !pTrans->OnBridge
-					&& isValidDropCell(here, true) != nullptr
-					&& hasClearAdjacentUnloadCell(here))
+				if (!isCarryall && !pTrans->OnBridge && pTrans->GetHeight() >= -16
+					&& hasClearAdjacentUnloadCell(here)
+					&& (isValidDropCell(here, true) != nullptr || isHover))
 				{
-					pTrans->SetDestination(nullptr, true);
-					pTrans->ClearNavigationList();
-					pTrans->QueueMission(Mission::Unload, true);
-					itIdle->second = now;
-					return;
+					// UnitClass::Mission_Unload waits for Locomotor->Is_Moving() == false, which
+					// hovercrafts never report while floating; put cargo ashore directly first.
+					if (!isAir && NeuralAIv1Muscles::PutAshoreNowForV2(pTrans, -1) > 0)
+					{
+						pTrans->SetDestination(nullptr, true);
+						pTrans->ClearNavigationList();
+						pTrans->QueueMission(Mission::Guard, false);
+						itIdle->second = now;
+						return;
+					}
+
+					if (isValidDropCell(here, true) != nullptr)
+					{
+						pTrans->SetDestination(nullptr, true);
+						pTrans->ClearNavigationList();
+						pTrans->QueueMission(Mission::Unload, true);
+						itIdle->second = now;
+						return;
+					}
 				}
 
 				CellClass* pDropCell = nullptr;
@@ -16282,7 +16311,16 @@ namespace NeuralAIv2
 
 							if (distToDrop <= 5 && curLandOk && pTrans->GetHeight() >= -16)
 							{
-								if (pTrans->CurrentMission != Mission::Unload)
+								if (!pTrans->OnBridge && pTransType->SpeedType == SpeedType::Hover
+									&& NeuralAIv1Muscles::PutAshoreNowForV2(pTrans, -1) > 0)
+								{
+									if (subEntry.DetachTaskId != V2TaskNone)
+										DetachUnitFromTask(pHouse, pTrans->UniqueID, subEntry.DetachTaskId);
+
+									pTrans->ClearMegaMissionData();
+									pTrans->QueueMission(Mission::Guard, false);
+								}
+								else if (pTrans->CurrentMission != Mission::Unload)
 								{
 									if (subEntry.DetachTaskId != V2TaskNone)
 										DetachUnitFromTask(pHouse, pTrans->UniqueID, subEntry.DetachTaskId);
