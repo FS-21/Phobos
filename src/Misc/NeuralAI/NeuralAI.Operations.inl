@@ -6643,4 +6643,12 @@ namespace NeuralAIv1Muscles
 
 		return count;
 	}
+
+	int PutAshoreNowForV2(FootClass* pTransport, int groundZone) noexcept
+	{
+		if (!pTransport || !pTransport->IsAlive || pTransport->InLimbo)
+			return 0;
+
+		return PutAshoreNow(pTransport, groundZone);
+	}
 }
