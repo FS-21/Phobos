@@ -7905,6 +7905,16 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 						IssueMoveOrder(pUnit, pIslandResourceGoalCell, 3.0);
 					}
 				}
+				else if (useV2)
+				{
+					// V2 skips the legacy v1 ferry driver loop; book a real TransportOp
+					// instead of directly boarding an unowned beached transport.
+					if (!IsInTransportOp(pHouse, pUnit->UniqueID) && pIslandResourceGoalCell
+						&& (!isMovingToDest || IsAITickWindow(120, 20)))
+					{
+						DispatchFootToTargetOrTransport(pUnit, pIslandResourceGoalCell, Mission::Move, false);
+					}
+				}
 				else
 				{
 					ClearStaleEnterOrUnreachableCrossIslandMission(pUnit, false);
@@ -8493,6 +8503,16 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 						if (!isNanoMoving || (IsAITickWindow(90, 25)))
 						{
 							IssueMoveOrder(pUnit, pIslandResourceGoalCell, 3.0);
+						}
+					}
+					else if (useV2)
+					{
+						// V2 skips the legacy v1 ferry driver loop; route cross-water Slave Miner
+						// colonization through TransportOps instead of boarding an unowned transport.
+						if (!IsInTransportOp(pHouse, pUnit->UniqueID) && pIslandResourceGoalCell
+							&& (!isNanoMoving || IsAITickWindow(120, 20)))
+						{
+							DispatchFootToTargetOrTransport(pUnit, pIslandResourceGoalCell, Mission::Move, false);
 						}
 					}
 					else

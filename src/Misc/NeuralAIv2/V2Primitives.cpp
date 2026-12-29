@@ -49,6 +49,7 @@ namespace NeuralAIv1Muscles
 	bool IsFootOnRepairTrip(const HouseClass* pHouse, DWORD uid) noexcept;
 	int CountActiveCommanderTransportOpsForV2(const HouseClass* pHouse) noexcept;
 	int PutAshoreNowForV2(FootClass* pTransport, int groundZone = -1) noexcept;
+	bool ReleaseStalledTransportForV2(HouseClass* pHouse, DWORD transUid, int idleFrames) noexcept;
 }
 
 namespace NeuralAIv2
@@ -13228,6 +13229,9 @@ namespace NeuralAIv2
 				if ((inTransportOp || hasActiveLease) && idleFrames < 240)
 					return;
 
+				if (inTransportOp && !NeuralAIv1Muscles::ReleaseStalledTransportForV2(pHouse, pTrans->UniqueID, idleFrames))
+					return;
+
 				const bool isAir = pTrans->WhatAmI() == AbstractType::Aircraft;
 				const bool isAirCarryall = isAir && static_cast<const AircraftTypeClass*>(pType)->Carryall;
 				const bool isExtCarryall = pTypeExt && pTypeExt->Carryall.Get();
@@ -13301,7 +13305,7 @@ namespace NeuralAIv2
 					return true;
 				};
 
-				auto hasClearAdjacentUnloadCell = [&](CellStruct center) noexcept -> bool
+				auto hasAdjacentUnloadCell = [&](CellStruct center, bool allowOccupied) noexcept -> bool
 				{
 					for (int dy = -1; dy <= 1; ++dy)
 					{
@@ -13315,12 +13319,17 @@ namespace NeuralAIv2
 								static_cast<short>(center.Y + dy)
 							};
 
-							if (isPassClearAtCell(adj, false))
+							if (isPassClearAtCell(adj, allowOccupied))
 								return true;
 						}
 					}
 
 					return false;
+				};
+
+				auto hasClearAdjacentUnloadCell = [&](CellStruct center) noexcept -> bool
+				{
+					return hasAdjacentUnloadCell(center, false);
 				};
 
 				auto isValidDropCell = [&](CellStruct c, bool allowOccupied) noexcept -> CellClass*
@@ -13346,7 +13355,7 @@ namespace NeuralAIv2
 				};
 
 				if (!isCarryall && !pTrans->OnBridge && pTrans->GetHeight() >= -16
-					&& hasClearAdjacentUnloadCell(here)
+					&& hasAdjacentUnloadCell(here, true)
 					&& (isValidDropCell(here, true) != nullptr || isHover))
 				{
 					// UnitClass::Mission_Unload waits for Locomotor->Is_Moving() == false, which
@@ -13360,7 +13369,7 @@ namespace NeuralAIv2
 						return;
 					}
 
-					if (isValidDropCell(here, true) != nullptr)
+					if (hasClearAdjacentUnloadCell(here) && isValidDropCell(here, true) != nullptr)
 					{
 						pTrans->SetDestination(nullptr, true);
 						pTrans->ClearNavigationList();
@@ -13454,17 +13463,21 @@ namespace NeuralAIv2
 
 				if (pDropCell)
 				{
+					bool ordered = false;
+
 					if (isCarryall)
 					{
 						pTrans->SetDestination(pDropCell, true);
 						pTrans->QueueMission(Mission::Move, true);
+						ordered = true;
 					}
 					else
 					{
-						NeuralAIv1Muscles::IssueMoveOrder(pTrans, pDropCell, 1.0);
+						ordered = NeuralAIv1Muscles::IssueMoveOrder(pTrans, pDropCell, 1.0);
 					}
 
-					itIdle->second = now;
+					if (ordered)
+						itIdle->second = now;
 				}
 			};
 
