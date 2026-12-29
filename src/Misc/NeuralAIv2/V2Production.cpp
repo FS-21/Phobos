@@ -536,7 +536,7 @@ namespace NeuralAIv2
 
 			return !pBld->ConstructionYard
 				&& !pBld->IsBaseDefense
-				&& !pBld->HasSuperWeapon()
+				&& (!pBld->HasSuperWeapon() || pBld->BuildCat == BuildCat::Tech)
 				&& pBld->Upgrades <= 0
 				&& pBld->Factory == AbstractType::None
 				&& !pBld->Refinery
@@ -2355,7 +2355,9 @@ namespace NeuralAIv2
 		std::vector<std::pair<CellStruct, int>> knownEnemyNavalCells;
 		std::vector<std::pair<int, int>> minEnemyBldDistByWaterZone;
 		int knownHostileBuildings = 0;
+		int knownHostileLandBuildings = 0;
 		int knownHostileProdOrDefBlds = 0;
+		int knownHostileLandProdOrDefBlds = 0;
 		int knownHostileUnderwaterUnits = 0;
 		int knownHostileNavalUnits = 0;
 		int knownHostileAirUnits = 0;
@@ -2429,6 +2431,11 @@ namespace NeuralAIv2
 				continue;
 
 			++knownHostileBuildings;
+			const bool isWaterHostileBld = pBld->Type->Naval
+				|| (pBld->GetCell() && pBld->GetCell()->LandType == LandType::Water);
+
+			if (!isWaterHostileBld)
+				++knownHostileLandBuildings;
 
 			if (!pBld->Type->InvisibleInGame
 				&& (pBld->Type->ConstructionYard
@@ -2441,6 +2448,9 @@ namespace NeuralAIv2
 					|| pBld->Type->TechLevel >= 0))
 			{
 				++knownHostileProdOrDefBlds;
+
+				if (!isWaterHostileBld)
+					++knownHostileLandProdOrDefBlds;
 			}
 
 			if (pBld->Type->Naval)
@@ -3713,18 +3723,20 @@ namespace NeuralAIv2
 		const bool remnantCleanupActive = pHouse->Buildings.Count >= 3
 			&& hasUndefeatedHostile
 			&& (pHouse->TotalKilledBuildings >= 3 || Unsorted::CurrentFrame >= 10800)
-			&& knownHostileProdOrDefBlds == 0;
+			&& knownHostileLandProdOrDefBlds == 0;
 		const bool remnantNeedAntiSub = remnantCleanupActive
 			&& ((knownHostileUnderwaterUnits > 0)
 				|| (knownHostileNavalUnits > 0 && !anyShipyardReachesEnemyNavy)
-				|| (knownHostileGroundUnits == 0 && knownHostileAirUnits == 0 && knownHostileBuildings == 0
+				|| (knownHostileLandBuildings == 0 && knownHostileGroundUnits == 0
+					&& (knownHostileNavalUnits > 0 || knownEnemyNavalBases > 0))
+				|| (knownHostileGroundUnits == 0 && knownHostileAirUnits == 0 && knownHostileLandBuildings == 0
 					&& (mapNeedsWaterTransport || pHouse->NumShipyards > 0
 						|| NeuralAIv1Muscles::HasBuildableWaterNearBase(pHouse))));
 		const bool remnantNeedAntiAir = remnantCleanupActive
 			&& knownHostileAirUnits > 0
 			&& knownHostileGroundUnits == 0
 			&& knownHostileNavalUnits == 0
-			&& knownHostileBuildings == 0;
+			&& knownHostileLandBuildings == 0;
 		const bool remnantFocusEcoAndProd = remnantCleanupActive
 			&& (effectiveRefineries >= 4 || money >= 8000)
 			&& homeQuietForRemnant;
@@ -4905,6 +4917,80 @@ namespace NeuralAIv2
 					&& pHouse->NumBarracks == 0
 					&& !barracksLegal.empty();
 
+				// Native Tech Progression (Radar -> Tech Center / Battle Lab): once the opening
+				// economy & War Factory stand with positive power headroom, prioritize unbuilt
+				// native Radar and Tech Centers in Q0 so every faction reliably unlocks Tier 3-4.
+				std::vector<V2CandEntry> nativeTechLegal;
+				int minNativeTechCost = INT32_MAX;
+
+				if (!outPool.InBlackout && activeBldInProg < 0 && !savingForSoleMcv && !savingForMcvFerry
+					&& !homeUnderThreat && pHouse->NumWarFactories >= 1 && effectiveRefineries >= 2)
+				{
+					for (auto const& e : allLegal)
+					{
+						if (!e.OwnsNativeSide || !e.Type || e.Type->WhatAmI() != AbstractType::BuildingType)
+							continue;
+
+						auto const pTechBld = const_cast<BuildingTypeClass*>(static_cast<const BuildingTypeClass*>(e.Type));
+						const bool isCoreTechUnlock = pTechBld->Radar
+							|| (IsPassiveTechBuildingV2(pTechBld)
+								&& pTechBld->BuildCat == BuildCat::Tech
+								&& !pTechBld->SpySat
+								&& !pTechBld->SensorArray
+								&& !pTechBld->UnitRepair
+								&& !pTechBld->OrePurifier
+								&& !pTechBld->Grinding
+								&& !pTechBld->Cloning);
+
+						if (!isCoreTechUnlock)
+							continue;
+
+						if (BuildingTypeExt::CountOwnedNowWithDeployOrUpgrade(pTechBld, pHouse) > 0)
+							continue;
+
+						const int reqTechPower = std::max(0, pTechBld->PowerDrain);
+
+						if (netPower < reqTechPower)
+							continue;
+
+						nativeTechLegal.push_back(e);
+
+						if (e.Cost < minNativeTechCost)
+							minNativeTechCost = e.Cost;
+					}
+
+					if (nativeTechLegal.size() > 1u)
+					{
+						std::sort(nativeTechLegal.begin(), nativeTechLegal.end(), [](const V2CandEntry& a, const V2CandEntry& b)
+						{
+							const auto* const pA = static_cast<const BuildingTypeClass*>(a.Type);
+							const auto* const pB = static_cast<const BuildingTypeClass*>(b.Type);
+							const bool aRadar = pA && pA->Radar;
+							const bool bRadar = pB && pB->Radar;
+
+							if (aRadar != bRadar)
+								return aRadar;
+
+							const int tlA = pA ? pA->TechLevel : 99;
+							const int tlB = pB ? pB->TechLevel : 99;
+
+							if (tlA != tlB)
+								return tlA < tlB;
+
+							if (a.Cost != b.Cost)
+								return a.Cost < b.Cost;
+
+							return a.EngineTypeIdx < b.EngineTypeIdx;
+						});
+
+						nativeTechLegal.resize(1u);
+						minNativeTechCost = nativeTechLegal[0].Cost;
+					}
+				}
+
+				const bool prioritizeNativeTechUnlockQ0 = !nativeTechLegal.empty()
+					&& (money >= minNativeTechCost || (effectiveRefineries >= 3 && money >= 1200));
+
 				// Hard Blackout Shield: during actual blackout, restrict Q0 to power-positive buildings if legal
 				if (outPool.InBlackout && !powerLegal.empty())
 				{
@@ -4963,6 +5049,18 @@ namespace NeuralAIv2
 
 					outPool.OpenMask |= (1u << 0);
 					FinalizeQueueCandidates(q0, refineryLegal, QUEUE_MAX_CANDS[0], poolCursor, allowWait, pHouse, &ferryCtx);
+				}
+				else if (prioritizeNativeTechUnlockQ0 && activeBldInProg < 0)
+				{
+					const bool allowWait = !(money >= minNativeTechCost);
+					q0.Open = true;
+					q0.LayerALocked = false;
+
+					if (q0.LayerALocked || !allowWait)
+						outPool.LayerAMask |= (1u << 0);
+
+					outPool.OpenMask |= (1u << 0);
+					FinalizeQueueCandidates(q0, nativeTechLegal, QUEUE_MAX_CANDS[0], poolCursor, allowWait, pHouse, &ferryCtx);
 				}
 				else if (activeBldInProg >= 0 && !zeroIncUnlockQ0)
 				{
@@ -5236,8 +5334,14 @@ namespace NeuralAIv2
 
 			int16_t bestCashTechEngIdx = -1;
 
-			const int forceCashTechEngTarget = (knownUncapturedCashTechs > 0)
-				? (extremeOreScarcity ? std::min(knownUncapturedCashTechs, money >= 2000 ? 4 : 2) : 1)
+			// Systematically train Engineers (only while idleEngineers == 0) to capture unclaimed neutral
+			// and isolated hostile tech landmarks (Oil Derricks, Secret Labs, Tech Airports) so the AI
+			// steals map economy and denies enemy expansion nodes, including when Immune Derricks is ON.
+			const int forceCashTechEngTarget = (knownUncapturedTechs > 0 && idleEngineers == 0)
+				? std::min(knownUncapturedTechs,
+					(extremeOreScarcity || knownUncapturedTechs >= 4)
+						? (money >= 1500 ? 4 : 2)
+						: ((knownUncapturedCashTechs > 0) ? 2 : 1))
 				: 0;
 
 			if (bestObjEngIdx < 0
@@ -5248,7 +5352,7 @@ namespace NeuralAIv2
 				&& !savingForSoleMcv
 				&& !savingForMcvFerry
 				&& !homeUnderUrgentAttack
-				&& !hasKnownHostileImmuneCapturable
+				&& !needHostileObjectiveEngineer
 				&& inProg[1] < 0)
 			{
 				int bestCashTechEngCost = INT32_MAX;
@@ -5898,7 +6002,7 @@ namespace NeuralAIv2
 							continue;
 
 						if (!isNaval && remnantNeedAntiSub && homeQuietForRemnant
-							&& knownHostileGroundUnits == 0 && knownHostileBuildings == 0
+							&& knownHostileGroundUnits == 0 && knownHostileLandBuildings == 0
 							&& !IsTransportUnitV2(pUnit) && !IsUnitCarryallV2(pUnit) && !IsBaseDeployerUnitV2(pUnit)
 							&& !CanVehicleCrossWaterSelfV2(pUnit) && !CanUnitShootAirV2(pUnit)
 							&& !pUnit->Sensors && pUnit->SensorsSight <= 0)
@@ -6117,6 +6221,80 @@ namespace NeuralAIv2
 							std::erase_if(vehLegal, [](const V2CandEntry& e)
 							{
 								return !e.IsInProgress && !CanUnitShootAirV2(e.Type);
+							});
+						}
+					}
+
+					// Q2 Vehicle Diversity / Monotony Brake: once >= 8 combat vehicles exist, if one
+					// vehicle type exceeds 65% of the ground combat fleet and other affordable combat
+					// vehicles are legal (e.g. anti-infantry, hover/AA, heavy/artillery), temporarily
+					// step it aside so the neural net builds a real combined-arms mix.
+					if (!needSoleMcv && !savingForSoleMcv && !harvStarveUnlockQ2
+						&& !(remnantNeedAntiSub && homeQuietForRemnant)
+						&& !(remnantNeedAntiAir && homeQuietForRemnant)
+						&& ownedCombatVehs >= 8 && vehLegal.size() > 1u)
+					{
+						auto isMonotonyCombatVeh = [](const UnitTypeClass* pUT) noexcept -> bool
+						{
+							if (!pUT || pUT->Naval || pUT->Harvester || pUT->ResourceGatherer || pUT->Weeder
+								|| pUT->Enslaves != nullptr || IsBaseDeployerUnitV2(pUT)
+								|| (pUT->DeploysInto && pUT->DeploysInto->ConstructionYard)
+								|| IsTransportUnitV2(pUT) || IsUnitCarryallV2(pUT)
+								|| IsRepairOrUnarmedSupportUnitV2(pUT))
+							{
+								return false;
+							}
+
+							return IsArmedNavalUnitV2(pUT);
+						};
+
+						int altCombatCands = 0;
+						int altAACands = 0;
+						bool hasDominantType = false;
+
+						for (auto const& e : vehLegal)
+						{
+							if (!e.Type || e.Type->WhatAmI() != AbstractType::UnitType)
+								continue;
+
+							auto const pUT = const_cast<UnitTypeClass*>(static_cast<const UnitTypeClass*>(e.Type));
+
+							if (!isMonotonyCombatVeh(pUT))
+								continue;
+
+							const int ownedThis = pHouse->CountOwnedAndPresent(pUT);
+							const bool isDominant = ownedThis >= 6 && ownedThis * 100 >= ownedCombatVehs * 65;
+
+							if (isDominant)
+							{
+								hasDominantType = true;
+							}
+							else if (e.Cost <= std::max(money, 1500))
+							{
+								++altCombatCands;
+
+								if (CanUnitShootAirV2(pUT))
+									++altAACands;
+							}
+						}
+
+						if (hasDominantType && altCombatCands >= 1)
+						{
+							std::erase_if(vehLegal, [&](const V2CandEntry& e)
+							{
+								if (e.IsInProgress || !e.Type || e.Type->WhatAmI() != AbstractType::UnitType)
+									return false;
+
+								auto const pUT = const_cast<UnitTypeClass*>(static_cast<const UnitTypeClass*>(e.Type));
+
+								if (!isMonotonyCombatVeh(pUT))
+									return false;
+
+								if (severeAirDeficit && CanUnitShootAirV2(pUT) && altAACands == 0)
+									return false;
+
+								const int ownedThis = pHouse->CountOwnedAndPresent(pUT);
+								return ownedThis >= 6 && ownedThis * 100 >= ownedCombatVehs * 65;
 							});
 						}
 					}

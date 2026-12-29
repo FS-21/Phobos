@@ -7338,6 +7338,14 @@ namespace NeuralAIv1Muscles
 		return ::GroundRouteHop(pFoot, goal, hopSteps);
 	}
 
+	bool IsFootHeldStillForV2(const HouseClass* pHouse, const FootClass* pFoot, int minFrames) noexcept
+	{
+		if (!pHouse || !pFoot || minFrames <= 0)
+			return false;
+
+		return ::IsFootHeldStill(pHouse, pFoot, minFrames);
+	}
+
 	bool RequestCommanderTransport(HouseClass* pHouse, FootClass* pFoot, CellStruct target,
 		uint16_t taskId, uint8_t targetNode, uint8_t posture, DWORD targetUid) noexcept
 	{
