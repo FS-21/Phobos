@@ -518,6 +518,117 @@ namespace NeuralAIv2
 			return false;
 		}
 
+		bool IsFootSameGroundCellV2(const HouseClass* pHouse, const FootClass* pFoot, CellStruct targetCell,
+			int normalFootZone, int normalGoalZone) noexcept
+		{
+			if (normalFootZone <= 1 || normalGoalZone <= 1 || normalFootZone == normalGoalZone)
+				return true;
+
+			if (pFoot)
+			{
+				if (auto const pType = pFoot->GetTechnoType())
+				{
+					const MovementZone mz = pType->MovementZone;
+
+					if (mz != MovementZone::Normal && mz != MovementZone::Fly && mz != MovementZone::Water)
+					{
+						const bool footOnBridge = (mz != MovementZone::Subterrannean) && pFoot->OnBridge;
+						const int ownZone = MapClass::Instance.GetMovementZoneType(pFoot->GetMapCoords(), mz, footOnBridge);
+
+						if (ownZone > 1)
+						{
+							if (MapClass::Instance.CoordinatesLegal(targetCell)
+								&& MapClass::Instance.GetMovementZoneType(targetCell, mz, false) == ownZone)
+							{
+								return true;
+							}
+
+							for (int dy = -1; dy <= 1; ++dy)
+							{
+								for (int dx = -1; dx <= 1; ++dx)
+								{
+									if (dx == 0 && dy == 0)
+										continue;
+
+									const CellStruct adj {
+										static_cast<short>(targetCell.X + dx),
+										static_cast<short>(targetCell.Y + dy)
+									};
+
+									if (MapClass::Instance.CoordinatesLegal(adj)
+										&& MapClass::Instance.GetMovementZoneType(adj, mz, false) == ownZone)
+									{
+										return true;
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+
+			return AreGroundZonesBridgeReachableV2(pHouse, normalFootZone, normalGoalZone);
+		}
+
+		bool BuildingMatchesFootGroundV2(const HouseClass* pHouse, const FootClass* pFoot,
+			const BuildingClass* pBld, int normalFootZone) noexcept
+		{
+			if (!pBld || !pBld->Type)
+				return false;
+
+			if (normalFootZone <= 1 || BuildingMatchesGroundZoneV2(pBld, normalFootZone))
+				return true;
+
+			if (pFoot)
+			{
+				if (auto const pType = pFoot->GetTechnoType())
+				{
+					const MovementZone mz = pType->MovementZone;
+
+					if (mz != MovementZone::Normal && mz != MovementZone::Fly && mz != MovementZone::Water)
+					{
+						const bool footOnBridge = (mz != MovementZone::Subterrannean) && pFoot->OnBridge;
+						const int ownZone = MapClass::Instance.GetMovementZoneType(pFoot->GetMapCoords(), mz, footOnBridge);
+
+						if (ownZone > 1)
+						{
+							const CellStruct cell = pBld->GetMapCoords();
+							const bool bldOnBridge = (mz != MovementZone::Subterrannean) && pBld->OnBridge;
+
+							if (MapClass::Instance.GetMovementZoneType(cell, mz, bldOnBridge) == ownZone)
+								return true;
+
+							const int width = std::max<int>(1, pBld->Type->GetFoundationWidth());
+							const int height = std::max<int>(1, pBld->Type->GetFoundationHeight(false));
+
+							for (int dy = -2; dy <= height + 1; ++dy)
+							{
+								for (int dx = -2; dx <= width + 1; ++dx)
+								{
+									if (dx >= 0 && dx < width && dy >= 0 && dy < height)
+										continue;
+
+									const CellStruct around {
+										static_cast<short>(cell.X + dx),
+										static_cast<short>(cell.Y + dy)
+									};
+
+									if (MapClass::Instance.CoordinatesLegal(around)
+										&& MapClass::Instance.GetMovementZoneType(around, mz, false) == ownZone)
+									{
+										return true;
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+
+			const int bldZone = BuildingGroundZoneV2(pBld);
+			return bldZone <= 1 || AreGroundZonesBridgeReachableV2(pHouse, normalFootZone, bldZone);
+		}
+
 		inline bool IsEngineerEnteringOrCapturingV2(const InfantryClass* pInf) noexcept
 		{
 			return pInf
@@ -2818,7 +2929,7 @@ namespace NeuralAIv2
 							const int techZone = BuildingGroundZoneV2(pBld);
 
 							if (engLandZone <= 1 || techZone <= 1 || engLandZone == techZone
-								|| BuildingMatchesGroundZoneV2(pBld, engLandZone))
+								|| BuildingMatchesFootGroundV2(pHouse, pInf, pBld, engLandZone))
 							{
 								allowEmbeddedWaveEng = false;
 								break;
@@ -2852,7 +2963,7 @@ namespace NeuralAIv2
 							: MapClass::Instance.GetMovementZoneType(targetCell, MovementZone::Normal, false);
 						const int homeZone = graph.NodeCount > 0 ? graph.NodeMeta[0].GroundZone : -1;
 						const bool onOffHomeIsland = engZone > 1 && homeZone > 1 && engZone != homeZone;
-						const bool pullsCrossWater = engZone > 1 && targetZone > 1 && engZone != targetZone;
+						const bool pullsCrossWater = !IsFootSameGroundCellV2(pHouse, pInf, targetCell, engZone, targetZone);
 						const int distToTask = ManhattanDist(engCell, targetCell);
 
 						bool hasLocalIslandCap = false;
@@ -2862,7 +2973,7 @@ namespace NeuralAIv2
 							const int capZone = BuildingGroundZoneV2(pNearCap);
 							const int distToNearCap = ManhattanDist(engCell, pNearCap->GetMapCoords());
 							const bool sameLand = engZone <= 1 || capZone <= 1 || engZone == capZone
-								|| BuildingMatchesGroundZoneV2(pNearCap, engZone);
+								|| BuildingMatchesFootGroundV2(pHouse, pInf, pNearCap, engZone);
 
 							if (sameLand
 								&& ((onOffHomeIsland && (distToTask > 18 || pullsCrossWater) && distToNearCap <= 18)
@@ -2910,7 +3021,7 @@ namespace NeuralAIv2
 										continue;
 								}
 
-								if (!BuildingMatchesGroundZoneV2(pBld, engZone))
+								if (!BuildingMatchesFootGroundV2(pHouse, pInf, pBld, engZone))
 									continue;
 
 								if (std::find(claimedNow.begin(), claimedNow.end(), pBld->UniqueID) != claimedNow.end())
@@ -3201,8 +3312,21 @@ namespace NeuralAIv2
 					return false;
 
 				const int cz = MapClass::Instance.GetMovementZoneType(c.Foot->GetMapCoords(), MovementZone::Normal, c.Foot->OnBridge);
-				return cz > 1 && targetGroundZone > 1 && cz != targetGroundZone;
+				return !IsFootSameGroundCellV2(pHouse, c.Foot, targetCell, cz, targetGroundZone);
 			};
+
+			if (primitive == V2PrimitiveId::AttackZone
+				&& NodeHasHostileCapturableTechOnlyV2(pHouse, graph, targetNodeId, targetCell)
+				&& targetNodeId < graph.NodeCount
+				&& graph.NodeStats[targetNodeId].EnemyGroundArmyVal == 0
+				&& graph.NodeStats[targetNodeId].EnemyAirVal == 0
+				&& graph.NodeStats[targetNodeId].EnemyNavalVal == 0)
+			{
+				// Invulnerable capturable objective (e.g. CTF flag) with no defenders needs an Engineer
+				// plus a light escort, not the entire late-game army piled onto an immune building.
+				if (keepCount > 8u)
+					keepCount = 8u;
+			}
 
 			if (primitive == V2PrimitiveId::DefendOrInterceptZone)
 			{
@@ -4922,8 +5046,10 @@ namespace NeuralAIv2
 					};
 
 					const int bldZone = BuildingGroundZoneV2(pCapBld);
-					const bool sameLandCap = infZone <= 1 || bldZone <= 1 || infZone == bldZone
+					const bool sameNormalLandCap = infZone <= 1 || bldZone <= 1 || infZone == bldZone
 						|| BuildingMatchesGroundZoneV2(pCapBld, infZone);
+					const bool sameLandCap = sameNormalLandCap
+						|| BuildingMatchesFootGroundV2(pHouse, pInf, pCapBld, infZone);
 
 					if (allowCrossWater && !IsSelfWaterCrosser(pInfType) && !sameLandCap)
 					{
@@ -4975,7 +5101,7 @@ namespace NeuralAIv2
 					CellStruct capWallCell = CellStruct::Empty;
 					NeuralAIv1Muscles::TryBreachWallAroundBuildingForV2(pHouse, pCapBld, capWallCell);
 
-					if (infZone > 1 && sameLandCap
+					if (infZone > 1 && sameNormalLandCap
 						&& ManhattanDist(pInf->GetMapCoords(), pCapBld->GetMapCoords()) >= 12)
 					{
 						if (NeuralAIv1Muscles::TryBookCommanderLandTaxi(pHouse, pInf, pCapBld->GetMapCoords(), infZone, true))
@@ -5102,7 +5228,7 @@ namespace NeuralAIv2
 					? MapClass::Instance.GetMovementZoneType(dropCell, MovementZone::Normal, false)
 					: -1;
 				const bool sameLandmass = (!isSub && !isAir)
-					&& (normFootZone <= 1 || normDropZone <= 1 || normFootZone == normDropZone);
+					&& IsFootSameGroundCellV2(pHouse, pFoot, dropCell, normFootZone, normDropZone);
 				const bool canDirectDeliver = isAir || IsSelfWaterCrosser(pType) || sameLandmass
 					|| (isSub && subFootZone > 1 && subDropZone == subFootZone);
 
@@ -5158,7 +5284,7 @@ namespace NeuralAIv2
 
 			const bool isAirFoot = pFoot->WhatAmI() == AbstractType::Aircraft;
 			const bool needsCrossing = !isAirFoot && !IsSelfWaterCrosser(pType)
-				&& footZone > 1 && goalZone > 1 && footZone != goalZone;
+				&& !IsFootSameGroundCellV2(pHouse, pFoot, goalCell, footZone, goalZone);
 			const int passSize = std::max(1, static_cast<int>(pType->Size));
 
 			const bool isCanine = pFoot->WhatAmI() == AbstractType::Infantry
@@ -6709,6 +6835,7 @@ namespace NeuralAIv2
 		int activeExpandCount = 0;
 		int activeExpandWithUnitsCount = 0;
 		uint32_t activeExpandUnitsNodeMask = 0u;
+		std::array<uint8_t, MAX_SPATIAL_NODES> activeAttackCountByNode {};
 
 		if (pTaskState)
 		{
@@ -6736,6 +6863,10 @@ namespace NeuralAIv2
 
 				switch (t.Primitive)
 				{
+				case V2PrimitiveId::AttackZone:
+					if (t.TargetNodeId < MAX_SPATIAL_NODES)
+						++activeAttackCountByNode[t.TargetNodeId];
+					break;
 				case V2PrimitiveId::RetreatAndRegroup:
 					++activeRetreatCount;
 					activeRetreatNodeMask |= nBit;
@@ -7118,15 +7249,21 @@ namespace NeuralAIv2
 
 			if (n > 0u && canAttackReach)
 			{
-				reachableNonHomeAttackNodes |= bit;
+				const bool immuneCapOnlyQuiet = NodeHasHostileCapturableTechOnlyV2(pHouse, graph, n, nodeCell)
+					&& stats.EnemyGroundArmyVal == 0 && stats.EnemyAirVal == 0 && stats.EnemyNavalVal == 0;
 
-				if (hasEnemy)
-					attackNodes |= bit;
-				else if (remnantHuntMode && (stats.VisionStateQ10 < 1024 || stats.IntelStalenessQ10 >= 128
-					|| (meta.AnchorFlags & AnchorUnscoutedSt) != 0u))
-					attackNodes |= bit;
-				else if (!exploredEmptyOrOwn && (meta.AnchorFlags & (AnchorFrontline | AnchorBridge | AnchorOreField)) != 0u)
-					probeAttackNodes |= bit;
+				if (!immuneCapOnlyQuiet || activeAttackCountByNode[n] == 0u)
+				{
+					reachableNonHomeAttackNodes |= bit;
+
+					if (hasEnemy)
+						attackNodes |= bit;
+					else if (remnantHuntMode && (stats.VisionStateQ10 < 1024 || stats.IntelStalenessQ10 >= 128
+						|| (meta.AnchorFlags & AnchorUnscoutedSt) != 0u))
+						attackNodes |= bit;
+					else if (!exploredEmptyOrOwn && (meta.AnchorFlags & (AnchorFrontline | AnchorBridge | AnchorOreField)) != 0u)
+						probeAttackNodes |= bit;
+				}
 			}
 
 			if (n > 0u && canHarassReach && activeHarassCount < 2 && (activeHarassNodeMask & bit) == 0u)
@@ -8975,7 +9112,7 @@ namespace NeuralAIv2
 						const int bldZ = BuildingGroundZoneV2(pFallbackTarget);
 						const bool sameLandFallback = IsSelfWaterCrosser(r.Foot->GetTechnoType())
 							|| footZ <= 1 || bldZ <= 1 || footZ == bldZ
-							|| BuildingMatchesGroundZoneV2(pFallbackTarget, footZ);
+							|| BuildingMatchesFootGroundV2(pHouse, r.Foot, pFallbackTarget, footZ);
 
 						if (sameLandFallback)
 						{
@@ -12124,7 +12261,7 @@ namespace NeuralAIv2
 			{
 				const int capZone = BuildingGroundZoneV2(pNearCap);
 				const bool sameLandNear = engZone <= 1 || capZone <= 1 || engZone == capZone
-					|| BuildingMatchesGroundZoneV2(pNearCap, engZone);
+					|| BuildingMatchesFootGroundV2(pHouse, pInf, pNearCap, engZone);
 
 				if (ManhattanDist(here, pNearCap->GetMapCoords()) <= 11 && sameLandNear)
 				{
@@ -12179,7 +12316,7 @@ namespace NeuralAIv2
 
 					const int capZone = BuildingGroundZoneV2(pBld);
 					const bool sameLandFlag = engZone <= 1 || capZone <= 1 || engZone == capZone
-						|| BuildingMatchesGroundZoneV2(pBld, engZone);
+						|| BuildingMatchesFootGroundV2(pHouse, pInf, pBld, engZone);
 
 					if (!sameLandFlag)
 						continue;
@@ -12201,7 +12338,8 @@ namespace NeuralAIv2
 					CellStruct flagWall = CellStruct::Empty;
 					NeuralAIv1Muscles::TryBreachWallAroundBuildingForV2(pHouse, pBestFlagTarget, flagWall);
 
-					const bool dispatched = (engZone > 1 && ManhattanDist(here, flagCell) >= 12
+					const bool sameNormalFlag = engZone > 1 && BuildingMatchesGroundZoneV2(pBestFlagTarget, engZone);
+					const bool dispatched = (sameNormalFlag && ManhattanDist(here, flagCell) >= 12
 						&& NeuralAIv1Muscles::TryBookCommanderLandTaxi(pHouse, pInf, flagCell, engZone, true))
 						|| NeuralAIv1Muscles::OrderFootToEnter(pInf, pBestFlagTarget);
 
@@ -12223,10 +12361,14 @@ namespace NeuralAIv2
 				{
 					const CellStruct hutCell = pBridgeHut->GetMapCoords();
 					const int hutZone = MapClass::Instance.GetMovementZoneType(hutCell, MovementZone::Normal, false);
+					const bool sameNormalHut = engZone <= 1 || hutZone <= 1 || engZone == hutZone
+						|| BuildingMatchesGroundZoneV2(pBridgeHut, engZone);
+					const bool sameFootHut = sameNormalHut
+						|| BuildingMatchesFootGroundV2(pHouse, pInf, pBridgeHut, engZone);
 
-					if (engZone <= 1 || hutZone <= 1 || engZone == hutZone)
+					if (sameFootHut)
 					{
-						const bool dispatched = (engZone > 1 && engZone == hutZone && ManhattanDist(here, hutCell) >= 16
+						const bool dispatched = (engZone > 1 && sameNormalHut && ManhattanDist(here, hutCell) >= 16
 							&& NeuralAIv1Muscles::TryBookCommanderLandTaxi(pHouse, pInf, hutCell, engZone, true))
 							|| NeuralAIv1Muscles::OrderFootToEnter(pInf, pBridgeHut);
 
@@ -12398,7 +12540,7 @@ namespace NeuralAIv2
 					const CellStruct capCell = pBld->GetMapCoords();
 					const int dist = ManhattanDist(here, capCell);
 					const int capZone = BuildingGroundZoneV2(pBld);
-					const bool crossIsland = engZone > 1 && !BuildingMatchesGroundZoneV2(pBld, engZone)
+					const bool crossIsland = engZone > 1 && !BuildingMatchesFootGroundV2(pHouse, pInf, pBld, engZone)
 						&& capZone > 1 && engZone != capZone;
 
 					if (crossIsland)
@@ -12464,7 +12606,8 @@ namespace NeuralAIv2
 					}
 					else
 					{
-						dispatched = (engZone > 1 && ManhattanDist(here, techCell) >= 12
+						const bool sameNormalCap = engZone > 1 && BuildingMatchesGroundZoneV2(pBestCapTarget, engZone);
+						dispatched = (sameNormalCap && ManhattanDist(here, techCell) >= 12
 							&& NeuralAIv1Muscles::TryBookCommanderLandTaxi(pHouse, pInf, techCell, engZone, true))
 							|| NeuralAIv1Muscles::OrderFootToEnter(pInf, pBestCapTarget);
 					}
@@ -12525,7 +12668,7 @@ namespace NeuralAIv2
 
 					const int bldZone = BuildingGroundZoneV2(pBld);
 
-					if (bldZone != engZone && !BuildingMatchesGroundZoneV2(pBld, engZone))
+					if (bldZone != engZone && !BuildingMatchesFootGroundV2(pHouse, pInf, pBld, engZone))
 						continue;
 
 					if (std::find(sweepClaimedRepairUids.begin(), sweepClaimedRepairUids.end(), pBld->UniqueID) != sweepClaimedRepairUids.end())
@@ -14221,7 +14364,7 @@ namespace NeuralAIv2
 								{
 									const int uZone = MapClass::Instance.GetMovementZoneType(fc, MovementZone::Normal, pFoot->OnBridge);
 
-									if (uZone > 1 && hutZone > 1 && uZone != hutZone && !BuildingMatchesGroundZoneV2(pHut, uZone))
+									if (uZone > 1 && hutZone > 1 && uZone != hutZone && !BuildingMatchesFootGroundV2(pHouse, pFoot, pHut, uZone))
 										continue;
 								}
 							}

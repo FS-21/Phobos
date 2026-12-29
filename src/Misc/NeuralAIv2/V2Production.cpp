@@ -4471,7 +4471,7 @@ namespace NeuralAIv2
 			const bool needBridgeEngineer = needBridgeRepairEng && ownedEngineers == 0;
 			const bool homeUnderUrgentAttack = graphNodes > 0u && graph.NodeStats[0].OwnUnderAttackUrgency > 0;
 			const bool needHostileObjectiveEngineer = hasKnownHostileImmuneCapturable
-				&& (ownedEngineers == 0 || (ownedEngineers < 2 && !hasKnownHostileDestructibleBld));
+				&& (ownedEngineers < (hasKnownHostileDestructibleBld ? (money >= 1500 ? 2 : 1) : 3));
 			const bool needObjectiveEngineer = needHostileObjectiveEngineer
 				|| needBridgeEngineer
 				|| (knownUncapturedCashTechs > 0

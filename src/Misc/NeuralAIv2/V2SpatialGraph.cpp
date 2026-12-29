@@ -3562,6 +3562,84 @@ namespace NeuralAIv2
 			|| (ScenarioClass::Instance && ScenarioClass::Instance->SpecialFlags.FogOfWar);
 	}
 
+	bool AreGroundZonesBridgeReachableV2(const HouseClass* pHouse, int32_t zoneA, int32_t zoneB) noexcept
+	{
+		if (zoneA <= 1 || zoneB <= 1)
+			return false;
+
+		if (zoneA == zoneB)
+			return true;
+
+		EnsureBridgeCatalog();
+
+		if (BridgeCatalog.empty())
+			return false;
+
+		const int hIdx = ClampHouseIdx(pHouse);
+		const V2HouseMemory* pMem = (hIdx >= 0) ? &HouseMemories[static_cast<size_t>(hIdx)] : nullptr;
+
+		std::array<int32_t, 16> queue {};
+		size_t qHead = 0u;
+		size_t qTail = 0u;
+		queue[qTail++] = zoneA;
+
+		while (qHead < qTail)
+		{
+			const int32_t cur = queue[qHead++];
+
+			for (size_t s = 0u; s < BridgeCatalog.size(); ++s)
+			{
+				const auto& span = BridgeCatalog[s];
+				const int8_t knownState = (pMem && s < pMem->BridgeKnown.size())
+					? pMem->BridgeKnown[s]
+					: static_cast<int8_t>(-1);
+
+				if (knownState == 1)
+					continue;
+
+				if (knownState < 0 && !span.ChartedFromDeck)
+					continue;
+
+				if (span.BankA == CellStruct::Empty || span.BankB == CellStruct::Empty)
+					continue;
+
+				const int32_t ba = MapClass::Instance.GetMovementZoneType(span.BankA, MovementZone::Normal, false);
+				const int32_t bb = MapClass::Instance.GetMovementZoneType(span.BankB, MovementZone::Normal, false);
+
+				if (ba <= 1 || bb <= 1 || ba == bb)
+					continue;
+
+				int32_t next = -1;
+
+				if (cur == ba)
+					next = bb;
+				else if (cur == bb)
+					next = ba;
+				else
+					continue;
+
+				if (next == zoneB)
+					return true;
+
+				bool seen = false;
+
+				for (size_t k = 0u; k < qTail; ++k)
+				{
+					if (queue[k] == next)
+					{
+						seen = true;
+						break;
+					}
+				}
+
+				if (!seen && qTail < queue.size())
+					queue[qTail++] = next;
+			}
+		}
+
+		return false;
+	}
+
 	bool IsCellInSightOfV2(const HouseClass* pHouse, CellStruct cell) noexcept
 	{
 		if (ClampHouseIdx(pHouse) < 0)
