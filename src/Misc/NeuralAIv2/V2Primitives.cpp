@@ -2668,7 +2668,7 @@ namespace NeuralAIv2
 			for (auto const pFoot : FootClass::Array)
 			{
 				if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->InLimbo
-					|| pFoot->Transporter || pFoot->Deactivated || pFoot->IsUnderEMP())
+					|| pFoot->Transporter || pFoot->BunkerLinkedItem || pFoot->Deactivated || pFoot->IsUnderEMP())
 				{
 					continue;
 				}
@@ -7668,7 +7668,7 @@ namespace NeuralAIv2
 		for (auto const pFoot : FootClass::Array)
 		{
 			if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->InLimbo
-				|| pFoot->Transporter || pFoot->Deactivated || pFoot->IsUnderEMP())
+				|| pFoot->Transporter || pFoot->BunkerLinkedItem || pFoot->Deactivated || pFoot->IsUnderEMP())
 			{
 				continue;
 			}
@@ -8982,7 +8982,7 @@ namespace NeuralAIv2
 		for (auto const pFoot : FootClass::Array)
 		{
 			if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->InLimbo
-				|| pFoot->Transporter || pFoot->Deactivated || pFoot->IsUnderEMP())
+				|| pFoot->Transporter || pFoot->BunkerLinkedItem || pFoot->Deactivated || pFoot->IsUnderEMP())
 			{
 				continue;
 			}
@@ -14206,7 +14206,7 @@ namespace NeuralAIv2
 				for (auto const pFoot : FootClass::Array)
 				{
 					if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->InLimbo
-						|| pFoot->Transporter || pFoot->Deactivated
+						|| pFoot->Transporter || pFoot->BunkerLinkedItem || pFoot->Deactivated
 						|| pFoot->IsUnderEMP() || pFoot->WhatAmI() == AbstractType::Aircraft)
 					{
 						continue;
@@ -14317,7 +14317,7 @@ namespace NeuralAIv2
 					break;
 
 				if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->InLimbo
-					|| pFoot->Transporter || pFoot->Deactivated
+					|| pFoot->Transporter || pFoot->BunkerLinkedItem || pFoot->Deactivated
 					|| pFoot->IsUnderEMP() || pFoot->Target != nullptr
 					|| pFoot->WhatAmI() == AbstractType::Aircraft)
 				{
@@ -14381,7 +14381,7 @@ namespace NeuralAIv2
 				for (auto const pFoot : FootClass::Array)
 				{
 					if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->InLimbo
-						|| pFoot->Transporter || pFoot->Deactivated
+						|| pFoot->Transporter || pFoot->BunkerLinkedItem || pFoot->Deactivated
 						|| pFoot->IsUnderEMP() || pFoot->Target != nullptr)
 					{
 						continue;
@@ -14763,7 +14763,7 @@ namespace NeuralAIv2
 					for (auto const pFoot : FootClass::Array)
 					{
 						if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->InLimbo
-							|| pFoot->Transporter || pFoot->WhatAmI() == AbstractType::Aircraft)
+							|| pFoot->Transporter || pFoot->BunkerLinkedItem || pFoot->WhatAmI() == AbstractType::Aircraft)
 						{
 							continue;
 						}
@@ -15139,7 +15139,7 @@ namespace NeuralAIv2
 					for (auto const pFoot : FootClass::Array)
 					{
 						if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->InLimbo
-							|| pFoot->Health <= 0 || pFoot->Transporter
+							|| pFoot->Health <= 0 || pFoot->Transporter || pFoot->BunkerLinkedItem
 							|| pFoot->Deactivated || pFoot->IsUnderEMP() || pFoot->Target != nullptr)
 						{
 							continue;
@@ -15318,7 +15318,7 @@ namespace NeuralAIv2
 				for (auto const pFoot : FootClass::Array)
 				{
 					if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->InLimbo
-						|| pFoot->Health <= 0 || pFoot->Transporter
+						|| pFoot->Health <= 0 || pFoot->Transporter || pFoot->BunkerLinkedItem
 						|| pFoot->Deactivated || pFoot->IsUnderEMP() || pFoot->Target != nullptr)
 					{
 						continue;
@@ -15662,7 +15662,7 @@ namespace NeuralAIv2
 					{
 						if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->InLimbo
 							|| pFoot->Health <= 0 || pFoot->WhatAmI() == AbstractType::Aircraft
-							|| pFoot->Transporter || pFoot->Deactivated || pFoot->IsUnderEMP()
+							|| pFoot->Transporter || pFoot->BunkerLinkedItem || pFoot->Deactivated || pFoot->IsUnderEMP()
 							|| pFoot->Target != nullptr || HealthBelowPercent(pFoot, 50))
 						{
 							continue;
@@ -15870,7 +15870,7 @@ namespace NeuralAIv2
 						{
 							if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->InLimbo
 								|| pFoot->Health <= 0 || pFoot->WhatAmI() == AbstractType::Aircraft
-								|| pFoot->Transporter || pFoot->Deactivated || pFoot->IsUnderEMP()
+								|| pFoot->Transporter || pFoot->BunkerLinkedItem || pFoot->Deactivated || pFoot->IsUnderEMP()
 								|| pFoot->OnBridge || pFoot->Target != nullptr)
 							{
 								continue;
@@ -16141,7 +16141,7 @@ namespace NeuralAIv2
 							{
 								if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->InLimbo
 									|| pFoot->Health <= 0 || pFoot->WhatAmI() == AbstractType::Aircraft
-									|| pFoot->Transporter || pFoot->Deactivated || pFoot->IsUnderEMP()
+									|| pFoot->Transporter || pFoot->BunkerLinkedItem || pFoot->Deactivated || pFoot->IsUnderEMP()
 									|| pFoot->OnBridge || pFoot->Target != nullptr)
 								{
 									continue;
@@ -16353,7 +16353,7 @@ namespace NeuralAIv2
 			for (auto const pUnit : UnitClass::Array)
 			{
 				if (!pUnit || pUnit->Owner != pHouse || !pUnit->IsAlive || pUnit->InLimbo
-					|| pUnit->Health <= 0 || pUnit->Transporter
+					|| pUnit->Health <= 0 || pUnit->Transporter || pUnit->BunkerLinkedItem
 					|| pUnit->Deactivated || pUnit->IsUnderEMP()
 					|| HealthBelowPercent(pUnit, 40))
 				{
@@ -17049,7 +17049,7 @@ namespace NeuralAIv2
 						for (auto const pFoot : FootClass::Array)
 						{
 							if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->InLimbo
-								|| pFoot->Health <= 0 || pFoot->Transporter
+								|| pFoot->Health <= 0 || pFoot->Transporter || pFoot->BunkerLinkedItem
 								|| pFoot->Deactivated || pFoot->IsUnderEMP()
 								|| pFoot->WhatAmI() == AbstractType::Aircraft)
 							{
