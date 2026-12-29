@@ -1797,6 +1797,69 @@ namespace
 		return home != CellStruct::Empty ? MapClass::Instance.TryGetCellAt(home) : nullptr;
 	}
 
+	// Where the sea capital group gathers and returns (UpdateCapitalGroups / Slot 69): our
+	// naval yard closest to the land rally point (ties broken by UniqueID), else the closest
+	// water cell within 28 cells of the land rally point, else the land rally point itself.
+	CellClass* CapitalSeaRallyCell(HouseClass* pHouse, CellClass* pLandRally)
+	{
+		if (!pHouse)
+			return pLandRally;
+
+		const CellStruct ref = pLandRally ? pLandRally->MapCoords : pHouse->BaseCenter;
+		BuildingClass* pBestYard = nullptr;
+		int bestDistSq = INT_MAX;
+
+		for (auto const pBld : pHouse->Buildings)
+		{
+			if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Type->Naval
+				|| pBld->Type->Factory == AbstractType::None)
+			{
+				continue;
+			}
+
+			const CellStruct bc = pBld->GetMapCoords();
+			const int dx = ref != CellStruct::Empty ? (bc.X - ref.X) : 0;
+			const int dy = ref != CellStruct::Empty ? (bc.Y - ref.Y) : 0;
+			const int distSq = dx * dx + dy * dy;
+
+			if (!pBestYard || distSq < bestDistSq || (distSq == bestDistSq && pBld->UniqueID < pBestYard->UniqueID))
+			{
+				pBestYard = pBld;
+				bestDistSq = distSq;
+			}
+		}
+
+		if (pBestYard)
+			return pBestYard->GetCell();
+
+		if (ref != CellStruct::Empty)
+		{
+			for (int r = 1; r <= 28; ++r)
+			{
+				for (int dy = -r; dy <= r; ++dy)
+				{
+					for (int dx = -r; dx <= r; ++dx)
+					{
+						if (std::abs(dx) != r && std::abs(dy) != r)
+							continue;
+
+						const CellStruct c { static_cast<short>(ref.X + dx), static_cast<short>(ref.Y + dy) };
+
+						if (!MapClass::Instance.CoordinatesLegal(c))
+							continue;
+
+						auto const pCell = MapClass::Instance.TryGetCellAt(c);
+
+						if (pCell && pCell->LandType == LandType::Water)
+							return pCell;
+					}
+				}
+			}
+		}
+
+		return pLandRally;
+	}
+
 	// Whether a plan may take a unit (the plans' isFreeForPlan; the war factories ask it of the engineer assault's pair too).
 	bool IsFootFreeForPlan(HouseClass* pHouse, FootClass* pFoot)
 	{
@@ -1923,6 +1986,67 @@ namespace
 
 			return dx * dx + dy * dy <= reach * reach;
 		});
+	}
+
+	// Whether a long-range siege ship can shell `pBld` from a water cell of its own sea
+	// outside the reach of every known enemy defense that can actually fire at this ship type.
+	// Uses exact weapon range/min-range and DefenseReachAgainstShip so short-range or land-only
+	// defenses (e.g. Vulcan towers) never recall missile subs or bombardment ships back to base.
+	bool CanShipSafelyShellBuilding(HouseClass* pHouse, UnitClass* pShip, BuildingClass* pBld)
+	{
+		if (!pHouse || !pShip || !pShip->Type || !pBld || !pBld->Type)
+			return false;
+
+		const auto threats = KnownDefensesAgainstShip(pHouse, pShip->Type);
+
+		if (threats.empty())
+			return true;
+
+		if (pShip->IsCloseEnoughToAttack(pBld) && !IsInShipThreatReach(pShip->GetCoords(), threats))
+			return true;
+
+		const MovementZone mz = pShip->Type->MovementZone;
+		const int sea = ObjectZone(pShip, mz);
+
+		if (!IsGroundZone(sea))
+			return false;
+
+		auto const pWS = pShip->GetWeapon(pShip->SelectWeapon(pBld));
+		auto const pWpn = pWS ? pWS->WeaponType : nullptr;
+		const int reachLeptons = WeaponReachAgainst(pWpn, pBld->Type);
+
+		if (reachLeptons <= 0)
+			return false;
+
+		const int maxR = std::clamp(reachLeptons / Unsorted::LeptonsPerCell, 4, 28);
+		const int minR = std::clamp((pWpn ? pWpn->MinimumRange : 0) / Unsorted::LeptonsPerCell + 1, 2, maxR);
+		const CellStruct bc = CellClass::Coord2Cell(pBld->GetCenterCoords());
+		static constexpr int DirX[16] = { 10, 9, 7, 4, 0, -4, -7, -9, -10, -9, -7, -4, 0, 4, 7, 9 };
+		static constexpr int DirY[16] = { 0, 4, 7, 9, 10, 9, 7, 4, 0, -4, -7, -9, -10, -9, -7, -4 };
+
+		for (int r = maxR; r >= minR; --r)
+		{
+			for (int k = 0; k < 16; ++k)
+			{
+				const CellStruct c { static_cast<short>(bc.X + DirX[k] * r / 10), static_cast<short>(bc.Y + DirY[k] * r / 10) };
+
+				if (!MapClass::Instance.CoordinatesLegal(c))
+					continue;
+
+				auto const pCell = MapClass::Instance.TryGetCellAt(c);
+
+				if (!pCell || pCell->LandType != LandType::Water)
+					continue;
+
+				if (MapClass::Instance.GetMovementZoneType(c, mz, false) != sea)
+					continue;
+
+				if (!IsInShipThreatReach(pCell->GetCoords(), threats))
+					return true;
+			}
+		}
+
+		return false;
 	}
 
 	// Whether a heavy ship let go (IsLetGoHeavyShip) may have this target (user, 2026-12-01: «Sí, todas»; 2026-12-02,
@@ -2094,7 +2218,9 @@ namespace
 			return;
 		}
 
-		const CellStruct home = pRally->MapCoords;
+		CellClass* const pSeaRally = CapitalSeaRallyCell(pHouse, pRally);
+		CellClass* pDomainRally = pRally;
+		CellStruct home = pRally->MapCoords;
 
 		const size_t need = HasOffensiveBank(pHouse) ? 2 : 3;
 		std::array<std::vector<UnitClass*>, 3> pool;
@@ -2153,16 +2279,22 @@ namespace
 					|| pUnit->CurrentMission == Mission::Sleep || pUnit->CurrentMission == Mission::None);
 		};
 
+		// How far home reaches for the group at hand: farther for a big ground or sea group (CapitalHomeGrowCells).
+		double homeCells = CapitalHomeCells;
+
 		auto const gather = [&](UnitClass* pUnit)
 		{
 			macro.CapitalHeld.insert(pUnit->UniqueID);
 
-			if (isIdle(pUnit) && pUnit->GetMapCoords().DistanceFrom(home) > 8.0)
-				IssueMoveOrder(pUnit, pRally, 6.0);
-		};
+			if (pUnit->Type->Naval && IsLongRangeSiegeShipType(pUnit->Type)
+				&& pUnit->GetHealthPercentage() >= 0.6 && pUnit->GetMapCoords().DistanceFrom(home) > homeCells)
+			{
+				return;
+			}
 
-		// How far home reaches for the group at hand: farther for a big ground group (CapitalHomeGrowCells).
-		double homeCells = CapitalHomeCells;
+			if (isIdle(pUnit) && pUnit->GetMapCoords().DistanceFrom(home) > 8.0)
+				IssueMoveOrder(pUnit, pDomainRally, 6.0);
+		};
 
 		auto const isNearHome = [&home, &homeCells](UnitClass* pUnit)
 		{
@@ -2171,7 +2303,9 @@ namespace
 
 		auto const isReady = [&isNearHome](UnitClass* pUnit)
 		{
-			return isNearHome(pUnit) && pUnit->GetHealthPercentage() >= 0.6;
+			const bool siegeShipForward = pUnit->Type->Naval && IsLongRangeSiegeShipType(pUnit->Type);
+
+			return (isNearHome(pUnit) || siegeShipForward) && pUnit->GetHealthPercentage() >= 0.6;
 		};
 
 		// The way home of one that set out with too few. A move order alone keeps its target and its
@@ -2182,7 +2316,7 @@ namespace
 			macro.CapitalHeld.insert(pUnit->UniqueID);
 			pUnit->ClearMegaMissionData();
 
-			if (IssueMoveOrder(pUnit, pRally, 6.0))
+			if (IssueMoveOrder(pUnit, pDomainRally, 6.0))
 				pUnit->SetTarget(nullptr);
 		};
 
@@ -2216,11 +2350,15 @@ namespace
 
 		for (int domain = 0; domain < 3; ++domain)
 		{
+			pDomainRally = (domain == 2 && pSeaRally) ? pSeaRally : pRally;
+			home = pDomainRally->MapCoords;
 			auto& group = macro.CapitalGroups[static_cast<size_t>(domain)];
 			auto& units = pool[static_cast<size_t>(domain)];
 			std::sort(units.begin(), units.end(), [](UnitClass* a, UnitClass* b) { return a->UniqueID < b->UniqueID; });
 			std::erase_if(group.Few, [&group](DWORD uid) { return !group.Members.contains(uid); });
-			homeCells = domain == 0 ? CapitalHomeCells + CapitalHomeGrowCells * std::sqrt(static_cast<double>(units.size())) : CapitalHomeCells;
+			homeCells = (domain == 0 || domain == 2)
+				? CapitalHomeCells + CapitalHomeGrowCells * std::sqrt(static_cast<double>(units.size()))
+				: CapitalHomeCells;
 
 			// The free cells the ground group gathers on (CapitalGather*), found ring by ring as they are
 			// taken: legal land of the rally point's ground with no building, unit or war factory door on it,
@@ -2404,7 +2542,7 @@ namespace
 					// Beaten: it waits for more again.
 					group.Waited.erase(pUnit->UniqueID);
 					pUnit->SetTarget(nullptr);
-					IssueMoveOrder(pUnit, pRally, 6.0);
+					IssueMoveOrder(pUnit, pDomainRally, 6.0);
 				}
 
 				rest.insert(rest.end(), attackers.begin(), attackers.end());
@@ -2522,10 +2660,26 @@ namespace
 					if (!pLead || able < static_cast<int>(least))
 						continue;
 
-					if (pWaited && (std::none_of(pWaited->begin(), pWaited->end(),
-						[&](UnitClass* pUnit) { return attacks(kindFor(pUnit), index); }) || isDefended(index)))
+					if (pWaited)
 					{
-						continue;
+						bool hasSafeWaited = false;
+
+						for (auto const pUnit : *pWaited)
+						{
+							if (!attacks(kindFor(pUnit), index))
+								continue;
+
+							if (!isDefended(index)
+								|| (domain == 2 && IsLongRangeSiegeShipType(pUnit->Type)
+									&& CanShipSafelyShellBuilding(pHouse, pUnit, targets[index])))
+							{
+								hasSafeWaited = true;
+								break;
+							}
+						}
+
+						if (!hasSafeWaited)
+							continue;
 					}
 
 					auto const pBld = targets[index];
@@ -2652,7 +2806,9 @@ namespace
 					const size_t index = static_cast<size_t>(std::find(targets.begin(), targets.end(), party.Target) - targets.begin());
 
 					if (domain == 1 || (index < targets.size() && attacks(kindFor(pUnit), index)
-						&& (!isFew || party.Units + 1 >= need || !isDefended(index))))
+						&& (!isFew || party.Units + 1 >= need || !isDefended(index)
+							|| (domain == 2 && IsLongRangeSiegeShipType(pUnit->Type)
+								&& CanShipSafelyShellBuilding(pHouse, pUnit, targets[index])))))
 					{
 						joinID = partyID;
 						joinValue = party.Value;
@@ -2751,9 +2907,9 @@ namespace
 					return group.Members[pUnit->UniqueID] != 0 && !group.Few.contains(pUnit->UniqueID);
 				}));
 			const bool isOut = unitsOut >= (domain == 1 ? 1 : need);
-			// A ground group out holds no new one back once it set out CapitalOutHoldFrames ago.
+			// A ground or sea group out holds no new one back once it set out CapitalOutHoldFrames ago.
 			const int outFrames = group.LaunchFrame >= 0 && now >= group.LaunchFrame ? now - group.LaunchFrame : 0;
-			const bool outHolds = isOut && (domain != 0 || group.LaunchFrame < 0 || outFrames < CapitalOutHoldFrames);
+			const bool outHolds = isOut && (domain == 1 || group.LaunchFrame < 0 || outFrames < CapitalOutHoldFrames);
 			int heldAgain = 0;
 
 			for (auto const pUnit : rest)
@@ -2771,11 +2927,11 @@ namespace
 				others.push_back(pUnit);
 			}
 
-			// Launch a new group from the units gathered at the rally point. On the ground it sets out with one
+			// Launch a new group from the units gathered at the rally point. On ground or sea it sets out with one
 			// out too when CapitalManyReadyNeeds times the least number are ready.
 			std::vector<UnitClass*> ready;
 			std::copy_if(others.begin(), others.end(), std::back_inserter(ready), isReady);
-			const bool manyReady = domain == 0 && ready.size() >= CapitalManyReadyNeeds * need;
+			const bool manyReady = (domain == 0 || domain == 2) && ready.size() >= CapitalManyReadyNeeds * need;
 
 			if (!outHolds || manyReady)
 			{
