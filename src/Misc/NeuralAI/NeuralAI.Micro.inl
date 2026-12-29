@@ -462,8 +462,7 @@ namespace
 				{
 					job.Phase = 2;
 					job.PhaseFrame = now;
-					pTaxi->SetDestination(nullptr, true);
-					pTaxi->QueueMission(Mission::Unload, true);
+					UnloadTransportCleanly(pTaxi);
 					NoteOrderCaller(pTaxi, "unload");
 				}
 				else if (auto const pDropCell = MapClass::Instance.TryGetCellAt(job.DropCell))
@@ -480,11 +479,8 @@ namespace
 					continue;
 				}
 
-				if (pTaxi->CurrentMission != Mission::Unload)
-				{
-					pTaxi->QueueMission(Mission::Unload, true);
+				if (UnloadTransportCleanly(pTaxi))
 					NoteOrderCaller(pTaxi, "unload");
-				}
 			}
 
 			++i;
@@ -6136,7 +6132,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				if (groundContactNear)
 				{
 					GetMacroState(pHouse).PassengerFillDone[pUnit->UniqueID] = Unsorted::CurrentFrame;
-					pUnit->QueueMission(Mission::Unload, true);
+					UnloadTransportCleanly(pUnit);
 					NoteOrderCaller(pUnit, "unload");
 					continue;
 				}
@@ -6153,12 +6149,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		{
 			if (auto const pUC = pUnit->GetCell())
 			{
-				if (pUC->LandType != LandType::Water && pUnit->CurrentMission != Mission::Unload)
-				{
-					pUnit->QueueMission(Mission::Unload, true);
-
+				if (pUC->LandType != LandType::Water && UnloadTransportCleanly(pUnit))
 					continue;
-				}
 			}
 		}
 
@@ -18213,8 +18205,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 				if (onHomeIslandLand && pTrans->DistanceFrom(pHomeSafeLanding) <= 1024)
 				{
-					if (pTrans->CurrentMission != Mission::Unload)
-						pTrans->QueueMission(Mission::Unload, true);
+					UnloadTransportCleanly(pTrans, homeGroundZone);
 				}
 				else if (pTrans->CurrentMission == Mission::Guard || pTrans->CurrentMission == Mission::Area_Guard
 					|| (IsAITickWindow(90, 25)))
@@ -18882,15 +18873,12 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 				else if (Unsorted::CurrentFrame - itSince->second >= FerryNoGoalUnloadFrames && pCurTransCell
 					&& pCurTransCell->LandType != LandType::Water && !pCurTransCell->GetBuilding())
 				{
-					if (pTrans->CurrentMission != Mission::Unload)
+					if (UnloadTransportCleanly(pTrans, transZone))
 					{
 						CountDecision(NeuralDecision::FerryCargoReturned);
 						Debug::Log("[NeuralAI] House %d ferry: %s %u sets its %d passengers down at (%d,%d), nowhere to go for %d frames, frame %d.\n",
 							pHouse->ArrayIndex, pTrans->Type->ID, pTrans->UniqueID, numPass, transCoords.X, transCoords.Y,
 							Unsorted::CurrentFrame - itSince->second, Unsorted::CurrentFrame);
-						pTrans->SetDestination(nullptr, true);
-						pTrans->ClearNavigationList();
-						pTrans->QueueMission(Mission::Unload, true);
 					}
 
 					continue;
@@ -18929,12 +18917,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 						activeIslandZone, underfilledHold ? 1 : 0, convoyHold ? 1 : 0, canFitMoreOnPickupIsland ? 1 : 0, now);
 				}
 
-				if (pTrans->CurrentMission != Mission::Unload)
-				{
-					pTrans->SetDestination(nullptr, true);
-					pTrans->ClearNavigationList();
-					pTrans->QueueMission(Mission::Unload, true);
-				}
+				UnloadTransportCleanly(pTrans, transZone);
 
 				continue;
 			}
@@ -19049,12 +19032,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			// Told to unload where it stands: it keeps unloading for FerrySetDownFrames.
 			if (onLand && pTrip->UnloadHereFrame >= 0 && now >= pTrip->UnloadHereFrame && now - pTrip->UnloadHereFrame < FerrySetDownFrames)
 			{
-				if (pTrans->CurrentMission != Mission::Unload)
-				{
-					pTrans->SetDestination(nullptr, true);
-					pTrans->ClearNavigationList();
-					pTrans->QueueMission(Mission::Unload, true);
-				}
+				UnloadTransportCleanly(pTrans);
 
 				continue;
 			}
@@ -19075,14 +19053,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 			if (onReturnIslandLand)
 			{
-				if (pTrans->CurrentMission != Mission::Unload)
+				if (UnloadTransportCleanly(pTrans, returnZone))
 					CountDecision(NeuralDecision::FerryCargoReturned);
-
-				pTrans->SetDestination(nullptr, true);
-				pTrans->ClearNavigationList();
-
-				if (pTrans->CurrentMission != Mission::Unload)
-					pTrans->QueueMission(Mission::Unload, true);
 			}
 			else if (pTrans->CurrentMission == Mission::Guard || pTrans->CurrentMission == Mission::Area_Guard
 				|| (IsAITickWindow(60, 20)))
@@ -19437,13 +19409,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 						}
 					}
 
-					pTrans->SetDestination(nullptr, true);
-					pTrans->ClearNavigationList();
-					if (pTrans->CurrentMission != Mission::Unload)
-					{
-						pTrans->QueueMission(Mission::Unload, true);
+					if (UnloadTransportCleanly(pTrans, activeIslandZone))
 						CountDecision(NeuralDecision::FerryUnloadAtGoal);
-					}
 				}
 				else if (pTransCell && pTransCell->LandType == LandType::Water && distToLanding <= 10.0
 					&& (pTrans->CurrentMission == Mission::Guard || pTrans->CurrentMission == Mission::Area_Guard))
