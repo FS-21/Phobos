@@ -22185,10 +22185,12 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			return count;
 		};
 
-		// Unlock value: limbo buildings delivered by a SW can be prerequisites. Count the types
-		// this house could own that list one of them as prerequisite and are not buildable yet
-		// (combat units and factories weigh more), so research that opens new tech is chosen.
-		auto unlockValueOf = [pHouse](const std::vector<BuildingTypeClass*>& delivered, bool& opensResearchProducer) -> int
+		// Unlock value: limbo buildings delivered by a SW can be prerequisites. Value newly unlocked
+		// combat units by Cost + TechLevel (checking both primary & secondary weapons) so high-tier
+		// unlocks (e.g. Leviathan, Basilisk, Gorgon on naval maps) are never starved behind cheap
+		// early-game upgrades. Naval-only unlocks only score high when the house owns a Shipyard.
+		auto unlockValueOf = [pHouse](const std::vector<BuildingTypeClass*>& delivered,
+			bool& opensResearchProducer, bool& opensMajorCombatUnlock) -> int
 		{
 			if (delivered.empty())
 				return 0;
@@ -22228,11 +22230,50 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 					return;
 				}
 
-				auto const pW = pType->GetWeapon(0);
-				const bool isCombat = pW && pW->WeaponType && pW->WeaponType->Damage > 0;
+				auto const pW0 = pType->GetWeapon(0);
+				auto const pW1 = pType->GetWeapon(1);
+				const bool isCombat = (pW0 && pW0->WeaponType && pW0->WeaponType->Damage > 0)
+					|| (pW1 && pW1->WeaponType && pW1->WeaponType->Damage > 0);
 				auto const pBld = abstract_cast<BuildingTypeClass*>(pType);
 				const bool isProduction = pBld && (pBld->Factory != AbstractType::None || pBld->SuperWeapon != -1);
-				value += isCombat || isProduction ? 60 : 25;
+				const bool isNavalUnit = (pType->WhatAmI() == AbstractType::UnitType)
+					&& static_cast<const UnitTypeClass*>(pType)->Naval;
+
+				if (isNavalUnit && pHouse->NumShipyards <= 0)
+				{
+					// On dry maps or before building a Shipyard, do not waste BattlePoints on naval unlocks.
+					value += 15;
+					return;
+				}
+
+				if (isCombat)
+				{
+					const int unitCost = std::max(0, pType->Cost);
+					const int unitTl = std::max(0, pType->TechLevel);
+					int uVal = 120 + std::min(unitCost / 4, 900) + unitTl * 45;
+
+					if (isNavalUnit && pHouse->NumShipyards > 0)
+						uVal += 300;
+
+					value += uVal;
+
+					const bool hasRelevantFactory = isNavalUnit
+						? (pHouse->NumShipyards > 0)
+						: (pType->WhatAmI() == AbstractType::InfantryType
+							? (pHouse->NumBarracks > 0)
+							: (pHouse->NumWarFactories > 0));
+
+					if (hasRelevantFactory && (unitCost >= 1200 || unitTl >= 6))
+						opensMajorCombatUnlock = true;
+				}
+				else if (isProduction)
+				{
+					value += 140 + std::min(std::max(0, pType->Cost) / 8, 300);
+				}
+				else
+				{
+					value += 25;
+				}
 			};
 
 			for (auto const pT : UnitTypeClass::Array)
@@ -22244,7 +22285,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			for (auto const pT : BuildingTypeClass::Array)
 				scanType(pT);
 
-			return std::min(value, 600);
+			return std::min(value, 1600);
 		};
 
 		SuperClass* pBestResearch = nullptr;
@@ -22253,10 +22294,21 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 		for (auto const pSuper : pHouse->Supers)
 		{
-			if (!pSuper || !pSuper->Type || !pSuper->IsReady || !IsResearchSuperWeapon(pSuper->Type, pHouse))
+			if (!pSuper || !pSuper->Type || !IsResearchSuperWeapon(pSuper->Type, pHouse))
 				continue;
 
 			auto const pSWExt = SWTypeExt::Fetch(pSuper->Type);
+
+			// Check actual availability (AuxBuildings/NegBuildings/TechLevel) + completed cooldown:
+			// ExpertAI_SuperWeaponAI_RecheckIsReady clears IsReady when custom resources (BattlePoints)
+			// are short, so checking RechargeTimer <= 0 + IsAvailable lets us consciously save BattlePoints
+			// for Tier-III/IV unlocks (Gorgon, Basilisk, Leviathan) instead of burning them on cheap fillers.
+			const bool chargedAndAvailable = pSuper->IsPresent && !pSuper->IsSuspended
+				&& pSWExt->IsAvailable(pHouse)
+				&& (pSuper->IsReady || pSuper->RechargeTimer.GetTimeLeft() <= 0);
+
+			if (!chargedAndAvailable)
+				continue;
 
 			// Affordability: keep a reserve so research never starves production.
 			const int cost = pSWExt->Money_Amount < 0 ? -pSWExt->Money_Amount : 0;
@@ -22264,7 +22316,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			if (cost > 0 && creditsNow < cost + 800)
 				continue;
 
-			int value = 100 + countOwnedConvertible(pSWExt) * 40;
+			int ownedConvertibleTotal = countOwnedConvertible(pSWExt);
+			bool hasUnitConversion = !pSWExt->Convert_Pairs.empty();
 			std::vector<BuildingTypeClass*> deliveredTypes(pSWExt->LimboDelivery_Types.begin(), pSWExt->LimboDelivery_Types.end());
 
 			// Two-step research: add the value of the finishing stage(s) linked by limbo IDs.
@@ -22289,19 +22342,35 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 
 				if (linked)
 				{
-					value += countOwnedConvertible(pOtherExt) * 40;
+					ownedConvertibleTotal += countOwnedConvertible(pOtherExt);
+
+					if (!pOtherExt->Convert_Pairs.empty())
+						hasUnitConversion = true;
+
 					deliveredTypes.insert(deliveredTypes.end(), pOtherExt->LimboDelivery_Types.begin(),
 						pOtherExt->LimboDelivery_Types.end());
 				}
 			}
 
+			// Cap existing-army conversion bonus so massing Tier-1 units never permanently starves
+			// unlocking brand-new late-game units (Gorgon, Basilisk, Leviathan).
+			int value = 100 + std::min(ownedConvertibleTotal * 40, 440);
 			bool opensResearchProducer = false;
-			value += unlockValueOf(deliveredTypes, opensResearchProducer);
+			bool opensMajorCombatUnlock = false;
+			value += unlockValueOf(deliveredTypes, opensResearchProducer, opensMajorCombatUnlock);
+
+			if (!hasUnitConversion && opensMajorCombatUnlock)
+				value += 180;
+
 			value -= cost / 50;
 
-			// CanFire also asks for the resources the research costs (battle points), as for a human. The
-			// research that opens a producer of those resources is the one saved for while they are short.
-			if (!pSuper->CanFire() && !opensResearchProducer)
+			// CanFire also asks for the resources the research costs (battle points), as for a human.
+			// Save BattlePoints while short for either a research resource producer OR a brand-new
+			// major combat unit unlock (Tier-III/IV or naval cruiser when a Shipyard exists).
+			const bool canFireNow = pSuper->IsReady && pSuper->CanFire();
+			const bool shouldSaveForUnlock = opensResearchProducer || (!hasUnitConversion && opensMajorCombatUnlock);
+
+			if (!canFireNow && !shouldSaveForUnlock)
 				continue;
 
 			if (value > bestResearchValue)
@@ -22311,7 +22380,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			}
 		}
 
-		if (pBestResearch && pBestResearch->CanFire())
+		if (pBestResearch && pBestResearch->IsReady && pBestResearch->CanFire())
 		{
 			pBestResearch->Launch(homeCoords, false);
 			pBestResearch->Reset();
