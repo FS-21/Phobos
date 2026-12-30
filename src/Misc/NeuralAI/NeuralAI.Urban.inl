@@ -240,6 +240,44 @@ namespace
 		return pType && pType->Occupier && !pType->Engineer && !IsSpyInfantryType(pType) && !IsSuicideInfantryType(pType);
 	}
 
+	bool HasActiveUrbanGarrisonApproach(HouseClass* pHouse, const InfantryClass* pInf)
+	{
+		if (!pHouse || !pInf || !pInf->IsAlive || pInf->InLimbo || !pInf->Type || !IsGarrisonOccupierType(pInf->Type))
+			return false;
+
+		if (pInf->CurrentMission == Mission::Capture || pInf->QueuedMission == Mission::Capture)
+			return true;
+
+		if (pInf->CurrentMission != Mission::Move || pInf->MegaMission == Mission::AttackMove || !pInf->Destination)
+			return false;
+
+		auto& state = GetUrbanState(pHouse);
+		const int now = Unsorted::CurrentFrame;
+		const DWORD uid = pInf->UniqueID;
+
+		for (auto const& order : state.Orders)
+		{
+			if (order.InfantryID > uid)
+				break;
+
+			if (order.InfantryID != uid)
+				continue;
+
+			if (now < order.Frame || now - order.Frame > 900)
+				return false;
+
+			auto const pKnown = FindKnownUrbanBuilding(state, order.BuildingID);
+
+			if (!pKnown)
+				return false;
+
+			const CellStruct destCell = CellClass::Coord2Cell(pInf->Destination->GetCoords());
+			return destCell.DistanceFrom(pKnown->Cell) <= 6.0;
+		}
+
+		return false;
+	}
+
 	// Firepower of a soldier inside a building: its OccupyWeapon when it has one, else its primary,
 	// as damage per 60 frames.
 	int GarrisonFirepowerOf(InfantryTypeClass* pType)
@@ -503,18 +541,35 @@ namespace
 			}
 
 			// A soldier of ours still walking to the building it was ordered into (a far one walks to
-			// a cell next to it first) is on its way in too.
+			// a cell next to it first) is on its way in too — ONLY while it is still actually moving
+			// toward that building (never after an AttackMove wave or other destination redirected it).
 			if (pInf->Owner == pHouse && pInf->CurrentMission == Mission::Move)
 			{
 				auto const itOrder = std::lower_bound(state.Orders.begin(), state.Orders.end(), pInf->UniqueID,
 					[](const NeuralUrbanOrder& order, DWORD key) { return order.InfantryID < key; });
 
-				if (itOrder != state.Orders.end() && itOrder->InfantryID == pInf->UniqueID && now >= itOrder->Frame
-					&& now - itOrder->Frame <= 900)
+				if (itOrder != state.Orders.end() && itOrder->InfantryID == pInf->UniqueID)
 				{
-					noteEntering(itOrder->BuildingID, true);
+					bool stillApproaching = false;
 
-					continue;
+					if (now >= itOrder->Frame && now - itOrder->Frame <= 900
+						&& pInf->MegaMission != Mission::AttackMove && pInf->Destination != nullptr)
+					{
+						if (auto const pOrderKnown = FindKnownUrbanBuilding(state, itOrder->BuildingID))
+						{
+							const CellStruct destCell = CellClass::Coord2Cell(pInf->Destination->GetCoords());
+							stillApproaching = destCell.DistanceFrom(pOrderKnown->Cell) <= 6.0;
+						}
+					}
+
+					if (stillApproaching)
+					{
+						noteEntering(itOrder->BuildingID, true);
+
+						continue;
+					}
+
+					state.Orders.erase(itOrder);
 				}
 			}
 
@@ -670,9 +725,6 @@ namespace
 		state.LastScanFrame = now;
 		UpdateUrbanMemory(pHouse, state);
 		state.LiveFrame = -1;
-
-		if (NeuralAIv2::UseV2Commander(pHouse))
-			return;
 
 		// Who can garrison or clear: owned now or trainable.
 		state.OccupierAvailable = false;
@@ -1238,33 +1290,44 @@ namespace
 
 			if (itOrder != state.Orders.end() && itOrder->InfantryID == pSoldier->UniqueID)
 			{
-				// A soldier walking there from far is ordered again on the way; only an order that
-				// brought it no nearer counts against it.
-				const bool noNearer = itOrder->BuildingID == pBest->UniqueID && cellsNow > itOrder->Cells - 2;
-
-				if (noNearer && ++itOrder->Tries >= 3)
+				if (itOrder->BuildingID != pBest->UniqueID)
 				{
-					state.Orders.erase(itOrder);
+					itOrder->BuildingID = pBest->UniqueID;
+					itOrder->Tries = 1;
+					itOrder->Frame = now;
+					itOrder->Cells = cellsNow;
+				}
+				else if (now - itOrder->Frame >= 60)
+				{
+					// Measure progress over at least 60 frames so brief doorstep foot-traffic yields
+					// never block a valid building after 2 seconds. Already-held buildings are known
+					// enterable and use a higher failure tolerance + short cooldown.
+					const bool noNearer = cellsNow > itOrder->Cells - 2;
 
-					BenchUrbanSoldier(state, pSoldier->UniqueID);
-
-					if (++pBestKnown->Failures >= 2)
+					if (noNearer && ++itOrder->Tries >= 3)
 					{
-						pBestKnown->Failures = 0;
-						pBestKnown->BlockedUntilFrame = now + 3600;
-						Debug::Log("[NeuralAI] House %d Urban: %s at (%d,%d) blocked, soldiers ordered in keep failing, frame %d.\n",
-							pHouse->ArrayIndex, pBest->Type->ID, pBestKnown->Cell.X, pBestKnown->Cell.Y, now);
+						state.Orders.erase(itOrder);
+
+						BenchUrbanSoldier(state, pSoldier->UniqueID);
+
+						const bool heldByUs = pBest->Owner == pHouse && pBest->Occupants.Count > 0;
+						const int failThreshold = heldByUs ? 6 : 3;
+						const int blockFrames = heldByUs ? 450 : 1800;
+
+						if (++pBestKnown->Failures >= failThreshold)
+						{
+							pBestKnown->Failures = 0;
+							pBestKnown->BlockedUntilFrame = now + blockFrames;
+							Debug::Log("[NeuralAI] House %d Urban: %s at (%d,%d) blocked, soldiers ordered in keep failing, frame %d.\n",
+								pHouse->ArrayIndex, pBest->Type->ID, pBestKnown->Cell.X, pBestKnown->Cell.Y, now);
+						}
+
+						return false;
 					}
 
-					return false;
+					itOrder->Frame = now;
+					itOrder->Cells = cellsNow;
 				}
-
-				if (itOrder->BuildingID != pBest->UniqueID)
-					itOrder->Tries = 1;
-
-				itOrder->BuildingID = pBest->UniqueID;
-				itOrder->Frame = now;
-				itOrder->Cells = cellsNow;
 			}
 			else
 			{
@@ -1285,15 +1348,15 @@ namespace
 			if (soldierZone >= 0 && IsBuildingEnterableFromZone(pBest, soldierZone, soldierMoveZone)
 				&& pSoldier->DistanceFrom(pBest) > 12 * Unsorted::LeptonsPerCell)
 			{
-				// To a free cell next to the building in the soldier's zone (a Move with the building as
-				// its destination was dropped: match #7106, soldiers 54 cells off back in Area_Guard 15
-				// frames later, re-sent until the building was blocked).
+				// Spread squadmates across up to 4 nearest free perimeter cells (deterministic by
+				// UniqueID) so a full squad does not jam on a single doorstep tile.
 				const CellStruct bldCell = pBest->GetMapCoords();
 				const int bw = pBest->Type->GetFoundationWidth();
 				const int bh = pBest->Type->GetFoundationHeight(false);
 				const CellStruct soldierCell = pSoldier->GetMapCoords();
-				CellClass* pApproach = nullptr;
-				double approachDist = 1e9;
+				CellClass* topCells[4] {};
+				double topDists[4] { 1e9, 1e9, 1e9, 1e9 };
+				int topCount = 0;
 
 				for (int dy = -1; dy <= bh; ++dy)
 				{
@@ -1316,13 +1379,31 @@ namespace
 						// soldiers sent to two bunkers there stood in the way of everything crossing).
 						const double d = soldierCell.DistanceFrom(c) + (IsPassageMouthCell(c) ? 1000.0 : 0.0);
 
-						if (d < approachDist)
+						for (int slot = 0; slot < 4; ++slot)
 						{
-							approachDist = d;
-							pApproach = pCell;
+							if (d < topDists[slot])
+							{
+								for (int shift = 3; shift > slot; --shift)
+								{
+									topDists[shift] = topDists[shift - 1];
+									topCells[shift] = topCells[shift - 1];
+								}
+
+								topDists[slot] = d;
+								topCells[slot] = pCell;
+
+								if (topCount < 4)
+									++topCount;
+
+								break;
+							}
 						}
 					}
 				}
+
+				CellClass* const pApproach = topCount > 0
+					? topCells[static_cast<size_t>(pSoldier->UniqueID) % static_cast<size_t>(topCount)]
+					: nullptr;
 
 				if (!pApproach)
 					return false;

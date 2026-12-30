@@ -7449,8 +7449,9 @@ namespace NeuralAIv1Muscles
 				const int bw = pBld->Type->GetFoundationWidth();
 				const int bh = pBld->Type->GetFoundationHeight(false);
 				const CellStruct soldierCell = pInf->GetMapCoords();
-				CellClass* pApproach = nullptr;
-				double approachDist = 1e9;
+				CellClass* topCells[4] {};
+				double topDists[4] { 1e9, 1e9, 1e9, 1e9 };
+				int topCount = 0;
 
 				for (int dy = -1; dy <= bh; ++dy)
 				{
@@ -7470,13 +7471,31 @@ namespace NeuralAIv1Muscles
 
 						const double d = soldierCell.DistanceFrom(c) + (::IsPassageMouthCell(c) ? 1000.0 : 0.0);
 
-						if (d < approachDist)
+						for (int slot = 0; slot < 4; ++slot)
 						{
-							approachDist = d;
-							pApproach = pCell;
+							if (d < topDists[slot])
+							{
+								for (int shift = 3; shift > slot; --shift)
+								{
+									topDists[shift] = topDists[shift - 1];
+									topCells[shift] = topCells[shift - 1];
+								}
+
+								topDists[slot] = d;
+								topCells[slot] = pCell;
+
+								if (topCount < 4)
+									++topCount;
+
+								break;
+							}
 						}
 					}
 				}
+
+				CellClass* const pApproach = topCount > 0
+					? topCells[static_cast<size_t>(pInf->UniqueID) % static_cast<size_t>(topCount)]
+					: nullptr;
 
 				if (!pApproach)
 					return false;
@@ -7499,6 +7518,11 @@ namespace NeuralAIv1Muscles
 		}
 
 		return false;
+	}
+
+	bool IsInfantryInActiveUrbanGarrisonForV2(HouseClass* pHouse, const InfantryClass* pInf) noexcept
+	{
+		return ::HasActiveUrbanGarrisonApproach(pHouse, pInf);
 	}
 
 	void OrderAircraftAttack(AircraftClass* pAir, AbstractClass* pTarget) noexcept

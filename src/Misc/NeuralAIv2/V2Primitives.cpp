@@ -3180,6 +3180,13 @@ namespace NeuralAIv2
 						continue;
 					}
 
+					// Never pull an occupier infantry away while it is actively walking to or entering an urban garrison.
+					if (pInfType && !pInfType->Engineer && pInfType->Occupier
+						&& NeuralAIv1Muscles::IsInfantryInActiveUrbanGarrisonForV2(pHouse, pInf))
+					{
+						continue;
+					}
+
 					// Never pull an Engineer away from a capture already in progress, booked in a LandTaxi,
 					// or onto a slow cross-water ferry while unclaimed neutral tech landmarks exist on its
 					// current landmass.
@@ -17536,6 +17543,12 @@ namespace NeuralAIv2
 								|| pFoot->CurrentMission == Mission::Capture
 								|| pFoot->CurrentMission == Mission::Sabotage
 								|| pFoot->CurrentMission == Mission::Unload)
+							{
+								continue;
+							}
+
+							if (pFoot->WhatAmI() == AbstractType::Infantry
+								&& NeuralAIv1Muscles::IsInfantryInActiveUrbanGarrisonForV2(pHouse, static_cast<const InfantryClass*>(pFoot)))
 							{
 								continue;
 							}
