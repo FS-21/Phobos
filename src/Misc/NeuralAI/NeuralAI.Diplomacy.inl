@@ -267,6 +267,7 @@ namespace
 		coal.DistrustMask = 0;
 		coal.BetrayedPending = false;
 		coal.TruceSinceFrame.fill(-1);
+		coal.EarlyNapUntil.fill(0);
 		coal.PartnerSeenFrame.fill(-100000);
 		coal.AimedDamage.fill(0);
 		coal.CollateralDamage.fill(0);
@@ -319,7 +320,18 @@ namespace
 		auto& coal = macro.Coalition;
 		const int now = Unsorted::CurrentFrame;
 		const int self = pHouse->ArrayIndex;
-		const int interval = coal.Target >= 0 ? 150 : 450;
+		bool hasActiveEarlyNap = false;
+
+		for (int p = 0; p < 8; ++p)
+		{
+			if (coal.EarlyNapUntil[p] > now && coal.TruceSinceFrame[p] >= 0)
+			{
+				hasActiveEarlyNap = true;
+				break;
+			}
+		}
+
+		const int interval = (coal.Target >= 0 || hasActiveEarlyNap) ? 150 : 450;
 
 		if (now - coal.LastUpdateFrame < interval && now >= coal.LastUpdateFrame)
 			return;
@@ -347,8 +359,15 @@ namespace
 				continue;
 
 			auto& gone = MacroStates[pGone->ArrayIndex].Coalition;
+			bool hadNap = false;
 
-			if (gone.Target < 0)
+			for (int p = 0; p < 8; ++p)
+			{
+				if (gone.EarlyNapUntil[p] > 0)
+					hadNap = true;
+			}
+
+			if (gone.Target < 0 && !hadNap)
 				continue;
 
 			gone.Target = -1;
@@ -358,6 +377,7 @@ namespace
 			gone.RethinkUpdates = 0;
 			gone.ProgressFrame = -1;
 			gone.TruceSinceFrame.fill(-1);
+			gone.EarlyNapUntil.fill(0);
 			gone.Fronts.clear();
 		}
 
@@ -1073,6 +1093,191 @@ namespace
 			return pBest;
 		};
 
+		// Early bilateral non-aggression pacts (FFA, 3+ living houses, from ~2 min): maintain,
+		// expire cleanly when <= 2 houses remain or duration ends, and optionally sign 1 flank-cover
+		// or 2-front-avoidance NAP between non-hostile AI neighbours before any coalition forms.
+		int aliveFfaEnemies = 0;
+		int activeEarlyNaps = 0;
+
+		for (int i = 0; i < 8; ++i)
+		{
+			if (i != self && alive[i] && !team[i])
+				aliveFfaEnemies++;
+		}
+
+		for (int p = 0; p < 8; ++p)
+		{
+			if (coal.EarlyNapUntil[p] <= 0)
+				continue;
+
+			auto& peerCoal = MacroStates[p].Coalition;
+			const bool expired = !alive[p] || team[p] || aliveFfaEnemies < 2 || now >= coal.EarlyNapUntil[p]
+				|| (coal.RevokedMask & (1u << p)) != 0 || peerCoal.Target == self || coal.Target == p
+				|| peerCoal.EarlyNapUntil[self] <= now;
+
+			if (expired)
+			{
+				coal.EarlyNapUntil[p] = 0;
+				coal.EarlyNapCooldownUntil[p] = std::max(coal.EarlyNapCooldownUntil[p], now + 5400);
+
+				if (coal.Target < 0)
+				{
+					coal.TruceSinceFrame[p] = -1;
+					coal.RevokedMask &= ~(1u << p);
+				}
+
+				if (peerCoal.EarlyNapUntil[self] > 0)
+				{
+					peerCoal.EarlyNapUntil[self] = 0;
+					peerCoal.EarlyNapCooldownUntil[self] = std::max(peerCoal.EarlyNapCooldownUntil[self], now + 5400);
+
+					if (peerCoal.Target < 0)
+					{
+						peerCoal.TruceSinceFrame[self] = -1;
+						peerCoal.RevokedMask &= ~(1u << self);
+					}
+				}
+			}
+			else if (coal.TruceSinceFrame[p] >= 0)
+			{
+				activeEarlyNaps++;
+
+				if (coal.Target < 0)
+				{
+					int redirected = 0;
+					coal.PartnerTargetsCleared += ClearOrdersAgainstPartner(pHouse, p, knownCells[p], nullptr, false, redirected);
+				}
+			}
+		}
+
+		if (coal.Target < 0 && activeEarlyNaps == 0 && now >= 1800 && aliveFfaEnemies >= 2)
+		{
+			int knownEnemies = 0;
+			int underAttackFrom = -1;
+
+			for (int i = 0; i < 8; ++i)
+			{
+				if (i == self || !alive[i] || team[i])
+					continue;
+
+				if (knownBuildings[i] > 0 || armySeen[i] > 0)
+					knownEnemies++;
+
+				if ((now - coal.HurtByFrame[i] <= 900 || coal.FightSeen[self][i] >= 100)
+					&& (underAttackFrom < 0 || coal.FightSeen[self][i] > coal.FightSeen[self][underAttackFrom]))
+				{
+					underAttackFrom = i;
+				}
+			}
+
+			if (knownEnemies >= 2 || underAttackFrom >= 0)
+			{
+				int bestNapPartner = -1;
+				int bestNapScore = INT_MIN;
+				HouseClass* pBestPartnerHouse = nullptr;
+
+				for (auto const pCand : HouseClass::Array)
+				{
+					if (!pCand || pCand->Defeated || pCand->IsNeutral() || pCand == pHouse
+						|| pHouse->IsAlliedWith(pCand) || !NeuralAI::IsEnabledForHouse(pCand))
+					{
+						continue;
+					}
+
+					const int p = pCand->ArrayIndex;
+
+					if (p < 0 || p >= 8 || !alive[p] || team[p] || p == underAttackFrom)
+						continue;
+
+					if (knownBuildings[p] <= 0 && armySeen[p] <= 0)
+						continue;
+
+					auto const& peerCoal = MacroStates[p].Coalition;
+
+					if (coal.TraitorScore[p] > 0 || peerCoal.TraitorScore[self] > 0
+						|| coal.EarlyNapCooldownUntil[p] > now || peerCoal.EarlyNapCooldownUntil[self] > now
+						|| peerCoal.Target == self || peerCoal.Target >= 0
+						|| now - coal.HurtByFrame[p] <= 900 || now - peerCoal.HurtByFrame[self] <= 900)
+					{
+						continue;
+					}
+
+					bool peerHasNap = false;
+
+					for (int k = 0; k < 8; ++k)
+					{
+						if (peerCoal.EarlyNapUntil[k] > now)
+						{
+							peerHasNap = true;
+							break;
+						}
+					}
+
+					if (peerHasNap)
+						continue;
+
+					const int distToPeer = (home != CellStruct::Empty && coal.LastKnownBase[p] != CellStruct::Empty)
+						? CellDistance(home, coal.LastKnownBase[p])
+						: 80;
+					const int candScore = 200 - distToPeer - coal.Grudge[p] / 25;
+
+					if (candScore > bestNapScore)
+					{
+						bestNapScore = candScore;
+						bestNapPartner = p;
+						pBestPartnerHouse = pCand;
+					}
+				}
+
+				if (bestNapPartner >= 0 && pBestPartnerHouse)
+				{
+					const uint32_t lo = static_cast<uint32_t>(std::min(self, bestNapPartner));
+					const uint32_t hi = static_cast<uint32_t>(std::max(self, bestNapPartner));
+					const uint32_t bucket = static_cast<uint32_t>(now / 1800);
+					uint32_t h = (HouseStyleSalt[lo] ^ HouseStyleSalt[hi]) * 2654435761u
+						^ (lo * 2246822519u) ^ (hi * 3266489917u) ^ (bucket * 668265263u);
+					h ^= h >> 16;
+					h *= 2246822519u;
+					h ^= h >> 13;
+					const int roll = static_cast<int>(h % 100u);
+					const int chance = (underAttackFrom >= 0) ? 65 : 28;
+
+					if (roll < chance)
+					{
+						const int dur = 5400 + static_cast<int>((h >> 8) % 1800u);
+						auto& peerCoal = MacroStates[bestNapPartner].Coalition;
+
+						coal.TruceSinceFrame[bestNapPartner] = now;
+						coal.EarlyNapUntil[bestNapPartner] = now + dur;
+						coal.RevokedMask &= ~(1u << bestNapPartner);
+						coal.AimedDamage[bestNapPartner] = 0;
+						coal.CollateralDamage[bestNapPartner] = 0;
+						coal.AimedWindowFrame[bestNapPartner] = now;
+						coal.CollateralWindowFrame[bestNapPartner] = now;
+						coal.Truces++;
+
+						peerCoal.TruceSinceFrame[self] = now;
+						peerCoal.EarlyNapUntil[self] = now + dur;
+						peerCoal.RevokedMask &= ~(1u << self);
+						peerCoal.AimedDamage[self] = 0;
+						peerCoal.CollateralDamage[self] = 0;
+						peerCoal.AimedWindowFrame[self] = now;
+						peerCoal.CollateralWindowFrame[self] = now;
+						peerCoal.Truces++;
+
+						ApplyTruceStart(pHouse, bestNapPartner, knownCells[bestNapPartner], nullptr);
+						ApplyTruceStart(pBestPartnerHouse, self, knownCells[self], nullptr);
+						Debug::Log("[NeuralAI] House %d Diplomacy: early non-aggression pact with house %d for %d frames (%s).\n",
+							self, bestNapPartner, dur, underAttackFrom >= 0 ? "two-front defense" : "opening flank");
+					}
+					else
+					{
+						coal.EarlyNapCooldownUntil[bestNapPartner] = now + 1800;
+					}
+				}
+			}
+		}
+
 		// A coalition on: a betrayal ends it; track the target and the houses fighting it, keep our
 		// orders off the partners, end it when the target is weak.
 		if (coal.Target >= 0)
@@ -1099,6 +1304,46 @@ namespace
 			{
 				EndTacitCoalition(pHouse, NeuralPactEnd::Weakened, strength[t]);
 				return;
+			}
+
+			// Emergency base-invasion break: if another house outside an active truce is actively
+			// storming our base while our coalition target is not, drop the pact immediately instead
+			// of waiting PactRethinkMinFrames + PactRethinkUpdates while being wiped out.
+			if (coal.FightSeen[self][t] < 150)
+			{
+				int invader = -1;
+
+				for (int x = 0; x < 8; ++x)
+				{
+					if (x == self || x == t || !alive[x] || team[x] || IsTacitTrucePartner(pHouse, x))
+						continue;
+
+					if (coal.FightSeen[self][x] >= 300 && now - coal.HurtByFrame[x] <= PactThreatFrames)
+					{
+						if (invader < 0 || coal.FightSeen[self][x] > coal.FightSeen[self][invader])
+							invader = x;
+					}
+				}
+
+				if (invader >= 0)
+				{
+					if (MacroStates[invader].Coalition.Target == t)
+					{
+						coal.TraitorScore[invader]++;
+						coal.Grudge[invader] = std::min(1000000, coal.Grudge[invader] + 3000);
+						coal.BetrayalsSuffered++;
+						BetrayalsCommitted[invader]++;
+						Debug::Log("[NeuralAI] House %d Coalition: betrayed by co-pact house %d storming our base (fight %d).\n",
+							self, invader, coal.FightSeen[self][invader]);
+						EndTacitCoalition(pHouse, NeuralPactEnd::Betrayal, strength[t]);
+						return;
+					}
+
+					Debug::Log("[NeuralAI] House %d Coalition: urgent break, house %d storming our base (fight %d).\n",
+						self, invader, coal.FightSeen[self][invader]);
+					EndTacitCoalition(pHouse, NeuralPactEnd::Rethought, strength[t]);
+					return;
+				}
 			}
 
 			// The pact is weighed again. Another house is the danger now: the strongest one outside
@@ -1167,6 +1412,17 @@ namespace
 					partnerSeen[p] = true;
 			}
 
+			// Never maintain an asymmetric truce with a house whose declared coalition target is us,
+			// or with a house that has already been defeated.
+			for (int p = 0; p < 8; ++p)
+			{
+				if (coal.TruceSinceFrame[p] >= 0 && (!alive[p] || MacroStates[p].Coalition.Target == self))
+				{
+					coal.TruceSinceFrame[p] = -1;
+					coal.RevokedMask |= 1u << p;
+				}
+			}
+
 			CellClass* const pTargetCell = pickTargetCell(t);
 			int partners = 0;
 
@@ -1222,7 +1478,8 @@ namespace
 					continue;
 				}
 
-				if ((partners >= PactMaxPartners && !declared[p]) || now - coal.HurtByFrame[p] <= 450)
+				if ((partners >= PactMaxPartners && !declared[p]) || now - coal.HurtByFrame[p] <= 450
+					|| MacroStates[p].Coalition.Target == self)
 					continue;
 
 				coal.TruceSinceFrame[p] = now;
@@ -1590,6 +1847,7 @@ namespace
 		coal.DistrustMask = 0;
 		coal.BetrayedPending = false;
 		coal.TruceSinceFrame.fill(-1);
+		coal.EarlyNapUntil.fill(0);
 		coal.PartnerSeenFrame.fill(-100000);
 		coal.Fronts.clear();
 		coal.Joined++;

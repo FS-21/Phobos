@@ -554,6 +554,9 @@ namespace
 		// and the truces that ended (betrayal, collateral) until the coalition ends.
 		std::array<int, 8> PartnerSeenFrame { -100000, -100000, -100000, -100000, -100000, -100000, -100000, -100000 };
 		std::array<int, 8> TruceSinceFrame { -1, -1, -1, -1, -1, -1, -1, -1 };
+		// Standalone bilateral early non-aggression pact expiry and cooldown per house (0 = none).
+		std::array<int, 8> EarlyNapUntil {};
+		std::array<int, 8> EarlyNapCooldownUntil {};
 		uint32_t RevokedMask { 0 };
 		// Would-be partners refused this coalition because we distrust them (telemetry once each).
 		uint32_t DistrustMask { 0 };
@@ -6873,19 +6876,26 @@ namespace
 		return pHouse ? GetMacroState(pHouse).Coalition.Target : -1;
 	}
 
-	// A house in a truce with us now: seen fighting our coalition target recently, and the truce
-	// has not ended (betrayal, collateral).
+	// A house in a truce with us now: either an active bilateral early non-aggression pact or a
+	// coalition partner seen fighting our target recently, with the truce unrevoked.
 	bool IsTacitTrucePartner(HouseClass* pHouse, int idx)
 	{
 		if (!pHouse || idx < 0 || idx >= 8)
 			return false;
 
 		auto const& coal = GetMacroState(pHouse).Coalition;
+		const int now = Unsorted::CurrentFrame;
 
-		if (coal.Target < 0 || idx == coal.Target || (coal.RevokedMask & (1u << idx)) != 0 || coal.TruceSinceFrame[idx] < 0)
+		if (coal.TruceSinceFrame[idx] < 0 || (coal.RevokedMask & (1u << idx)) != 0)
 			return false;
 
-		return Unsorted::CurrentFrame - coal.PartnerSeenFrame[idx] <= 5400;
+		if (coal.EarlyNapUntil[idx] > now && idx != coal.Target)
+			return true;
+
+		if (coal.Target < 0 || idx == coal.Target)
+			return false;
+
+		return now - coal.PartnerSeenFrame[idx] <= 5400;
 	}
 
 	// Inside the grace window at the start of our truce with that house.
@@ -6896,9 +6906,11 @@ namespace
 
 		auto const& coal = GetMacroState(pHouse).Coalition;
 		const int since = coal.TruceSinceFrame[idx];
+		const int now = Unsorted::CurrentFrame;
+		const bool activeNap = coal.EarlyNapUntil[idx] > now;
 
-		return coal.Target >= 0 && since >= 0 && (coal.RevokedMask & (1u << idx)) == 0
-			&& Unsorted::CurrentFrame - since < PactGraceFrames && Unsorted::CurrentFrame >= since;
+		return (coal.Target >= 0 || activeNap) && idx != coal.Target && since >= 0 && (coal.RevokedMask & (1u << idx)) == 0
+			&& now - since < PactGraceFrames && now >= since;
 	}
 
 	// Whether another house's army was seen hitting our coalition target within range of a cell in
