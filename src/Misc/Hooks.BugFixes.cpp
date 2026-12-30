@@ -16,6 +16,9 @@
 #include <Utilities/AresHelper.h>
 #include <Utilities/AresFunctions.h>
 
+#include <unordered_map>
+#include <vector>
+
 /*
 	Allow usage of TileSet of 255 and above without making NE-SW broken bridges unrepairable
 
@@ -3878,29 +3881,368 @@ DEFINE_HOOK(0x41FF00, AITriggerTypeClass_ConditionMet_ScriptReachability, 0x8)
 #pragma region OverlappingBuildingsFix
 
 // A building is appended at the tail of the object list of every cell it covers, so one building
-// ends the lists of all its cells. When two buildings cover the same cell (two map buildings placed
-// on top of each other), the first one's NextObject is the second one. Lifting the first one off the
-// map then handed the second one to the first cell it covered and took it out of its own cells, and
-// once the second one died that cell kept a pointer to a deleted object. Each cell now gets the next
-// building that really covers it.
-namespace OverlappingBuildingsTemp
+// ends the lists of all its cells. When buildings share cells (such as map buildings placed on top
+// of each other), or when a unit leaves a cell across a bridge/layer transition without
+// MapClass::Pick_Up unlinking it, a destroyed object can stay referenced by a cell's FirstObject
+// or AltObject list and later crash pathfinding or target scans. Guard duplicate building appends,
+// filter non-covering buildings directly in CellClass::RemoveContent with a re-entrant pickup
+// stack, and track per-object cell memberships so ObjectClass destruction always unlinks any
+// remaining cell references cleanly.
+namespace CellContentGuard
 {
-	ObjectClass* PickingUp = nullptr;
-	ObjectClass* NextBuilding = nullptr;
-}
-
-static bool BuildingCoversCell(ObjectClass* pBuilding, const CellStruct& cell)
-{
-	const CellStruct foundationEnd = { 0x7FFF, 0x7FFF };
-	const CellStruct topLeft = pBuilding->GetMapCoords();
-
-	for (auto pOffset = pBuilding->GetFoundationData(false); *pOffset != foundationEnd; ++pOffset)
+	struct CellSlot
 	{
-		if (topLeft.X + pOffset->X == cell.X && topLeft.Y + pOffset->Y == cell.Y)
-			return true;
+		CellStruct Coords;
+		bool OnBridge;
+
+		bool operator==(const CellSlot& other) const = default;
+	};
+
+	struct TrackedSlotList
+	{
+		CellSlot First {};
+		bool HasFirst { false };
+		std::vector<CellSlot> Extra;
+
+		void Add(const CellSlot& slot)
+		{
+			if (HasFirst)
+			{
+				if (First == slot)
+					return;
+
+				for (auto const& existing : Extra)
+				{
+					if (existing == slot)
+						return;
+				}
+
+				Extra.push_back(slot);
+			}
+			else
+			{
+				First = slot;
+				HasFirst = true;
+			}
+		}
+
+		void Remove(const CellSlot& slot)
+		{
+			if (HasFirst && First == slot)
+			{
+				if (!Extra.empty())
+				{
+					First = Extra.back();
+					Extra.pop_back();
+				}
+				else
+				{
+					HasFirst = false;
+				}
+
+				return;
+			}
+
+			for (size_t i = 0; i < Extra.size(); ++i)
+			{
+				if (Extra[i] == slot)
+				{
+					Extra[i] = Extra.back();
+					Extra.pop_back();
+					return;
+				}
+			}
+		}
+	};
+
+	struct PickUpFrame
+	{
+		ObjectClass* PickingUp;
+		ObjectClass* NextBuilding;
+	};
+
+	static std::unordered_map<ObjectClass*, TrackedSlotList> TrackedCells;
+	static std::vector<PickUpFrame> PickUpStack;
+
+	static bool IsRealMapCell(const CellClass* pCell)
+	{
+		if (!pCell)
+			return false;
+
+		return MapClass::Instance.TryGetCellAt(pCell->MapCoords) == pCell;
 	}
 
-	return false;
+	static void TrackSlot(ObjectClass* pObject, const CellStruct& coords, bool onBridge)
+	{
+		if (!pObject)
+			return;
+
+		TrackedCells[pObject].Add(CellSlot { coords, onBridge });
+	}
+
+	static void UntrackSlot(ObjectClass* pObject, const CellStruct& coords, bool onBridge)
+	{
+		if (!pObject)
+			return;
+
+		auto const it = TrackedCells.find(pObject);
+
+		if (it != TrackedCells.end())
+			it->second.Remove(CellSlot { coords, onBridge });
+	}
+
+	static ObjectClass* FindSavedNextBuilding(ObjectClass* pObject)
+	{
+		for (auto it = PickUpStack.rbegin(); it != PickUpStack.rend(); ++it)
+		{
+			if (it->PickingUp == pObject)
+				return it->NextBuilding;
+		}
+
+		return nullptr;
+	}
+
+	static bool BuildingCoversCell(ObjectClass* pBuilding, const CellStruct& cell)
+	{
+		const CellStruct foundationEnd = { 0x7FFF, 0x7FFF };
+		const CellStruct topLeft = pBuilding->GetMapCoords();
+
+		for (auto pOffset = pBuilding->GetFoundationData(false); *pOffset != foundationEnd; ++pOffset)
+		{
+			if (topLeft.X + pOffset->X == cell.X && topLeft.Y + pOffset->Y == cell.Y)
+				return true;
+		}
+
+		return false;
+	}
+
+	static void Clear()
+	{
+		TrackedCells.clear();
+		PickUpStack.clear();
+	}
+
+	static void RebuildFromMap()
+	{
+		Clear();
+
+		auto const& cells = MapClass::Instance.Cells;
+
+		if (!cells.Items)
+			return;
+
+		for (int i = 0; i < cells.Capacity; ++i)
+		{
+			auto const pCell = cells.Items[i];
+
+			if (!pCell)
+				continue;
+
+			const CellStruct coords = pCell->MapCoords;
+
+			for (int layer = 0; layer < 2; ++layer)
+			{
+				const bool onBridge = layer != 0;
+				auto pCur = onBridge ? pCell->AltObject : pCell->FirstObject;
+				int hops = 0;
+
+				while (pCur && ++hops <= 256)
+				{
+					TrackSlot(pCur, coords, onBridge);
+					pCur = pCur->NextObject;
+				}
+			}
+		}
+	}
+
+	static void UnlinkFromCellOnDestroy(ObjectClass* pObject, const CellSlot& slot)
+	{
+		auto const pCell = MapClass::Instance.TryGetCellAt(slot.Coords);
+
+		if (!pCell)
+			return;
+
+		ObjectClass** ppHead = slot.OnBridge ? &pCell->AltObject : &pCell->FirstObject;
+		ObjectClass* pAfter = (pObject->NextObject != pObject) ? pObject->NextObject : nullptr;
+
+		if (*ppHead == pObject)
+		{
+			int skipHops = 0;
+
+			while (pAfter && ++skipHops <= 64 && TrackedCells.contains(pAfter)
+				&& pAfter->WhatAmI() == AbstractType::Building
+				&& !BuildingCoversCell(pAfter, slot.Coords))
+			{
+				pAfter = (pAfter->NextObject != pAfter) ? pAfter->NextObject : nullptr;
+			}
+
+			if (skipHops > 64)
+				pAfter = nullptr;
+
+			*ppHead = pAfter;
+
+			if (pAfter)
+				TrackSlot(pAfter, slot.Coords, slot.OnBridge);
+
+			return;
+		}
+
+		auto pCur = *ppHead;
+		int hops = 0;
+
+		while (pCur && ++hops <= 256)
+		{
+			if (pCur->NextObject == pObject)
+			{
+				pCur->NextObject = pAfter;
+				return;
+			}
+
+			pCur = pCur->NextObject;
+		}
+	}
+
+	static void OnObjectDestroy(ObjectClass* pObject)
+	{
+		if (!pObject)
+			return;
+
+		for (auto& frame : PickUpStack)
+		{
+			if (frame.PickingUp == pObject)
+				frame.PickingUp = nullptr;
+
+			if (frame.NextBuilding == pObject)
+				frame.NextBuilding = (pObject->NextObject != pObject) ? pObject->NextObject : nullptr;
+		}
+
+		auto const it = TrackedCells.find(pObject);
+
+		if (it == TrackedCells.end())
+			return;
+
+		TrackedSlotList slots = std::move(it->second);
+		TrackedCells.erase(it);
+
+		if (slots.HasFirst)
+			UnlinkFromCellOnDestroy(pObject, slots.First);
+
+		for (auto const& slot : slots.Extra)
+			UnlinkFromCellOnDestroy(pObject, slot);
+
+		pObject->NextObject = nullptr;
+	}
+}
+
+DEFINE_HOOK(0x47E8A0, CellClass_AddContent_Track, 0x7)
+{
+	GET(CellClass*, pCell, ECX);
+	GET_STACK(ObjectClass*, pObject, 0x4);
+	GET_STACK(bool, onBridge, 0x8);
+
+	if (pObject && CellContentGuard::IsRealMapCell(pCell))
+		CellContentGuard::TrackSlot(pObject, pCell->MapCoords, onBridge);
+
+	return 0;
+}
+
+DEFINE_HOOK(0x47E8DB, CellClass_AddContent_SkipDuplicateBuilding, 0x5)
+{
+	enum { SkipAppend = 0x47E925 };
+
+	GET(ObjectClass*, pHead, ESI);
+	GET(ObjectClass*, pObject, EBP);
+
+	auto pCur = pHead;
+	int hops = 0;
+
+	while (pCur && ++hops <= 256)
+	{
+		if (pCur == pObject)
+			return SkipAppend;
+
+		pCur = pCur->NextObject;
+	}
+
+	return 0;
+}
+
+DEFINE_HOOK(0x47EAA3, CellClass_RemoveContent_UnlinkAndTrack, 0x6)
+{
+	enum { AfterUnlink = 0x47EAF7 };
+
+	GET(CellClass*, pCell, EDI);
+	GET(ObjectClass*, pObject, ESI);
+	GET_STACK(bool, onBridge, STACK_OFFSET(0x14, 0x8));
+
+	const bool isRealCell = CellContentGuard::IsRealMapCell(pCell);
+
+	if (isRealCell)
+		CellContentGuard::UntrackSlot(pObject, pCell->MapCoords, onBridge);
+
+	ObjectClass** ppHead = onBridge ? &pCell->AltObject : &pCell->FirstObject;
+	bool found = false;
+	ObjectClass* pPrev = nullptr;
+
+	if (*ppHead == pObject)
+	{
+		found = true;
+	}
+	else
+	{
+		auto pCur = *ppHead;
+		int hops = 0;
+
+		while (pCur && ++hops <= 256)
+		{
+			if (pCur->NextObject == pObject)
+			{
+				pPrev = pCur;
+				found = true;
+				break;
+			}
+
+			pCur = pCur->NextObject;
+		}
+	}
+
+	if (found)
+	{
+		ObjectClass* pNext = pObject->NextObject;
+
+		if (pObject->WhatAmI() == AbstractType::Building)
+		{
+			if (auto const pSaved = CellContentGuard::FindSavedNextBuilding(pObject))
+				pNext = pSaved;
+
+			int hops = 0;
+
+			while (pNext && ++hops <= 64
+				&& (pNext->WhatAmI() != AbstractType::Building
+					|| !CellContentGuard::BuildingCoversCell(pNext, pCell->MapCoords)))
+			{
+				pNext = pNext->NextObject;
+			}
+
+			if (hops > 64)
+				pNext = nullptr;
+		}
+
+		if (pNext == pObject)
+			pNext = nullptr;
+
+		if (pPrev)
+			pPrev->NextObject = pNext;
+		else
+			*ppHead = pNext;
+
+		if (isRealCell && pNext && !pPrev)
+			CellContentGuard::TrackSlot(pNext, pCell->MapCoords, onBridge);
+
+		pObject->NextObject = nullptr;
+	}
+
+	return AfterUnlink;
 }
 
 // Read at the start: Ares jumps over the foundation list setup further on.
@@ -3908,38 +4250,41 @@ DEFINE_HOOK(0x56880F, MapClass_PickUp_RememberNextBuilding, 0x6)
 {
 	GET(ObjectClass*, pObject, EDI);
 
-	auto const pNext = pObject->NextObject;
-	const bool chained = pNext && pObject->WhatAmI() == AbstractType::Building;
-	OverlappingBuildingsTemp::PickingUp = chained ? pObject : nullptr;
-	OverlappingBuildingsTemp::NextBuilding = chained ? pNext : nullptr;
+	if (pObject && pObject->NextObject && pObject->WhatAmI() == AbstractType::Building)
+		CellContentGuard::PickUpStack.push_back(CellContentGuard::PickUpFrame { pObject, pObject->NextObject });
 
 	return 0;
 }
 
-DEFINE_HOOK(0x5688E1, MapClass_PickUp_LinkNextBuildingOfCell, 0x6)
+DEFINE_HOOK(0x568B94, MapClass_PickUp_PopNextBuilding, 0xA)
 {
 	GET(ObjectClass*, pObject, EDI);
 
-	if (pObject != OverlappingBuildingsTemp::PickingUp)
-		return 0;
+	if (!CellContentGuard::PickUpStack.empty() && CellContentGuard::PickUpStack.back().PickingUp == pObject)
+		CellContentGuard::PickUpStack.pop_back();
 
-	GET(CellClass*, pCell, EAX);
+	return 0;
+}
 
-	auto pContent = pObject->OnBridge ? pCell->AltObject : pCell->FirstObject;
+DEFINE_HOOK(0x5F3D4A, ObjectClass_DTOR_UnlinkStaleCells, 0x6)
+{
+	GET(ObjectClass*, pObject, ESI);
 
-	while (pContent && pContent != pObject)
-		pContent = pContent->NextObject;
+	CellContentGuard::OnObjectDestroy(pObject);
 
-	// Not listed in this cell: the engine leaves the cell alone.
-	if (!pContent)
-		return 0;
+	return 0;
+}
 
-	auto pNext = OverlappingBuildingsTemp::NextBuilding;
+DEFINE_HOOK(0x6851F0, ClearScenario_ResetCellContentGuard, 0x5)
+{
+	CellContentGuard::Clear();
 
-	while (pNext && (pNext->WhatAmI() != AbstractType::Building || !BuildingCoversCell(pNext, pCell->MapCoords)))
-		pNext = pNext->NextObject;
+	return 0;
+}
 
-	pObject->NextObject = pNext;
+DEFINE_HOOK(0x67E685, LoadGame_RebuildCellContentGuard, 0x5)
+{
+	CellContentGuard::RebuildFromMap();
 
 	return 0;
 }
