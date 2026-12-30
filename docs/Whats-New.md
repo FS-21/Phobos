@@ -2154,7 +2154,7 @@ PreserveCSFWhitespace=false          ; boolean
 - Fixed amphibious infantry without `MovementZone=AmphibiousDestroyer` (e.g. `MovementZone=Amphibious` or `SpeedType=Amphibious`) or playing `Guard`/`Down`/`Up` sequences in water using land animations instead of water sequences (by FS-21)
 - Fixed the bug that infantry weapons with both `LimboLaunch=yes` and ammunition logic could not set ReloadTimer properly (by dh381)
 - Fixed the bug that restored cyborg legs when the soldier left transport (by FS-21)
-- Fixed a crash when two buildings share a cell and the one placed first is destroyed before the other (by FS-21)
+- Fixed a crash when destroyed buildings or units remain referenced in cell object lists, such as overlapping map buildings or bridge/layer transitions (by FS-21)
 - Fixed a crash in long matches on big maps with many trees, when the subzone tables of the path finder grew past 32767 entries (by FS-21)
 
 #### Phobos fixes:
