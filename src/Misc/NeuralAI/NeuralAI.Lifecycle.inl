@@ -1455,7 +1455,8 @@ void NeuralAI::OnHouseDamaged(HouseClass* pVictim, HouseClass* pAttacker, int da
 		{
 			attackerCoal.GraceDamageIgnored += damage;
 		}
-		else if (aimed && attackerCoal.Target >= 0 && attackerCoal.TruceSinceFrame[victim] >= 0)
+		else if (aimed && (attackerCoal.Target >= 0 || attackerCoal.EarlyNapUntil[victim] > now)
+			&& attackerCoal.TruceSinceFrame[victim] >= 0)
 		{
 			if (now - attackerCoal.AimedDealtFrame[victim] > BetrayalWindowFrames || now < attackerCoal.AimedDealtFrame[victim])
 			{
@@ -1483,10 +1484,16 @@ void NeuralAI::OnHouseDamaged(HouseClass* pVictim, HouseClass* pAttacker, int da
 	if (aimed)
 		coal.HurtByFrame[attacker] = now;
 
-	const bool partner = coal.Target >= 0 && attacker != coal.Target && coal.TruceSinceFrame[attacker] >= 0
+	const bool activeEarlyNap = coal.EarlyNapUntil[attacker] > now
+		&& coal.TruceSinceFrame[attacker] >= 0
+		&& (coal.RevokedMask & (1u << attacker)) == 0;
+	const bool declaredCoPact = coal.Target >= 0 && attacker != coal.Target
+		&& MacroStates[attacker].Coalition.Target == coal.Target;
+	const bool partner = ((coal.Target >= 0 && attacker != coal.Target) || activeEarlyNap)
+		&& coal.TruceSinceFrame[attacker] >= 0
 		&& (coal.RevokedMask & (1u << attacker)) == 0;
 
-	if (!partner)
+	if (!partner && !declaredCoPact)
 		return;
 
 	if (aimed)
@@ -1499,11 +1506,14 @@ void NeuralAI::OnHouseDamaged(HouseClass* pVictim, HouseClass* pAttacker, int da
 
 		coal.AimedDamage[attacker] += damage;
 
-		// A trade of shots (we hit back a third as hard in the same window) is a skirmish: collateral.
+		// A trade of shots (we hit back a third as hard in the same window) is a skirmish only while
+		// total aimed damage stays below CollateralDamageLimit; sustained heavy aimed assault against
+		// a pact partner is betrayal even when the victim's defenses return fire.
 		const bool weTradedShots = now - coal.AimedDealtFrame[attacker] <= BetrayalWindowFrames
 			&& coal.AimedDealt[attacker] * 3 >= coal.AimedDamage[attacker];
+		const bool heavyAimedAssault = coal.AimedDamage[attacker] >= CollateralDamageLimit;
 
-		if (coal.AimedDamage[attacker] >= BetrayalDamage && !weTradedShots)
+		if ((coal.AimedDamage[attacker] >= BetrayalDamage && !weTradedShots) || heavyAimedAssault)
 		{
 			coal.RevokedMask |= 1u << attacker;
 			coal.Revoked++;
@@ -1511,7 +1521,23 @@ void NeuralAI::OnHouseDamaged(HouseClass* pVictim, HouseClass* pAttacker, int da
 			coal.BetrayalsSuffered++;
 			coal.TraitorScore[attacker]++;
 			coal.Grudge[attacker] = std::min(1000000, coal.Grudge[attacker] + 3000);
-			coal.BetrayedPending = true;
+
+			if (coal.Target >= 0)
+				coal.BetrayedPending = true;
+
+			if (activeEarlyNap)
+			{
+				coal.EarlyNapUntil[attacker] = 0;
+				coal.EarlyNapCooldownUntil[attacker] = now + 9000;
+				coal.TruceSinceFrame[attacker] = -1;
+				auto& attCoal = MacroStates[attacker].Coalition;
+				attCoal.EarlyNapUntil[victim] = 0;
+				attCoal.EarlyNapCooldownUntil[victim] = now + 9000;
+
+				if (attCoal.Target < 0)
+					attCoal.TruceSinceFrame[victim] = -1;
+			}
+
 			BetrayalsCommitted[attacker]++;
 			CountDecision(NeuralDecision::TruceRevoked, victim);
 			Debug::Log("[NeuralAI] House %d Coalition: betrayed by house %d at frame %d (aimed damage %d in %d frames).\n",
@@ -1519,6 +1545,9 @@ void NeuralAI::OnHouseDamaged(HouseClass* pVictim, HouseClass* pAttacker, int da
 			return;
 		}
 	}
+
+	if (!partner)
+		return;
 
 	if (now - coal.CollateralWindowFrame[attacker] > CollateralWindowFrames || now < coal.CollateralWindowFrame[attacker])
 	{
@@ -1532,6 +1561,39 @@ void NeuralAI::OnHouseDamaged(HouseClass* pVictim, HouseClass* pAttacker, int da
 	{
 		coal.RevokedMask |= 1u << attacker;
 		coal.Revoked++;
+		const bool recentAimedAssault = now - coal.AimedWindowFrame[attacker] <= BetrayalWindowFrames
+			&& coal.AimedDamage[attacker] >= BetrayalDamage / 2;
+
+		if (activeEarlyNap)
+		{
+			coal.EarlyNapUntil[attacker] = 0;
+			coal.EarlyNapCooldownUntil[attacker] = now + (recentAimedAssault ? 9000 : 5400);
+			coal.TruceSinceFrame[attacker] = -1;
+			auto& attCoal = MacroStates[attacker].Coalition;
+			attCoal.EarlyNapUntil[victim] = 0;
+			attCoal.EarlyNapCooldownUntil[victim] = now + (recentAimedAssault ? 9000 : 5400);
+
+			if (attCoal.Target < 0)
+				attCoal.TruceSinceFrame[victim] = -1;
+		}
+
+		if (recentAimedAssault)
+		{
+			coal.TruceEnds[static_cast<size_t>(NeuralTruceEnd::Betrayal)]++;
+			coal.BetrayalsSuffered++;
+			coal.TraitorScore[attacker]++;
+			coal.Grudge[attacker] = std::min(1000000, coal.Grudge[attacker] + 3000);
+
+			if (coal.Target >= 0)
+				coal.BetrayedPending = true;
+
+			BetrayalsCommitted[attacker]++;
+			CountDecision(NeuralDecision::TruceRevoked, victim);
+			Debug::Log("[NeuralAI] House %d Coalition: betrayed by house %d at frame %d (sustained assault %d / aimed %d).\n",
+				victim, attacker, now, coal.CollateralDamage[attacker], coal.AimedDamage[attacker]);
+			return;
+		}
+
 		coal.TruceEnds[static_cast<size_t>(NeuralTruceEnd::Collateral)]++;
 		coal.ExPartnerUntil[attacker] = now + ExPartnerCooldownFrames;
 		CountDecision(NeuralDecision::TruceRevoked, victim);
