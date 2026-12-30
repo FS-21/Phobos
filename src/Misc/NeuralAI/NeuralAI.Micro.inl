@@ -7959,10 +7959,20 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		{
 			auto const pTargetBld = pType->DeploysInto;
 
+			// Airborne SimpleDeployer + DeployToLand artillery (e.g. Siege Chopper) is driven by
+			// SmartAutoDeploy; never stomp an in-progress landing or takeoff, and skip DeploysInto checks.
+			if (pType->IsSimpleDeployer && pType->DeployToLand && pType->DeployFire && !pTargetBld)
+			{
+				if (pUnit->Deploying || pUnit->Undeploying || pUnit->CurrentMission == Mission::Unload
+					|| pUnit->QueuedMission == Mission::Unload)
+				{
+					continue;
+				}
+			}
 			// A slave miner sent to colonize an island across water (isIslandColonizerSlaveMiner) boards a
 			// transport there, and once ashore its harvest unfolds it. The other base deployers carry out their
 			// orders (runBaseDeployer, above).
-			if (isIslandColonizerSlaveMiner && pTargetBld != nullptr)
+			else if (isIslandColonizerSlaveMiner && pTargetBld != nullptr)
 			{
 				const CellStruct nanoCell = pUnit->GetMapCoords();
 				const int nanoCellZone = MapClass::Instance.GetMovementZoneType(nanoCell, MovementZone::Normal, pUnit->OnBridge);
