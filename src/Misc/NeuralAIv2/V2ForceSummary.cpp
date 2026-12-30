@@ -702,7 +702,16 @@ namespace NeuralAIv2
 				if (nearNode < graph.NodeCount)
 				{
 					auto& st = graph.NodeStats[nearNode];
-					st.OwnBuildingCost += cost;
+					int32_t ownBldVal = cost;
+
+					if (ownBldVal <= 0 && !pBT->InvisibleInGame && !pBT->Wall && !pBT->FirestormWall
+						&& !pBT->Gate && !pBT->LaserFence && !pBT->LaserFencePost
+						&& (!pBT->Insignificant || pBT->Capturable))
+					{
+						ownBldVal = pBT->Insignificant ? 300 : ((pBT->BaseNormal || pBT->ConstructionYard) ? 1000 : 500);
+					}
+
+					st.OwnBuildingCost += ownBldVal;
 
 					if (pBT->ConstructionYard)
 						st.OwnConYardOrMcvCount++;

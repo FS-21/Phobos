@@ -3320,7 +3320,14 @@ namespace NeuralAIv2
 				if (n < graph.NodeCount)
 				{
 					auto& st = graph.NodeStats[n];
-					st.EnemyBuildingCost += std::max<int32_t>(0, eb.Type->Cost);
+					const int32_t bldVal = (eb.Type->Immune && !eb.Type->Capturable)
+						? 0
+						: (eb.Type->Cost > 0
+							? eb.Type->Cost
+							: (eb.Type->Insignificant
+								? 300
+								: ((eb.Type->BaseNormal || BuildingTypeExt::IsAIBaseNormal(eb.Type) || eb.Type->ConstructionYard) ? 1000 : 500)));
+					st.EnemyBuildingCost += bldVal;
 
 					if (eb.Type->ConstructionYard || eb.Type->Factory != AbstractType::None
 						|| eb.Type->TechLevel >= 6 || eb.Type->SuperWeapon != -1)

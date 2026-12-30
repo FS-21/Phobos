@@ -10212,11 +10212,13 @@ namespace NeuralAIv2
 						continue;
 
 					auto const pType = pTech->GetTechnoType();
+					const bool isBuilding = pTech->WhatAmI() == AbstractType::Building;
 
-					if (!pType || pType->Insignificant || pType->Immune)
+					if (!pType || pType->Immune)
 						continue;
 
-					const bool isBuilding = pTech->WhatAmI() == AbstractType::Building;
+					if (pType->Insignificant && !(isBuilding && static_cast<const BuildingTypeClass*>(pType)->Capturable))
+						continue;
 
 					if (isBuilding && static_cast<const BuildingTypeClass*>(pType)->InvisibleInGame)
 						continue;
