@@ -1,5 +1,4 @@
 #include "V2Commander.h"
-#include "V2Backpack.h"
 #include "V2Events.h"
 #include "V2ForceSummary.h"
 #include "V2IPC.h"
@@ -341,75 +340,6 @@ namespace NeuralAIv2
 		{
 			if (graph.MatchSerial >= 0 && graph.MatchSerial != CommanderMatchSerial)
 				ResetCommanderForMatch(graph.MatchSerial);
-		}
-
-		bool IsHouseAheadFogFairInt(const HouseClass* pHouse, const V2SpatialGraph& graph, const V2OwnForceSummary& force) noexcept
-		{
-			if (!pHouse)
-				return false;
-
-			int32_t ownBuildingCost = 0;
-
-			for (auto const pBld : pHouse->Buildings)
-			{
-				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || pBld->Type->Cost <= 0)
-					continue;
-
-				int32_t bldVal = pBld->Type->Cost;
-
-				if (pBld->Type->FreeUnit && pBld->Type->FreeUnit->Cost > 0)
-					bldVal = std::max<int32_t>(0, bldVal - pBld->Type->FreeUnit->Cost);
-
-				ownBuildingCost += bldVal;
-			}
-
-			std::array<int32_t, V2MaxHouses> knownOppBuildingCost {};
-
-			for (auto const pBld : BuildingClass::Array)
-			{
-				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Owner || !pBld->Type || pBld->Type->Cost <= 0)
-					continue;
-
-				if (pBld->Owner == pHouse || pBld->Owner->IsNeutral() || pHouse->IsAlliedWith(pBld->Owner))
-					continue;
-
-				const int hIdx = pBld->Owner->ArrayIndex;
-
-				if (hIdx < 0 || hIdx >= static_cast<int>(V2MaxHouses))
-					continue;
-
-				if (!IsEnemyBuildingKnownToV2(pHouse, pBld))
-					continue;
-
-				int32_t bldVal = pBld->Type->Cost;
-
-				if (pBld->Type->FreeUnit && pBld->Type->FreeUnit->Cost > 0)
-					bldVal = std::max<int32_t>(0, bldVal - pBld->Type->FreeUnit->Cost);
-
-				knownOppBuildingCost[static_cast<size_t>(hIdx)] += bldVal;
-			}
-
-			int32_t bestOppBuildingCost = 0;
-
-			for (auto const pOther : HouseClass::Array)
-			{
-				if (!pOther || pOther == pHouse || pOther->Defeated || pOther->IsNeutral() || pHouse->IsAlliedWith(pOther))
-					continue;
-
-				if (pOther->ArrayIndex < 0 || pOther->ArrayIndex >= static_cast<int>(V2MaxHouses))
-					continue;
-
-				bestOppBuildingCost = std::max(bestOppBuildingCost, knownOppBuildingCost[static_cast<size_t>(pOther->ArrayIndex)]);
-			}
-
-			const int64_t ownEst = static_cast<int64_t>(ownBuildingCost) + static_cast<int64_t>(force.TotalCombatValue) * 10LL;
-			const int64_t bestOppEst = static_cast<int64_t>(bestOppBuildingCost)
-				+ static_cast<int64_t>(graph.Intel.StrongestEnemyArmyVal) * 10LL;
-
-			if (bestOppEst <= 0LL)
-				return false;
-
-			return ownEst > bestOppEst;
 		}
 
 		CellStruct PickPrimaryFactoryFrontTargetV2(const HouseClass* pHouse, const V2SpatialGraph& graph) noexcept
@@ -1000,15 +930,6 @@ namespace NeuralAIv2
 			hCmd.PendingProdWakeup = false;
 		}
 
-		const bool bpkActive = ranNeuralOk
-			&& IsBackpackActive()
-			&& policySlot == 0
-			&& !ShouldRecordHouseRollout(pHouse)
-			&& SessionClass::Instance.GameMode == GameMode::Skirmish;
-		const uint8_t bpkCtx = bpkActive
-			? ComputeBackpackContext(now, pHouse->SideIndex, IsHouseAheadFogFairInt(pHouse, graph, force))
-			: 0u;
-
 		// Execute decoded tactical primitive before advancing active tasks
 		if (wantTactical && ranNeuralOk && pModel->Header().HasTacticalHead())
 		{
@@ -1019,151 +940,6 @@ namespace NeuralAIv2
 			tacAct.ForceFrac = ans.TacFrac;
 			tacAct.Posture = ans.TacPosture;
 			tacAct.IssuedTaskId = V2TaskNone;
-
-			if (bpkActive && ans.EffPrimMask != 0u)
-			{
-				uint8_t bestPrim = ans.TacPrim;
-				int64_t bestPrimScore = INT64_MIN;
-
-				for (uint8_t p = 0u; p < static_cast<uint8_t>(V2BackpackNumPrimitives); ++p)
-				{
-					if ((ans.EffPrimMask & static_cast<uint16_t>(1u << p)) == 0u)
-						continue;
-
-					if (ans.PrimLogitsQ16[p] == INT32_MIN)
-						continue;
-
-					const int64_t s = static_cast<int64_t>(ans.PrimLogitsQ16[p])
-						+ (static_cast<int64_t>(GetBackpackTacPrimBiasQ10(bpkCtx, p)) << 6);
-
-					if (s > bestPrimScore)
-					{
-						bestPrimScore = s;
-						bestPrim = p;
-					}
-				}
-
-				uint16_t effRoleMask = ans.EffRoleMask;
-				uint8_t effFracMask = ans.EffFracMask;
-				uint8_t effPostureMask = ans.EffPostureMask;
-				bool unitRequired = (effRoleMask != 0u);
-
-				// Never post-hoc switch to a different non-NoOp primitive whose conditioned
-				// Node/Role/Frac/Posture logits were never evaluated in RunTickV2; only allow
-				// suppressing an underperforming non-NoOp primitive back to NoOp.
-				if (ans.TacPrim == static_cast<uint8_t>(V2PrimitiveId::NoOp)
-					|| bestPrim == static_cast<uint8_t>(V2PrimitiveId::NoOp))
-				{
-					tacAct.PrimitiveId = static_cast<uint8_t>(V2PrimitiveId::NoOp);
-					tacAct.TargetNodeId = V2InvalidNode;
-					tacAct.ForceFrac = 0u;
-					tacAct.Posture = 0u;
-					effRoleMask = 0u;
-					effFracMask = 0u;
-					effPostureMask = 0u;
-					unitRequired = false;
-				}
-
-				if (effFracMask != 0u)
-				{
-					uint8_t bestFrac = tacAct.ForceFrac;
-					int64_t bestFracScore = INT64_MIN;
-
-					for (uint8_t f = 0u; f < static_cast<uint8_t>(V2BackpackNumFracs); ++f)
-					{
-						if ((effFracMask & static_cast<uint8_t>(1u << f)) == 0u)
-							continue;
-
-						if (ans.FracLogitsQ16[f] == INT32_MIN)
-							continue;
-
-						const int64_t s = static_cast<int64_t>(ans.FracLogitsQ16[f])
-							+ (static_cast<int64_t>(GetBackpackTacFracBiasQ10(bpkCtx, f)) << 6);
-
-						if (s > bestFracScore)
-						{
-							bestFracScore = s;
-							bestFrac = f;
-						}
-					}
-
-					tacAct.ForceFrac = bestFrac;
-				}
-
-				if (effPostureMask != 0u)
-				{
-					uint8_t bestPost = tacAct.Posture;
-					int64_t bestPostScore = INT64_MIN;
-
-					for (uint8_t po = 0u; po < static_cast<uint8_t>(V2BackpackNumPostures); ++po)
-					{
-						if ((effPostureMask & static_cast<uint8_t>(1u << po)) == 0u)
-							continue;
-
-						if (ans.PostureLogitsQ16[po] == INT32_MIN)
-							continue;
-
-						const int64_t s = static_cast<int64_t>(ans.PostureLogitsQ16[po])
-							+ (static_cast<int64_t>(GetBackpackTacPostureBiasQ10(bpkCtx, po)) << 6);
-
-						if (s > bestPostScore)
-						{
-							bestPostScore = s;
-							bestPost = po;
-						}
-					}
-
-					tacAct.Posture = bestPost;
-				}
-
-				if (effRoleMask != 0u)
-				{
-					uint16_t newRoleMask = 0u;
-					uint8_t bestRole = 0u;
-					int64_t bestRoleScore = INT64_MIN;
-					bool anyValidRoleLogit = false;
-
-					for (uint8_t r = 0u; r < static_cast<uint8_t>(V2BackpackNumRoles); ++r)
-					{
-						if ((effRoleMask & static_cast<uint16_t>(1u << r)) == 0u)
-							continue;
-
-						if (ans.RoleLogitsQ16[r] == INT32_MIN)
-							continue;
-
-						anyValidRoleLogit = true;
-						const int64_t s = static_cast<int64_t>(ans.RoleLogitsQ16[r])
-							+ (static_cast<int64_t>(GetBackpackTacRoleBiasQ10(bpkCtx, r)) << 6);
-
-						if (s > bestRoleScore)
-						{
-							bestRoleScore = s;
-							bestRole = r;
-						}
-
-						if (s > 0LL)
-							newRoleMask |= static_cast<uint16_t>(1u << r);
-					}
-
-					if (anyValidRoleLogit)
-					{
-						if (unitRequired && newRoleMask == 0u)
-							newRoleMask = static_cast<uint16_t>(1u << bestRole);
-
-						tacAct.RoleMask = newRoleMask;
-					}
-				}
-				else
-				{
-					tacAct.RoleMask = 0u;
-				}
-
-				if (IsBackpackLearningEnabled())
-				{
-					RecordBackpackTacticalPick(houseIdx, bpkCtx, tacAct.PrimitiveId,
-						tacAct.ForceFrac, tacAct.Posture, tacAct.RoleMask);
-				}
-			}
 
 			issuedTaskId = ExecuteTacticalAction(pHouse, graph, force, tacAct);
 
@@ -1205,59 +981,12 @@ namespace NeuralAIv2
 
 				int32_t chosenCand = 0;
 
-				if (bpkActive && qList.Count > 0u)
-				{
-					int64_t bestCandScore = INT64_MIN;
-
-					for (int32_t ci = 0; ci < static_cast<int32_t>(qList.Count); ++ci)
-					{
-						const size_t flatPos = static_cast<size_t>(qList.PoolOffset) + static_cast<size_t>(ci);
-
-						if (flatPos >= Phv2MaxTickCands)
-							break;
-
-						const V2CandEntry& cand = qList.Entries[static_cast<size_t>(ci)];
-						const uint8_t roleSlot = (!cand.Type || cand.EngineTypeIdx < 0)
-							? static_cast<uint8_t>(V2BackpackProdRoleWaitSave)
-							: std::min<uint8_t>(14u, static_cast<uint8_t>(GetCachedRoleId(cand.Type)));
-						const uint16_t typeBucket = (!cand.Type || cand.EngineTypeIdx < 0 || !cand.Type->ID[0])
-							? static_cast<uint16_t>(0xFFFFu)
-							: ComputeBackpackTypeHash512(cand.Type->ID);
-						int32_t biasQ10 = static_cast<int32_t>(GetBackpackProdRoleBiasQ10(bpkCtx, q, roleSlot));
-
-						if (typeBucket < V2BackpackNumTypeBuckets)
-							biasQ10 += static_cast<int32_t>(GetBackpackProdTypeBiasQ10(typeBucket));
-
-						biasQ10 = std::clamp<int32_t>(biasQ10, -V2BackpackMaxBiasQ10, V2BackpackMaxBiasQ10);
-						const int64_t scoreQ16 = static_cast<int64_t>(ans.ProdScoresQ16[flatPos])
-							+ (static_cast<int64_t>(biasQ10) << 6);
-
-						if (scoreQ16 > bestCandScore)
-						{
-							bestCandScore = scoreQ16;
-							chosenCand = ci;
-						}
-					}
-				}
-				else if (ranNeuralOk && ans.ProdChosen[q] >= 0 && ans.ProdChosen[q] < static_cast<int32_t>(qList.Count))
-				{
+				if (ranNeuralOk && ans.ProdChosen[q] >= 0 && ans.ProdChosen[q] < static_cast<int32_t>(qList.Count))
 					chosenCand = ans.ProdChosen[q];
-				}
 
 				const V2CandEntry& picked = qList.Entries[static_cast<size_t>(chosenCand)];
 				prodDec.ChosenCandIdx[q] = static_cast<int8_t>(chosenCand);
 				prodDec.ChosenTypeIdx[q] = picked.EngineTypeIdx;
-
-				if (bpkActive && IsBackpackLearningEnabled())
-				{
-					const uint8_t pickedRole = (!picked.Type || picked.EngineTypeIdx < 0)
-						? static_cast<uint8_t>(V2BackpackProdRoleWaitSave)
-						: std::min<uint8_t>(14u, static_cast<uint8_t>(GetCachedRoleId(picked.Type)));
-					const uint16_t pickedBucket = (!picked.Type || picked.EngineTypeIdx < 0 || !picked.Type->ID[0])
-						? static_cast<uint16_t>(0xFFFFu)
-						: ComputeBackpackTypeHash512(picked.Type->ID);
-					RecordBackpackProdPick(houseIdx, bpkCtx, q, pickedRole, pickedBucket);
-				}
 
 				NoteHistoryPick(pHouse, q, picked.Type, picked.EngineTypeIdx, picked.EngineTypeIdx < 0, INVALID_NODE);
 			}

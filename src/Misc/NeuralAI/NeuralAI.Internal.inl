@@ -517,14 +517,14 @@ namespace
 	NeuralMapInfo MapInfo {};
 
 	// Per map class policy corrections (trainer: shared theta + delta per class). Outside training,
-	// the delta of this map's class is added once to the loaded backpack biases when the class is
-	// known. File: Resources\AI\ai_mapclass.dat = "PHOBOSMC", uint32 version 1, uint32 classes,
+	// the delta of this map's class is added to the model outputs when the class is known.
+	// File: Resources\AI\ai_mapclass.dat = "PHOBOSMC", uint32 version 1, uint32 classes,
 	// int16 delta[classes][128]. Classes: 0 small land, 1 large land, 2 naval (bases not linked by land).
 	constexpr int NumMapClasses = 3;
 	std::array<std::array<int16_t, 128>, NumMapClasses> MapClassDeltas {};
 	bool MapClassLoaded { false };
 	bool MapClassApplied { false };
-	std::array<int16_t, 128> MapClassOriginalBias {};
+	std::array<int16_t, 128> ActiveMapClassBias {};
 
 	int CurrentMapClass()
 	{
@@ -695,7 +695,7 @@ namespace
 		}
 	}
 
-	// Match score used to decide stalemates and to credit the backpack: kills, surviving units,
+	// Match score used to decide stalemates: kills, surviving units,
 	// the value of the structures (by cost, so cheap posts and towers weigh little) and the
 	// ground held (map blocks and ore fields, half final, half average over the match), so
 	// holding the map pays more than fortifying a single base.
@@ -1746,16 +1746,6 @@ namespace
 
 	// The focused expert leads all but one of every FocusExpertWindows windows of 900 frames.
 	constexpr int FocusExpertWindows = 4;
-
-	// Archetype choice at match start (Lifecycle): the faction memory counts by its mean result per
-	// match (win +12..+16, loss -6, stalemate +-3) times ArchetypeMemoryWeight, at most
-	// ArchetypeMemoryCap either way; an archetype with few matches is pulled toward the side's mean
-	// as if it had played ArchetypeMemoryPrior matches there. In training matches an archetype gets
-	// ArchetypeTryBonus / sqrt(1 + its matches for this side), so every one keeps being tried.
-	constexpr int ArchetypeMemoryPrior = 4;
-	constexpr int ArchetypeMemoryWeight = 40;
-	constexpr int ArchetypeMemoryCap = 600;
-	constexpr double ArchetypeTryBonus = 600.0;
 
 	const NeuralTrainingFocus& TrainingFocus()
 	{

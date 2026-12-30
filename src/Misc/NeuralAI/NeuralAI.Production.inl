@@ -598,8 +598,8 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		}
 	}
 
-	// Map class policy correction (outside training: the trainer sends combined policies).
-	if (!NeuralAI::HeadlessMode && MapClassLoaded && !MapClassApplied && NeuralAI::AllowBackpackInference)
+	// Map class policy correction (read-only trainer table).
+	if (!NeuralAI::HeadlessMode && MapClassLoaded && !MapClassApplied && NeuralAI::AllowAuxTables)
 	{
 		ComputeMapInfo();
 		const int mapClass = CurrentMapClass();
@@ -607,12 +607,11 @@ int NeuralAI::UpdateExpertAI(HouseClass* pHouse)
 		if (mapClass >= 0)
 		{
 			MapClassApplied = true;
-			MapClassOriginalBias = std::to_array(NeuralAI::Backpack.OutputBias);
 
 			for (int i = 0; i < 128; ++i)
 			{
-				NeuralAI::Backpack.OutputBias[i] = static_cast<int16_t>(
-					std::clamp(static_cast<int>(NeuralAI::Backpack.OutputBias[i]) + MapClassDeltas[mapClass][i], -1500, 1500));
+				ActiveMapClassBias[i] = static_cast<int16_t>(
+					std::clamp(static_cast<int>(MapClassDeltas[mapClass][i]), -1500, 1500));
 			}
 
 			Debug::Log("[NeuralAI] Map class %d policy correction applied.\n", mapClass);

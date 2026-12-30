@@ -41,35 +41,6 @@ struct AIBaseHeader
 	uint8_t ReservedHeader[360];
 };
 
-struct AIBackpackEntry
-{
-	uint32_t StateClusterHash;
-	int16_t ArchetypeScoreDelta[8];
-	int16_t ExpertScoreDelta[8];
-	int16_t BuildCategoryDelta[16];
-	uint32_t VisitCount;
-};
-
-struct AIBackpackFile
-{
-	static constexpr uint32_t MaxSupportedSides = 32;
-	static constexpr uint32_t EntryCapacity = MaxSupportedSides * 8 * 10; // 2560
-	static constexpr uint32_t LegacyEntryCapacity = 512;
-
-	char Magic[8]; // "PHOBOSBP"
-	uint32_t SchemaVersion;
-	uint64_t BaseSignature;
-	uint64_t BackpackHash;
-	uint32_t GamesPlayed;
-	uint32_t WinsCount;
-	int32_t EstimatedELO;
-	int8_t LoRA_A[256 * 16];
-	int8_t LoRA_B[16 * 128];
-	int16_t OutputBias[128];
-	uint32_t NumEntries;
-	AIBackpackEntry Entries[EntryCapacity];
-};
-
 struct AITrainerSharedTelemetry
 {
 	char Magic[8]; // "PHOBOSTM"
@@ -198,19 +169,6 @@ static_assert(offsetof(AITrajectoryStep, GateDraws) == 384);
 static_assert(offsetof(AITrajectoryStep, GateScoreFn) == 768);
 static_assert(sizeof(AITrajectorySharedBuffer) == 24 + 4096 * 1024);
 static_assert(sizeof(AIBaseHeader) == 984, "AIBaseHeader must remain exactly 984 bytes");
-static_assert(sizeof(AIBackpackEntry) == 72, "AIBackpackEntry must remain 72 bytes");
-static_assert(sizeof(AIBackpackFile) == 6444 + AIBackpackFile::EntryCapacity * sizeof(AIBackpackEntry),
-	"AIBackpackFile size mismatch");
-
-inline uint32_t NeuralBackpackEntryIndex(int sideIndex, int archetype, int expert) noexcept
-{
-	const uint32_t s = static_cast<uint32_t>(sideIndex < 0 ? 0 : (sideIndex >= static_cast<int>(AIBackpackFile::MaxSupportedSides)
-		? static_cast<int>(AIBackpackFile::MaxSupportedSides) - 1
-		: sideIndex));
-	const uint32_t a = static_cast<uint32_t>(archetype < 0 ? 0 : (archetype >= 8 ? 7 : archetype));
-	const uint32_t e = static_cast<uint32_t>(expert < 0 ? 0 : (expert >= 10 ? 9 : expert));
-	return s * 80u + a * 10u + e;
-}
 
 // Forward declarations for lifecycle event forwarding without including NeuralAIv2 headers in NeuralAI.cpp
 namespace NeuralAIv2
@@ -301,11 +259,7 @@ private:
 	static HANDLE TelemetryShmHandle;
 	static AITrainerSharedTelemetry* TelemetryView;
 
-	static AIBackpackFile Backpack;
-	static bool BackpackLoaded;
-	static AIBackpackFile OpponentBackpack;
-	static bool OpponentLoaded;
-	static bool AllowBackpackInference;
+	static bool AllowAuxTables;
 	static uint64_t CurrentRulesSignature;
 	static uint64_t CurrentBaseSignature;
 
@@ -322,11 +276,8 @@ private:
 
 	static uint64_t ComputeRulesSignature();
 	static void EnsureBaseModelLoaded(bool mayWrite);
-	static void LoadOrResetBackpack(bool onLoad);
+	static void LoadAuxiliaryTables(bool onLoad);
 	static void ResetMatchMemory(bool newMatch);
-	static void SaveBackpack();
-	static bool LoadBackpackFile(const char* pPath, AIBackpackFile& outBackpack, bool requireSignature);
-	static const AIBackpackFile& PolicyFor(const HouseClass* pHouse);
 	static void InitTelemetrySharedMemory();
 	static void UpdateTelemetrySnapshot(bool matchEnded, int winnerHouseIdx, bool stalemate);
 

@@ -1,5 +1,4 @@
 #include "V2Lifecycle.h"
-#include "V2Backpack.h"
 #include "V2Commander.h"
 #include "V2ForceSummary.h"
 #include "V2HumanRecorder.h"
@@ -2967,7 +2966,6 @@ namespace NeuralAIv2
 			if (IsHumanRecorderActive())
 				StopHumanRecorderWithWinner(winnerHouseIdx == 255u ? -1 : static_cast<int>(winnerHouseIdx));
 
-			FinalizeBackpackOnMatchEnd(finalFrame, winnerHouseIdx, State.HouseAssignedToV2.data(), houseScores.data());
 			EmitTerminalRolloutSteps(finalFrame);
 			FinalizeFatesAndOutcomes(finalFrame, endReason, winnerPolicySlot, winnerHouseIdx);
 			PublishTelemetryNow(true, endReason, winnerPolicySlot,
@@ -3079,7 +3077,6 @@ namespace NeuralAIv2
 	void Shutdown() noexcept
 	{
 		StopHumanRecorder(0u);
-		ResetBackpackState();
 		ShutdownCommander();
 		UnloadAllPolicySlotModels();
 		CloseAllIpc();
@@ -3134,7 +3131,6 @@ namespace NeuralAIv2
 		ResetObservationStateForMatch();
 		ResetAllTaskStates(State.MatchSerial);
 		ResetCommanderForMatch(State.MatchSerial);
-		ResetBackpackState();
 		UnloadAllPolicySlotModels();
 		SetPolicyBrainLoaded(0u, false);
 		SetPolicyBrainLoaded(1u, false);
@@ -3203,16 +3199,6 @@ namespace NeuralAIv2
 				Debug::Log("[NeuralAIv2] Policy slot %d PHV2BRN load: %s (refusal=%u:%s, fnv=%016llX).\n",
 					slot, loadedOk ? "OK" : "REFUSED", static_cast<unsigned>(refusal),
 					Phv2RefusalName(static_cast<Phv2Refusal>(refusal)), State.BrainSlots[slot].Fnv1a64);
-			}
-
-			if (State.BrainSlots[0].Loaded && IsPolicySlotModelLoaded(0))
-			{
-				LoadBackpackForMatch(
-					V2HeadlessMode,
-					State.BrainSlots[0].Fnv1a64,
-					State.BrainSlots[0].BrainGen,
-					State.RulesSignature,
-					State.MatchSerial);
 			}
 		}
 
@@ -3329,7 +3315,6 @@ namespace NeuralAIv2
 		ResetObservationStateForMatch();
 		ResetAllTaskStates(State.MatchSerial);
 		ResetCommanderForMatch(State.MatchSerial);
-		ResetBackpackState();
 
 		if (State.ConflictRefused || !readOk)
 		{
@@ -3387,16 +3372,6 @@ namespace NeuralAIv2
 					0ULL);
 				State.BrainRefusalCode[slot] = refusal;
 				SetPolicyBrainLoaded(static_cast<uint8_t>(slot), loadedOk);
-			}
-
-			if (State.BrainSlots[0].Loaded && IsPolicySlotModelLoaded(0))
-			{
-				LoadBackpackForMatch(
-					V2HeadlessMode,
-					State.BrainSlots[0].Fnv1a64,
-					State.BrainSlots[0].BrainGen,
-					State.RulesSignature,
-					State.MatchSerial);
 			}
 		}
 

@@ -11224,7 +11224,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 			const double capLevel = (GameModeOptionsClass::Instance.MultiEngineer && RulesClass::Instance)
 				? RulesClass::Instance->EngineerCaptureLevel
 				: 1.0;
-			const int engCaptureBias = NeuralAI::PolicyFor(pHouse).OutputBias[36];
+			constexpr int engCaptureBias = 0;
 			// The resource hoarder (Expert 6) takes visible enemy oil derricks too, as eagerly as
 			// neutral ones.
 			const bool resourceHoarder = pHoarderExt && pHoarderExt->NeuralAI_ActiveExpert == 6;
@@ -14117,8 +14117,8 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 	}
 
 	const int arch = pExt->NeuralAI_Archetype;
-	const int rushWaveBias = NeuralAI::PolicyFor(pHouse).OutputBias[37];
-	const int reserveBias = -rushWaveBias;
+	constexpr int rushWaveBias = 0;
+	constexpr int reserveBias = 0;
 	// Critical-Mass Team Scaling (Lanchester's Law):
 	// In RA2/YR, larger battalions are exponentially more devastating against
 	// fortified AI/human bases. Scale minimum battalion size up when the enemy
