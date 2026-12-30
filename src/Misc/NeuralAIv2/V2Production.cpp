@@ -2890,6 +2890,8 @@ namespace NeuralAIv2
 		int ownedParasiteOrSuicideVeh = 0;
 		int ownedMindControlVeh = 0;
 		int ownedAAOnlyUnits = 0;
+		int ownedAAOnlyGroundUnits = 0;
+		int ownedAAOnlyNavalUnits = 0;
 		int ownedMobileAAVehs = 0;
 		int ownedCombatVehs = 0;
 		int ownedBunkerableTanks = 0;
@@ -3048,7 +3050,14 @@ namespace NeuralAIv2
 				}
 
 				if (IsAAOnlyTechnoTypeV2(pUnit->Type))
+				{
 					ownedAAOnlyUnits++;
+
+					if (pUnit->Type->Naval)
+						ownedAAOnlyNavalUnits++;
+					else
+						ownedAAOnlyGroundUnits++;
+				}
 			}
 		}
 
@@ -5629,8 +5638,15 @@ namespace NeuralAIv2
 						if (IsMindControlOrChaosInfantryV2(pInf) && ownedMindControlInf >= std::max(3, ownedCombatInf / 5))
 							continue;
 
-						if (!enemyAirPresent && IsAAOnlyTechnoTypeV2(pInf) && ownedAAOnlyInf >= 2)
-							continue;
+						if (IsAAOnlyTechnoTypeV2(pInf))
+						{
+							const int maxInfAAOnly = enemyAirPresent
+								? std::clamp(3 + knownEnemyAirVal / 600, 4, 14)
+								: 2;
+
+							if (ownedAAOnlyInf >= maxInfAAOnly)
+								continue;
+						}
 
 						if (throttleStrandedGroundSpam && ownedCombatInf >= 18
 							&& !pInf->Engineer && !CanInfantryCrossWaterSelfV2(pInf))
@@ -6110,8 +6126,28 @@ namespace NeuralAIv2
 							}
 						}
 
-						if (!enemyAirPresent && IsAAOnlyTechnoTypeV2(pUnit) && ownedAAOnlyUnits >= 1)
-							continue;
+						if (IsAAOnlyTechnoTypeV2(pUnit))
+						{
+							if (!enemyAirPresent)
+							{
+								if (ownedAAOnlyUnits >= 1)
+									continue;
+							}
+							else if (isNaval)
+							{
+								const int maxNavalAAOnly = std::clamp(2 + knownEnemyAirVal / 1000, 3, 8);
+
+								if (ownedAAOnlyNavalUnits >= maxNavalAAOnly)
+									continue;
+							}
+							else
+							{
+								const int maxGroundAAOnly = std::clamp(3 + knownEnemyAirVal / 800, 4, 10);
+
+								if (ownedAAOnlyGroundUnits >= maxGroundAAOnly)
+									continue;
+							}
+						}
 
 						if (!isNaval && remnantNeedAntiSub && homeQuietForRemnant
 							&& knownHostileGroundUnits == 0 && knownHostileLandBuildings == 0
