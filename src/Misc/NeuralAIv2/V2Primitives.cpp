@@ -13144,12 +13144,12 @@ namespace NeuralAIv2
 
 						auto const& ns = graph.NodeStats[ni];
 
-						if (ns.OwnBuildingCost > 0 || ns.EnemyBuildingCost > 0 || ns.EnemyGroundArmyVal > 0)
+						if (ns.OwnBuildingCost > 0 || ns.EnemyBuildingCost > 0 || ns.EnemyGroundArmyVal >= 400)
 							continue;
 
 						const CellStruct nc = SafeNodeCell(graph, ni);
 
-						if (nc == CellStruct::Empty || HasHostileThreatNearCellV2(pHouse, nc, 14))
+						if (nc == CellStruct::Empty || HasHostileThreatNearCellV2(pHouse, nc, 12))
 							continue;
 
 						int minCyDist = INT32_MAX;
@@ -13163,8 +13163,9 @@ namespace NeuralAIv2
 						if (minCyDist < 14)
 							continue;
 
-						const int oreBonus = (ns.FogFairOreVal > 0 || (graph.NodeMeta[ni].AnchorFlags & AnchorOreField) != 0u) ? 500 : 0;
-						const int sc = oreBonus - ManhattanDist(here, nc) * 4;
+						const bool isOreNode = ns.FogFairOreVal > 0 || (graph.NodeMeta[ni].AnchorFlags & AnchorOreField) != 0u;
+						const int oreBonus = isOreNode ? (400 + std::min(1200, static_cast<int>(ns.FogFairOreVal) / 6)) : 0;
+						const int sc = oreBonus - ManhattanDist(here, nc) * 2;
 
 						if (sc > bestScore)
 						{

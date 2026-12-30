@@ -1734,10 +1734,12 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 			continue;
 		}
 
-		const bool isHubAnchor = pOwnBld->Type->ConstructionYard
+		const bool isStandardHubAnchor = pOwnBld->Type->ConstructionYard
 			|| (pOwnBld->Type->BaseNormal && !pOwnBld->Type->Refinery
 				&& pOwnBld->Type->PowerBonus <= pOwnBld->Type->PowerDrain);
-		if (!isHubAnchor && !BuildingTypeExt::IsAIBaseNormal(pOwnBld->Type))
+		const bool isCapturedBuildHub = !isStandardHubAnchor && BuildingTypeExt::IsAIBaseNormal(pOwnBld->Type);
+
+		if (!isStandardHubAnchor && !isCapturedBuildHub)
 			continue;
 
 		const CellStruct bc = pOwnBld->GetMapCoords();
@@ -1745,8 +1747,33 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 		const bool isOtherIsland = (bz >= 0 && homeSpawnZone >= 0 && bz != homeSpawnZone);
 		const bool isRemoteHubOnSameLand = (homeSpawnRef != CellStruct::Empty
 			&& std::max(std::abs(bc.X - homeSpawnRef.X), std::abs(bc.Y - homeSpawnRef.Y)) > 16);
-		if (isOtherIsland || (isRemoteHubOnSameLand && isHubAnchor))
+
+		if (isOtherIsland || isRemoteHubOnSameLand)
 		{
+			bool capturedHubHasOre = false;
+
+			if (isCapturedBuildHub && !isOtherIsland)
+			{
+				for (int ody = -24; ody <= 24 && !capturedHubHasOre; ody += 3)
+				{
+					for (int odx = -24; odx <= 24; odx += 3)
+					{
+						const CellStruct oc { static_cast<short>(bc.X + odx), static_cast<short>(bc.Y + ody) };
+
+						if (!MapClass::Instance.CoordinatesLegal(oc))
+							continue;
+
+						auto const pOCell = MapClass::Instance.TryGetCellAt(oc);
+
+						if (pOCell && pOCell->GetContainedTiberiumValue() > 0
+							&& MapClass::Instance.GetMovementZoneType(oc, MovementZone::Normal, false) == bz)
+						{
+							capturedHubHasOre = true;
+							break;
+						}
+					}
+				}
+			}
 			int localHubBlds = 0;
 			int localRefs = 0;
 			int localDefs = 0;
@@ -1865,18 +1892,38 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 				ringBonus = 1000 + std::min(2000, ringValue / 10);
 			}
 
+			if (isCapturedBuildHub && !isOtherIsland)
+			{
+				const bool isCheapCrawlPlant = pBuildingType->BaseNormal
+					&& pBuildingType->PowerBonus > pBuildingType->PowerDrain
+					&& !pBuildingType->IsBaseDefense && !pBuildingType->Explodes
+					&& pBuildingType->DeathWeapon == nullptr && pHouse->PowerOutput >= 150;
+				const bool usefulCapturedHubBld = (isRefineryOrSlaveMiner && capturedHubHasOre)
+					|| pBuildingType->IsBaseDefense
+					|| (isCheapCrawlPlant && (capturedHubHasOre || enemyInHubZone))
+					|| (placingWarFactory && pHouse->NumWarFactories >= 1 && (enemyInHubZone || capturedHubHasOre))
+					|| (placingBarracks && pHouse->NumBarracks >= 1 && (enemyInHubZone || capturedHubHasOre));
+
+				if (!usefulCapturedHubBld)
+					continue;
+			}
+
 			if (localHubBlds < 18 || missingThisCoreBld || disperseFactoryHere || ringBonus > 0)
 			{
+				const int capturedOreBonus = (isCapturedBuildHub && !isOtherIsland && capturedHubHasOre) ? 260 : 0;
 				int hubScore = (18 - std::min(18, localHubBlds)) * 10 + (pOwnBld->Type->ConstructionYard ? 50 : 0)
-					+ (enemyInHubZone ? 250 : 0) + (missingThisCoreBld ? 500 : 0) + ringBonus
+					+ (enemyInHubZone ? 250 : 0) + (missingThisCoreBld ? 500 : 0) + ringBonus + capturedOreBonus
 					+ (disperseFactoryHere ? 300 + (homeSameKindFactories - localSameKindFactories) * 100 : 0);
 				if (hubScore > bestHubPriorityScore)
 				{
 					bestHubPriorityScore = hubScore;
 					anchoredAtMissingFactoryHub = missingThisCoreBld && (placingWarFactory || placingBarracks);
 					anchoredAtMissingRefineryHub = missingThisCoreBld && refineryHubAllowed
-						&& (pOwnBld->Type->ConstructionYard || localYards > 0);
-					refineryHubCell = pOwnBld->Type->ConstructionYard ? bc : localYardCell;
+						&& (pOwnBld->Type->ConstructionYard || localYards > 0
+							|| (isCapturedBuildHub && capturedHubHasOre));
+					refineryHubCell = (pOwnBld->Type->ConstructionYard || (isCapturedBuildHub && capturedHubHasOre))
+						? bc
+						: localYardCell;
 					center = bc;
 					targetExpansionZone = bz;
 				}
