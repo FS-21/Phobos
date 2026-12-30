@@ -10874,7 +10874,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// to pick up the nearest visible reachable Crate within 14 cells!
 		if ((!useV2 || (NeuralAIv2::MayApplyLocalCombatReflex(pHouse, pInf) && !IsInLandTaxi(pHouse, pInf->UniqueID)))
 			&& (isIdle || (!IsFootActivelyAttackingOrMovingToEnemy(pInf) && (IsAITickWindow(45, 15))))
-			&& !pInf->Type->Engineer)
+			&& !pInf->Type->Engineer && !HasActiveUrbanGarrisonApproach(pHouse, pInf))
 		{
 			if (CellClass* pNearCrate = findNearestReachableCrateForFoot(pInf, 14))
 			{
@@ -13971,8 +13971,9 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		if (!IsPlanMember(pHouse, pInf->UniqueID))
 			ClearStaleEnterOrUnreachableCrossIslandMission(pInf, canInfCrossWater);
 
-		// On its way aboard a transport, or linked to one.
-		if (pInf->CurrentMission == Mission::Enter || pInf->QueuedMission == Mission::Enter || pInf->HasAnyLink())
+		// On its way aboard a transport, into an urban garrison, or linked to a transport.
+		if (pInf->CurrentMission == Mission::Enter || pInf->QueuedMission == Mission::Enter
+			|| pInf->HasAnyLink() || HasActiveUrbanGarrisonApproach(pHouse, pInf))
 		{
 			++notIdleInfLinked;
 			continue;

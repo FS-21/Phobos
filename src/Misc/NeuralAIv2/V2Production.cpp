@@ -2476,6 +2476,7 @@ namespace NeuralAIv2
 		// supporting forward offensive-outpost Shipyards, amphibious land-capable ships (e.g. ADVDEST),
 		// destroyable low-bridge breakouts (SeaLaneSpan), and exact per-unit INI weapon range checks.
 		std::vector<int> enemyNavalWaterZones;
+		std::vector<int> enemyRealShipWaterZones;
 		std::vector<std::pair<CellStruct, int>> knownEnemyNavalCells;
 		std::vector<std::pair<int, int>> minEnemyBldDistByWaterZone;
 		int knownHostileBuildings = 0;
@@ -2689,6 +2690,7 @@ namespace NeuralAIv2
 
 				const int wz = GetWaterZoneNearCellV2(ec, 2);
 				AddUniqueZoneV2(enemyNavalWaterZones, wz);
+				AddUniqueZoneV2(enemyRealShipWaterZones, wz);
 
 				if (wz > 1 && knownEnemyNavalCells.size() < 32)
 					knownEnemyNavalCells.emplace_back(ec, wz);
@@ -2768,22 +2770,35 @@ namespace NeuralAIv2
 		// Propagate naval reachability across destroyable low bridges (a fleet can blow a low bridge to pass through)
 		NeuralAIv1Muscles::ExpandDestroyableLowBridgeZonesForV2(pHouse, enemyNavalWaterZones, minEnemyBldDistByWaterZone);
 		NeuralAIv1Muscles::ExpandDestroyableLowBridgeZonesForV2(pHouse, enemyNavalWaterZones, minEnemyRealBldDistByWaterZone);
+		std::vector<std::pair<int, int>> emptyRealShipBridgeDist;
+		NeuralAIv1Muscles::ExpandDestroyableLowBridgeZonesForV2(pHouse, enemyRealShipWaterZones, emptyRealShipBridgeDist);
 
-		// Compute longest real ground-bombardment range among naval units our house can build (or owns)
+		// Compute longest real ground-bombardment range among naval units our house can build (or owns),
+		// and whether this house has any Shipyard-built naval transport (generic INI-driven check).
 		int maxHouseShipLandRange = 0;
+		bool hasBuildableShipyardTransport = false;
 
 		for (auto const pUT : UnitTypeClass::Array)
 		{
-			if (!pUT || !pUT->Naval || IsTransportUnitV2(pUT) || pUT->DeploysInto)
+			if (!pUT || !pUT->Naval || pUT->DeploysInto)
 				continue;
 
-			if ((ownHouseBit != 0u && pUT->InOwners(ownHouseBit)) || NeuralAIv1Muscles::CanBuildUnderHumanRules(pHouse, pUT))
-			{
-				const int r = GetLandBombardRangeCellsV2(pUT);
+			const bool houseHasType = (ownHouseBit != 0u && pUT->InOwners(ownHouseBit))
+				|| NeuralAIv1Muscles::CanBuildUnderHumanRules(pHouse, pUT);
 
-				if (r > maxHouseShipLandRange)
-					maxHouseShipLandRange = r;
+			if (!houseHasType)
+				continue;
+
+			if (IsTransportUnitV2(pUT))
+			{
+				hasBuildableShipyardTransport = true;
+				continue;
 			}
+
+			const int r = GetLandBombardRangeCellsV2(pUT);
+
+			if (r > maxHouseShipLandRange)
+				maxHouseShipLandRange = r;
 		}
 
 		if (maxHouseShipLandRange == 0)
@@ -2791,6 +2806,7 @@ namespace NeuralAIv2
 
 		std::vector<int> ownShipyardWaterZones;
 		bool anyShipyardReachesEnemyNavy = false;
+		bool anyShipyardReachesEnemyShips = false;
 		bool anyShipyardReachesEnemyShore = false;
 		bool anyShipyardUseful = false;
 		int bestShipyardMinEnemyBldDist = INT32_MAX;
@@ -2812,13 +2828,21 @@ namespace NeuralAIv2
 			const int sz = GetWaterZoneNearCellV2(pOwnB->GetMapCoords(), 3);
 			AddUniqueZoneV2(ownShipyardWaterZones, sz);
 			const bool yardOnUsefulWater = NeuralAIv1Muscles::IsUsefulWaterCellForV2(pOwnB->GetMapCoords());
-			const bool hitsNavy = IsZoneInListV2(enemyNavalWaterZones, sz)
+			const bool hitsRealShips = IsZoneInListV2(enemyRealShipWaterZones, sz)
+				|| (enemyRealShipWaterZones.empty()
+					&& (enemyKnownShipsVal > 0 || crossingSurfaceDanger >= 200)
+					&& yardOnUsefulWater);
+			const bool hitsNavy = hitsRealShips
+				|| IsZoneInListV2(enemyNavalWaterZones, sz)
 				|| (enemyNavalWaterZones.empty()
 					&& (knownEnemyNavalVal > 0 || crossingSurfaceDanger >= 200)
 					&& yardOnUsefulWater);
 			const int minDist = lookupMinDistForWaterZone(sz);
 			const bool hitsShore = minDist <= maxHouseShipLandRange + 1;
 			const bool unscoutedUseful = (knownHostileBuildings == 0) && yardOnUsefulWater;
+
+			if (hitsRealShips)
+				anyShipyardReachesEnemyShips = true;
 
 			if (hitsNavy)
 				anyShipyardReachesEnemyNavy = true;
@@ -3434,16 +3458,21 @@ namespace NeuralAIv2
 		ferryCtx.MaxHarvs = std::clamp(effectiveRefineries * 2, 2, 32);
 		ferryCtx.MapNeedsWaterTransport = mapNeedsWaterTransport;
 		ferryCtx.HasActiveWaterCrossingNeed = hasActiveWaterCrossingNeed;
-		const bool seaBlockadedOrContested = (knownEnemyNavalVal > ownNavalPower)
+		const bool seaBlockadedOrContested = (enemyKnownShipsVal > ownNavalPower)
 			|| (crossingSurfaceDanger >= 200 && ownedNavalCombatShips < 8);
-		ferryCtx.NeedFirstShipyard = pHouse->NumShipyards == 0 && (mapNeedsWaterTransport || hasActiveWaterCrossingNeed);
+		ferryCtx.NeedFirstShipyard = pHouse->NumShipyards == 0
+			&& ((!anyGroundReachFront && mapNeedsWaterTransport)
+				|| (hasActiveWaterCrossingNeed && hasBuildableShipyardTransport));
 		ferryCtx.ProtectBeachheadShipyard = ferryCtx.NeedFirstShipyard
-			|| ((mapNeedsWaterTransport || hasActiveWaterCrossingNeed || seaBlockadedOrContested)
+			|| (((!anyGroundReachFront && (mapNeedsWaterTransport || hasActiveWaterCrossingNeed)) || seaBlockadedOrContested)
+				&& anyShipyardUseful
 				&& pHouse->NumShipyards < 4 && effectiveRefineries >= 3 && money >= 2500);
 		ferryCtx.CounterFleetPriority = seaBlockadedOrContested;
 
-		const bool contestWaterOrBeachhead = mapNeedsWaterTransport || hasActiveWaterCrossingNeed
-			|| knownEnemyNavalVal > 0 || seaBlockadedOrContested;
+		const bool contestWaterOrBeachhead = (!anyGroundReachFront && mapNeedsWaterTransport)
+			|| hasActiveWaterCrossingNeed
+			|| enemyKnownShipsVal > 0
+			|| seaBlockadedOrContested;
 		const bool strandedWithoutCrossing = graphNodes > 1u
 			&& !anyGroundReachFront
 			&& (mapNeedsWaterTransport || hasActiveWaterCrossingNeed)
@@ -4341,16 +4370,32 @@ namespace NeuralAIv2
 					: rawWantedBankBarracks;
 				const bool needBankBarracks = wantedBankBarracks > 0 && pHouse->NumBarracks < wantedBankBarracks
 					&& pHouse->NumConYards > 0;
+				const int activeNavalUnitsNow = ownedNavalCombatShips + ownedWaterSurfaceTrans
+					+ (inProg[3] >= 0 ? 1 : 0);
+				const int demandYardCap = (enemyKnownShipsVal >= 2000
+						|| (!anyGroundReachFront && anyShipyardUseful && activeNavalUnitsNow >= 2))
+					? std::clamp(1 + activeNavalUnitsNow / 3
+						+ (enemyKnownShipsVal >= 3000 ? 2 : (enemyKnownShipsVal > 0 ? 1 : 0)), 2, 10)
+					: ((anyShipyardUseful && (activeNavalUnitsNow >= 4 || enemyKnownShipsVal > 0))
+						? std::clamp(1 + activeNavalUnitsNow / 4, 1, 3)
+						: 1);
 				const bool activeNavalContest = contestWaterOrBeachhead
-					&& (seaBlockadedOrContested || mapNeedsWaterTransport || hasActiveWaterCrossingNeed);
+					&& (anyShipyardUseful || pHouse->NumShipyards == 0)
+					&& (seaBlockadedOrContested || (!anyGroundReachFront && mapNeedsWaterTransport)
+						|| hasActiveWaterCrossingNeed);
 				int rawWantedBankYards = activeNavalContest
 					? ((money >= 30000) ? 6 : ((money >= 12000) ? 4 : ((money >= 6000) ? 2 : 0)))
 					: 0;
 
-				if (seaBlockadedOrContested && mapNeedsWaterTransport && money >= 6000 && rawWantedBankYards < 3)
+				if (seaBlockadedOrContested && !anyGroundReachFront && mapNeedsWaterTransport
+					&& money >= 6000 && rawWantedBankYards < 3)
+				{
 					rawWantedBankYards = 3;
+				}
 
-				const int wantedBankYards = bankScaleAllowed ? std::min(facCatCaps[2], rawWantedBankYards) : 0;
+				const int wantedBankYards = bankScaleAllowed
+					? std::min({ facCatCaps[2], rawWantedBankYards, demandYardCap })
+					: 0;
 				const bool needBankShipyard = wantedBankYards > 0 && pHouse->NumShipyards < wantedBankYards
 					&& hasBuildableWater && pHouse->NumConYards > 0;
 				const bool factoryBankBottleneck = bankScaleAllowed
@@ -4358,8 +4403,9 @@ namespace NeuralAIv2
 					&& (money >= 12000 || (money >= 5000 && (effectiveRefineries >= 4 || storageBurnPressure)));
 				const bool needBlockadeBeachheadYards = bankScaleAllowed
 					&& seaBlockadedOrContested
+					&& !anyGroundReachFront
 					&& mapNeedsWaterTransport
-					&& pHouse->NumShipyards < std::min(3, facCatCaps[2])
+					&& pHouse->NumShipyards < std::min({ 3, facCatCaps[2], demandYardCap })
 					&& hasBuildableWater
 					&& pHouse->NumConYards > 0
 					&& money >= 5000;
@@ -4464,7 +4510,8 @@ namespace NeuralAIv2
 					const bool isMissingCrossingPrereq = IsIdxInIntListV2(&crossingMissingPrereqBlds, pBld->ArrayIndex);
 					const bool isFirstNeededShipyard = cat == 2
 						&& pHouse->NumShipyards == 0
-						&& (mapNeedsWaterTransport || hasActiveWaterCrossingNeed);
+						&& ((!anyGroundReachFront && mapNeedsWaterTransport)
+							|| (hasActiveWaterCrossingNeed && hasBuildableShipyardTransport));
 					const bool isCrossingUnlockBld = isMissingCrossingPrereq || isFirstNeededShipyard;
 
 					bool plannedInUncoveredBasin = false;
@@ -4484,16 +4531,24 @@ namespace NeuralAIv2
 							const int pz = GetWaterZoneNearCellV2(plannedNavalCell, 3);
 							plannedInUncoveredBasin = !uncoveredEnemyNavalWaterZones.empty()
 								&& IsZoneInListV2(uncoveredEnemyNavalWaterZones, pz);
-							const bool plannedCombatUseful = IsZoneInListV2(enemyNavalWaterZones, pz)
+							const bool plannedReachesEnemyShips = IsZoneInListV2(enemyRealShipWaterZones, pz);
+							const bool plannedCombatUseful = plannedReachesEnemyShips
+								|| (IsZoneInListV2(enemyNavalWaterZones, pz) && pHouse->NumShipyards == 0)
 								|| (lookupMinDistForWaterZone(pz) <= maxHouseShipLandRange + 1)
-								|| (knownHostileBuildings == 0 && NeuralAIv1Muscles::IsUsefulWaterCellForV2(plannedNavalCell));
+								|| (knownHostileBuildings == 0 && !anyGroundReachFront
+									&& NeuralAIv1Muscles::IsUsefulWaterCellForV2(plannedNavalCell));
 
-							if (!plannedCombatUseful && !isCrossingUnlockBld)
+							if (!plannedCombatUseful && !isCrossingUnlockBld && !plannedInUncoveredBasin)
 							{
-								const bool usefulBeachheadSea = contestWaterOrBeachhead
+								// A water body reaching neither enemy ships nor enemy buildings within weapon
+								// range never warrants extra Shipyards (and 0 on ground-reachable maps without
+								// an active water crossing needing a Shipyard-built transport).
+								const bool allowSingleIslandYard = pHouse->NumShipyards == 0
+									&& !anyGroundReachFront
+									&& mapNeedsWaterTransport
 									&& NeuralAIv1Muscles::IsUsefulWaterCellForV2(plannedNavalCell);
 
-								if (!usefulBeachheadSea && (!mapNeedsWaterTransport || pHouse->NumShipyards >= 1))
+								if (!allowSingleIslandYard)
 									continue;
 							}
 						}
@@ -4562,6 +4617,8 @@ namespace NeuralAIv2
 								if (diffIdx == 0 && (money >= 6000 || seaBlockadedOrContested))
 									effCatCap = std::max(effCatCap, std::min(10, ecoIslandYards));
 							}
+
+							effCatCap = std::min(effCatCap, demandYardCap);
 
 							if (plannedInUncoveredBasin)
 								effCatCap = std::max(effCatCap, std::min(6, pHouse->NumShipyards + 1));
@@ -4870,10 +4927,15 @@ namespace NeuralAIv2
 							: std::min(facCatCaps[2], ecoIslandYards);
 						int maxYards = contestWaterOrBeachhead ? islandYardCap : maxNonIslandYards;
 
-						// Never scale to 10 shipyards inside an enclosed canal/basin that connects to neither
-						// the enemy fleet nor a water-crossing island route (allow expansion only in a new basin).
-						if (!anyShipyardReachesEnemyNavy && !mapNeedsWaterTransport && !plannedInUncoveredBasin)
+						// Never scale to multiple Shipyards when existing Shipyards are idle / unused, or
+						// inside an enclosed river/canal that reaches neither enemy ships nor an island route.
+						if (!anyShipyardReachesEnemyShips && anyGroundReachFront && !plannedInUncoveredBasin)
+							maxYards = std::min(maxYards, demandYardCap);
+						else if (!anyShipyardReachesEnemyNavy && !mapNeedsWaterTransport && !plannedInUncoveredBasin)
 							maxYards = std::min(maxYards, 2);
+
+						if (!plannedInUncoveredBasin)
+							maxYards = std::min(maxYards, demandYardCap);
 
 						if (plannedInUncoveredBasin)
 							maxYards = std::max(maxYards, std::min(6, pHouse->NumShipyards + 1));
