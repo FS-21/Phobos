@@ -1014,6 +1014,97 @@ namespace NeuralAIv2
 			}
 		}
 
+		bool IsDirectAntiShipWarshipV2(const UnitTypeClass* pUnit) noexcept
+		{
+			if (!pUnit || !pUnit->Naval || IsTransportUnitV2(pUnit) || pUnit->DeploysInto)
+				return false;
+
+			const NavalTargetingType nt = pUnit->NavalTargeting;
+
+			if (nt == NavalTargetingType::Naval_None || nt == NavalTargetingType::Underwater_Only)
+				return false;
+
+			for (int slot = 0; slot < 2; ++slot)
+			{
+				if ((nt == NavalTargetingType::Underwater_Secondary
+						|| nt == NavalTargetingType::Organic_Secondary
+						|| nt == NavalTargetingType::Naval_Primary)
+					&& slot == 1)
+				{
+					continue;
+				}
+
+				const WeaponTypeClass* const pW = pUnit->GetWeapon(slot, false).WeaponType;
+
+				if (!pW || pW->Spawner || pW->Damage <= 1)
+					continue;
+
+				if (pW->Projectile && pW->Projectile->AA && !pW->Projectile->AG)
+					continue;
+
+				return true;
+			}
+
+			return false;
+		}
+
+		bool IsSurfaceNavalSiegeShipV2(const UnitTypeClass* pUnit) noexcept
+		{
+			if (!pUnit || !pUnit->Naval || pUnit->Underwater || pUnit->Insignificant
+				|| pUnit->Immune || IsTransportUnitV2(pUnit) || pUnit->DeploysInto)
+			{
+				return false;
+			}
+
+			const WeaponTypeClass* const pPrimary = pUnit->GetWeapon(0, false).WeaponType;
+
+			if (pUnit->Spawns != nullptr && pPrimary && pPrimary->Spawner)
+				return true;
+
+			if (pUnit->LandTargeting == LandTargetingType::Land_Not_OK)
+				return false;
+
+			for (int slot = 0; slot < 2; ++slot)
+			{
+				if (pUnit->LandTargeting == LandTargetingType::Land_Secondary && slot == 0)
+					continue;
+
+				const WeaponTypeClass* const pW = pUnit->GetWeapon(slot, false).WeaponType;
+
+				if (!pW || pW->Damage <= 1)
+					continue;
+
+				if (pW->Projectile && pW->Projectile->AA && !pW->Projectile->AG)
+					continue;
+
+				if (pW->Range >= 10 * Unsorted::LeptonsPerCell)
+					return true;
+			}
+
+			return false;
+		}
+
+		bool CanAircraftAttackSurfaceV2(const AircraftTypeClass* pAir) noexcept
+		{
+			if (!pAir || IsCarryallAircraftV2(pAir) || IsAirTransportV2(pAir))
+				return false;
+
+			for (int slot = 0; slot < 2; ++slot)
+			{
+				const WeaponTypeClass* const pW = pAir->GetWeapon(slot, false).WeaponType;
+
+				if (!pW || (pW->Damage <= 0 && !pW->Spawner))
+					continue;
+
+				if (pW->Projectile && pW->Projectile->AA && !pW->Projectile->AG)
+					continue;
+
+				return true;
+			}
+
+			return false;
+		}
+
 		bool IsAmphibiousAntiSubV2(const TechnoTypeClass* pType) noexcept
 		{
 			if (!pType || !CanUnitHitUnderwaterV2(pType))
@@ -2364,6 +2455,8 @@ namespace NeuralAIv2
 		int knownHostileLandProdOrDefBlds = 0;
 		int knownHostileUnderwaterUnits = 0;
 		int knownHostileNavalUnits = 0;
+		int knownEnemySurfaceSiegeShips = 0;
+		int knownEnemySurfaceSiegeVal = 0;
 		int knownHostileAirUnits = 0;
 		int liveSeenEnemyAirVal = 0;
 		int knownHostileGroundUnits = 0;
@@ -2526,6 +2619,13 @@ namespace NeuralAIv2
 			if (pEU->Type->Naval)
 			{
 				++knownHostileNavalUnits;
+
+				if (IsSurfaceNavalSiegeShipV2(pEU->Type))
+				{
+					++knownEnemySurfaceSiegeShips;
+					knownEnemySurfaceSiegeVal += std::max(1000, pEU->Type->Cost);
+				}
+
 				const int wz = GetWaterZoneNearCellV2(ec, 2);
 				AddUniqueZoneV2(enemyNavalWaterZones, wz);
 
@@ -2670,6 +2770,14 @@ namespace NeuralAIv2
 			if (hitsNavy || hitsShore || unscoutedUseful)
 				anyShipyardUseful = true;
 		}
+
+		const bool enemyNavalOutnumbers = knownEnemyNavalVal > ownNavalPower * 2
+			&& knownHostileNavalUnits >= 1 && knownEnemyNavalVal >= 1500;
+		const bool enemySurfaceSiegeThreat = knownEnemySurfaceSiegeShips >= 2
+			|| knownEnemySurfaceSiegeVal >= 3000;
+		const bool noUsefulShipyardVsSiegeFleet = enemySurfaceSiegeThreat
+			&& enemyNavalOutnumbers
+			&& (pHouse->NumShipyards == 0 || !anyShipyardReachesEnemyNavy);
 
 		std::vector<std::pair<int, int>> emptyBridgeDist;
 		NeuralAIv1Muscles::ExpandDestroyableLowBridgeZonesForV2(pHouse, ownShipyardWaterZones, emptyBridgeDist);
@@ -4565,11 +4673,20 @@ namespace NeuralAIv2
 							continue;
 
 						const int diffIdx = static_cast<int>(pHouse->GetAIDifficultyIndex());
-						const int airDocksFloor = diffIdx >= 2 ? 2 : 4;
-						const int wantedFreeDocks = diffIdx >= 2 ? 1 : 2;
 						const int maxAirDocks = remnantFocusEcoAndProd
 							? 12
 							: (diffIdx >= 2 ? 16 : (diffIdx == 1 ? 24 : 32));
+						int airDocksFloor = diffIdx >= 2 ? 2 : 4;
+						int wantedFreeDocks = diffIdx >= 2 ? 1 : 2;
+
+						if (noUsefulShipyardVsSiegeFleet && idleDockedAircraft < 6)
+						{
+							airDocksFloor = std::min(maxAirDocks, std::clamp(4 + knownEnemySurfaceSiegeShips, 6, 12));
+
+							if (ownedDockingAircraft < 12)
+								wantedFreeDocks = std::max(wantedFreeDocks, 2);
+						}
+
 						const int freeAirDocks = pHouse->AirportDocks - ownedDockingAircraft;
 						const bool needsMoreDocks = (pHouse->AirportDocks < airDocksFloor)
 							|| (pHouse->AirportDocks < maxAirDocks && freeAirDocks < wantedFreeDocks && idleDockedAircraft < 6);
@@ -5127,13 +5244,28 @@ namespace NeuralAIv2
 				else if (!allLegal.empty())
 				{
 					const int desiredStaticAADefs = std::clamp(2 + knownEnemyAirVal / 1000, 3, 10);
+					const int desiredCounterSiegeDocks = std::clamp(4 + knownEnemySurfaceSiegeShips, 6, 12);
+					const bool needCounterSiegeAirpad = noUsefulShipyardVsSiegeFleet
+						&& hasActiveIncome && !outPool.InBlackout
+						&& pHouse->NumWarFactories >= 1
+						&& effectiveRefineries >= 1
+						&& !prioritizeNativeTechUnlockQ0
+						&& !prioritizeFirstShipyardQ0
+						&& !prioritizeBeachheadShipyardQ0
+						&& pHouse->AirportDocks < desiredCounterSiegeDocks
+						&& idleDockedAircraft < 4;
+					const int aaDefTargetNow = (needCounterSiegeAirpad && pHouse->NumAirpads == 0)
+						? std::min(desiredStaticAADefs, 4)
+						: desiredStaticAADefs;
+					bool didNarrowToAADefs = false;
+					bool didNarrowToCounterSiegeAirpad = false;
 
 					if (severeAirDeficit && hasActiveIncome && !outPool.InBlackout
 						&& pHouse->NumWarFactories >= 1
 						&& !prioritizeNativeTechUnlockQ0
 						&& !prioritizeFirstShipyardQ0
 						&& !prioritizeBeachheadShipyardQ0
-						&& ownedAntiAirCapableDefs < desiredStaticAADefs)
+						&& ownedAntiAirCapableDefs < aaDefTargetNow)
 					{
 						bool hasAffordableAADef = false;
 
@@ -5158,6 +5290,35 @@ namespace NeuralAIv2
 								auto const* const pCandBld = static_cast<const BuildingTypeClass*>(e.Type);
 								return !e.IsInProgress && (!pCandBld || !IsBaseDefenseStructV2(pCandBld) || !CanDefenseShootAirV2(pCandBld));
 							});
+							didNarrowToAADefs = true;
+						}
+					}
+
+					if (!didNarrowToAADefs && needCounterSiegeAirpad)
+					{
+						bool hasAffordableAirpad = false;
+
+						for (auto const& e : allLegal)
+						{
+							auto const* const pCandBld = static_cast<const BuildingTypeClass*>(e.Type);
+							const bool powerFits = !pCandBld || pCandBld->PowerDrain <= 0
+								|| (nominalPowerOutput - pHouse->PowerDrain >= pCandBld->PowerDrain + 50);
+
+							if (pCandBld && IsAirpadStructV2(pCandBld) && e.Cost <= money && powerFits)
+							{
+								hasAffordableAirpad = true;
+								break;
+							}
+						}
+
+						if (hasAffordableAirpad)
+						{
+							std::erase_if(allLegal, [](const V2CandEntry& e)
+							{
+								auto const* const pCandBld = static_cast<const BuildingTypeClass*>(e.Type);
+								return !e.IsInProgress && (!pCandBld || !IsAirpadStructV2(pCandBld));
+							});
+							didNarrowToCounterSiegeAirpad = true;
 						}
 					}
 
@@ -5178,8 +5339,9 @@ namespace NeuralAIv2
 					const bool openingNoWait = !outPool.InBlackout && minAllCost <= money
 						&& (pHouse->NumBarracks == 0 || pHouse->NumWarFactories == 0)
 						&& money >= std::max(1000, minAllCost);
-					const bool airEmergencyNoWait = severeAirDeficit && hasActiveIncome && !outPool.InBlackout
-						&& minAllCost <= money && ownedAntiAirCapableDefs < 8;
+					const bool airEmergencyNoWait = (severeAirDeficit && hasActiveIncome && !outPool.InBlackout
+							&& minAllCost <= money && ownedAntiAirCapableDefs < 8)
+						|| (didNarrowToCounterSiegeAirpad && minAllCost <= money);
 					const bool firstShipyardNoWait = (prioritizeFirstShipyardQ0 || prioritizeBeachheadShipyardQ0)
 						&& minLegalShipyardCost < INT32_MAX && money >= minLegalShipyardCost;
 					const bool floatingCashNoWait = hasCashOrIncome && !outPool.InBlackout
@@ -6671,6 +6833,40 @@ namespace NeuralAIv2
 
 					const int desiredNavalAABoats = std::clamp(knownEnemyAirVal / 900, 2, 8);
 
+					// Surface counter-fleet filter: when an enemy fleet outnumbers ours > 2:1, prioritize
+					// direct anti-ship hunter warships in Q3 over slow shore-bombardment spawners until sea control recovers.
+					if (enemyNavalOutnumbers && !enemyNavyMostlyUnderwater
+						&& !(remnantNeedAntiSub && homeQuietForRemnant)
+						&& !shipLegal.empty())
+					{
+						bool hasDirectAntiShipInQ3 = false;
+
+						for (auto const& e : shipLegal)
+						{
+							auto const* const pShipType = static_cast<const UnitTypeClass*>(e.Type);
+
+							if (pShipType && IsDirectAntiShipWarshipV2(pShipType))
+							{
+								hasDirectAntiShipInQ3 = true;
+								break;
+							}
+						}
+
+						if (hasDirectAntiShipInQ3)
+						{
+							std::erase_if(shipLegal, [enemyAirPresent, ownedNavalAABoats, desiredNavalAABoats](const V2CandEntry& e)
+							{
+								if (e.IsInProgress)
+									return false;
+
+								auto const* const pShipType = static_cast<const UnitTypeClass*>(e.Type);
+								return pShipType && !IsTransportUnitV2(pShipType) && !pShipType->DeploysInto
+									&& !IsDirectAntiShipWarshipV2(pShipType)
+									&& !(enemyAirPresent && CanUnitShootAirV2(pShipType) && ownedNavalAABoats < desiredNavalAABoats);
+							});
+						}
+					}
+
 					if (severeAirDeficit && !(remnantNeedAntiSub && homeQuietForRemnant)
 						&& ownedNavalAABoats < desiredNavalAABoats
 						&& !shipLegal.empty())
@@ -6905,6 +7101,34 @@ namespace NeuralAIv2
 				}
 				else if (!legal.empty())
 				{
+					bool hasSurfaceAttackAirInQ4 = false;
+					int minSurfaceAttackAirCost = INT32_MAX;
+
+					for (auto const& e : legal)
+					{
+						auto const* const pAirType = static_cast<const AircraftTypeClass*>(e.Type);
+
+						if (pAirType && CanAircraftAttackSurfaceV2(pAirType))
+						{
+							hasSurfaceAttackAirInQ4 = true;
+
+							if (e.Cost < minSurfaceAttackAirCost)
+								minSurfaceAttackAirCost = e.Cost;
+						}
+					}
+
+					if (noUsefulShipyardVsSiegeFleet && hasSurfaceAttackAirInQ4 && ownedDockingAircraft < 12)
+					{
+						std::erase_if(legal, [](const V2CandEntry& e)
+						{
+							if (e.IsInProgress)
+								return false;
+
+							auto const* const pAirType = static_cast<const AircraftTypeClass*>(e.Type);
+							return pAirType && !CanAircraftAttackSurfaceV2(pAirType);
+						});
+					}
+
 					int minAirCost = INT32_MAX;
 
 					for (auto const& e : legal)
@@ -6924,8 +7148,13 @@ namespace NeuralAIv2
 					const int q4NoWaitFloor = (q4HasFreeDocks && hasCombatAirInQ4)
 						? std::max(900, minAirCost)
 						: 1600;
-					const bool floatingCashNoWait = hasCashOrIncome && !outPool.InBlackout && !savingForSoleMcv
-						&& q4HasActiveDemand && !idleAirSurplus && money >= q4NoWaitFloor && minAirCost <= money;
+					const bool counterSiegeAirNoWait = enemySurfaceSiegeThreat && enemyNavalOutnumbers
+						&& hasSurfaceAttackAirInQ4 && q4HasFreeDocks
+						&& hasCashOrIncome && !outPool.InBlackout && !savingForSoleMcv
+						&& idleDockedAircraft < 12 && minSurfaceAttackAirCost <= money;
+					const bool floatingCashNoWait = counterSiegeAirNoWait
+						|| (hasCashOrIncome && !outPool.InBlackout && !savingForSoleMcv
+							&& q4HasActiveDemand && !idleAirSurplus && money >= q4NoWaitFloor && minAirCost <= money);
 
 					if (floatingCashNoWait)
 						outPool.LayerAMask |= (1u << 4);
