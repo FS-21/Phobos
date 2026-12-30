@@ -75,10 +75,7 @@ void NeuralAI::RunDeterministicMoE(HouseClass* pHouse, const std::array<int8_t, 
 
 	auto const pExt = HouseExt::Fetch(pHouse);
 
-	const AIBackpackFile& policy = NeuralAI::PolicyFor(pHouse);
-
-	// Select active specialist expert (0..9) combining situational priors +
-	// evolved Expert Routing Bias (Slots 40..47 & 84..85) + learned Faction Memory + context routing
+	// Select active specialist expert (0..9) combining situational priors + learned gate + context routing
 	std::array<int, 10> expScores = { 100, 100, 100, 80, 100, 100, 110, 110, 95, 95 };
 
 	// Expert 0: Economy, Silos & Crisis Micro, graded by the trouble it can act on (UpdateEconomyCrisis:
@@ -200,9 +197,7 @@ void NeuralAI::RunDeterministicMoE(HouseClass* pHouse, const std::array<int8_t, 
 	const int curArch = std::clamp(pExt->NeuralAI_Archetype, 0, NeuralAI::NumArchetypes - 1);
 	const int previousExpert = std::clamp(pExt->NeuralAI_ActiveExpert, 0, NeuralAI::NumSpecialists - 1);
 	std::array<int, 10> finalScores {};
-	const int hysteresis = (NeuralAI::AllowBackpackInference && NeuralAI::BackpackLoaded)
-		? std::clamp(60 + static_cast<int>(policy.OutputBias[127]), 0, 200)
-		: 60;
+	constexpr int hysteresis = 60;
 	int activeExpert = 0;
 	int bestExpScore = -999999;
 	const int routingPhase = RoutingPhase(Unsorted::CurrentFrame);
@@ -212,7 +207,7 @@ void NeuralAI::RunDeterministicMoE(HouseClass* pHouse, const std::array<int8_t, 
 	const NeuralContextRouting& contextRouting = ContextRoutingFor(pHouse);
 	int routingMapClass = -1;
 
-	if (NeuralAI::AllowBackpackInference && NeuralAI::BackpackLoaded && contextRouting.Loaded)
+	if (NeuralAI::AllowAuxTables && contextRouting.Loaded)
 	{
 		ComputeMapInfo();
 		routingMapClass = CurrentMapClass();
@@ -337,29 +332,10 @@ void NeuralAI::RunDeterministicMoE(HouseClass* pHouse, const std::array<int8_t, 
 	{
 		int s = expScores[e] + learnedGateScores[e];
 
-		if (NeuralAI::AllowBackpackInference && NeuralAI::BackpackLoaded)
-		{
-			// Learning tilts the choice, the situation makes it: the learned routing bias is capped
-			// at +-200 and the per-faction memory at +-150, so no expert is shut out (or made
-			// permanent) by a bias the others never get the chance to answer.
-			s += std::clamp(static_cast<int>(policy.OutputBias[(e < 8) ? (40 + e) : (84 + (e - 8))]), -200, 200);
-
-			const uint32_t eIdx = NeuralBackpackEntryIndex(pHouse->SideIndex, curArch, e);
-
-			if (policy.Entries[eIdx].VisitCount > 0)
-			{
-				s += std::clamp(static_cast<int>(
-					(e < 8)
-						? policy.Entries[eIdx].ExpertScoreDelta[e]
-						: policy.Entries[eIdx].BuildCategoryDelta[14 + (e - 8)]) * 6, -150, 150);
-			}
-
-			if (routingMapClass >= 0)
-				s += std::clamp(static_cast<int>(contextRouting.Bias[routingPhase][routingMapClass][e]), -ContextRoutingCap, ContextRoutingCap);
-		}
+		if (NeuralAI::AllowAuxTables && routingMapClass >= 0)
+			s += std::clamp(static_cast<int>(contextRouting.Bias[routingPhase][routingMapClass][e]), -ContextRoutingCap, ContextRoutingCap);
 
 		// Hysteresis: the current expert keeps the lead on near ties instead of flapping each tick.
-		// 60 points plus the learned slot 127 (Expert Hysteresis), from 0 to 200.
 		if (e == previousExpert)
 			s += hysteresis;
 
@@ -402,13 +378,7 @@ void NeuralAI::RunDeterministicMoE(HouseClass* pHouse, const std::array<int8_t, 
 			if (vetoed[e])
 				continue;
 
-			int uncertainty = 250;
-
-			if (NeuralAI::AllowBackpackInference && NeuralAI::BackpackLoaded)
-			{
-				const uint32_t eIdx = NeuralBackpackEntryIndex(pHouse->SideIndex, curArch, e);
-				uncertainty = ExactInvSqrtScaled(250, policy.Entries[eIdx].VisitCount);
-			}
+			constexpr int uncertainty = 250;
 
 			if (finalScores[e] + uncertainty >= bestExpScore - 300)
 			{
@@ -706,94 +676,11 @@ void NeuralAI::RunDeterministicMoE(HouseClass* pHouse, const std::array<int8_t, 
 		}
 	}
 
-	// Apply Signed Backpack LoRA delta & Learned Faction Strategy Memory in
-	// Skirmish / Headless Training (with signed TanhLUT non-linearity on rank bottleneck when valid).
-	if (NeuralAI::AllowBackpackInference && NeuralAI::BackpackLoaded)
+	// Apply read-only trainer map-class policy offsets when loaded.
+	if (NeuralAI::AllowAuxTables && MapClassApplied)
 	{
-		const bool useSignedRankLut = pMappedBaseHdr && pMappedBaseHdr->TanhLUT[0] < 0;
-		std::array<int32_t, 16> rankAct = {};
-
-		for (int r = 0; r < 16; ++r)
-		{
-			int32_t acc = 0;
-
-			for (int i = 0; i < NeuralAI::InputVectorSize; ++i)
-			{
-				acc += static_cast<int32_t>(features[i]) *
-					static_cast<int32_t>(policy.LoRA_A[r * NeuralAI::InputVectorSize + i]);
-			}
-
-			if (useSignedRankLut)
-			{
-				const int lutIdx = std::clamp((acc >> 8) + 128, 0, 255);
-				rankAct[r] = static_cast<int32_t>(pMappedBaseHdr->TanhLUT[lutIdx]);
-			}
-			else
-			{
-				rankAct[r] = acc >> 8;
-			}
-		}
-
 		for (int o = 0; o < NeuralAI::OutputVectorSize; ++o)
-		{
-			int32_t delta = 0;
-
-			for (int r = 0; r < 16; ++r)
-			{
-				delta +=
-
-					rankAct[r] * static_cast<int32_t>(policy.LoRA_B[r * NeuralAI::OutputVectorSize + o]);
-			}
-
-			outScores[o] = ClampInt16(outScores[o] + (delta >> 7) + policy.OutputBias[o]);
-		}
-
-		// Recall learned strategy outcome deltas from Backpack Entries for this
-		// Faction + Archetype + Expert
-		const uint32_t entryIdx = NeuralBackpackEntryIndex(pHouse->SideIndex, curArch, activeExpert);
-
-		const auto& memEntry = policy.Entries[entryIdx];
-
-		if (memEntry.VisitCount > 0)
-		{
-			const int16_t expDelta = (activeExpert < 8)
-				? memEntry.ExpertScoreDelta[activeExpert]
-				: memEntry.BuildCategoryDelta[14 + (activeExpert - 8)];
-			const int16_t learnedBoost = ClampInt16(memEntry.ArchetypeScoreDelta[curArch] * 4 + expDelta * 4);
-
-			for (int o = 16; o < 36; ++o)
-				outScores[o] = ClampInt16(outScores[o] + learnedBoost);
-
-			// If this Archetype has a negative win/loss record in the Backpack for
-			// this faction, pivot to the highest-scoring alternative Archetype
-			// (weighted by Slots 48..52 & 86..88). Not in training matches: the start
-			// choice already weighs the memory, and a match that changes its archetype
-			// writes its result to the last one (Soviet and Nod houses drawn as
-			// archetype 3 left it at frame 0, on the entry of one expert).
-			if (!IntentPlanFor(pHouse).Enabled && !NeuralAI::TrainingMode && memEntry.ArchetypeScoreDelta[curArch] < -18 && (IsAITickWindow(900, 30)))
-			{
-				int bestAltArch = (curArch + 1) % NeuralAI::NumArchetypes;
-				int bestAltScore = -999999;
-
-				for (int a = 0; a < NeuralAI::NumArchetypes; ++a)
-				{
-					if (a == curArch)
-						continue;
-
-					const int altScore = static_cast<int>(outScores[(a < 5) ? (48 + a) : (86 + (a - 5))])
-						+ static_cast<int>(memEntry.ArchetypeScoreDelta[a]) * 6;
-
-					if (altScore > bestAltScore)
-					{
-						bestAltScore = altScore;
-
-						bestAltArch = a;
-					}
-				}
-
-				pExt->NeuralAI_Archetype = FocusedArchetype(bestAltArch, pExt->NeuralAI_PolicySlot);
-			}
-		}
+			outScores[o] = ClampInt16(outScores[o] + ActiveMapClassBias[o]);
 	}
 
 	// The network's own part, which the rule advice takes off the points of each class.

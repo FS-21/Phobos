@@ -1981,10 +1981,7 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 	const int h = pBuildingType->GetFoundationHeight(false);
 	auto const pExt = HouseExt::Fetch(pHouse);
 
-	const AIBackpackFile& policy = NeuralAI::PolicyFor(pHouse);
-
-	const int crawlBias
-		= static_cast<int>(policy.OutputBias[34]) + ((pExt && pExt->NeuralAI_ActiveExpert == 6) ? 220 : 0);
+	const int crawlBias = (pExt && pExt->NeuralAI_ActiveExpert == 6) ? 220 : 0;
 
 	// Expert 1 (Spatial Base Architect) leads: the base is laid out like a careful player's (see the
 	// architect block before the candidate list).
@@ -1993,7 +1990,7 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 	// Expert 7 puts towers where the enemy really came (FindDefenseNeed), never creeping them toward
 	// the enemy base on its own.
 	const bool expert7Defense = pExt && pExt->NeuralAI_ActiveExpert == 7;
-	const int turretCreepBias = static_cast<int>(policy.OutputBias[38]);
+	constexpr int turretCreepBias = 0;
 
 	// Discover nearest uncolonized Ore/Tiberium patch across an 84-cell radius
 	// (for Expert 6, Slot 34 & AdvAI Stepping-Stone Base-Crawling). Measure
@@ -2482,13 +2479,10 @@ CellStruct NeuralAI::FindSpatialTetrisBuildCell(HouseClass* pHouse, BuildingType
 	// half of slot 81 Nomadic Siege Creep) so the front moves too; with an offensive bank
 	// (HasOffensiveBank) every stone does. Defenses then anchor at the most forward structure
 	// (turret creep). Stones stay out of reach of known enemy structures.
-	const AIBackpackFile& crawlPolicy = NeuralAI::PolicyFor(pHouse);
-	const int offensiveCrawlBias
-		= static_cast<int>(crawlPolicy.OutputBias[38]) + static_cast<int>(crawlPolicy.OutputBias[81]) / 2;
+	constexpr int offensiveCrawlBias = 0;
 	const int stoneIndex = isSteppingStoneExpander ? pHouse->CountOwnedNow(pBuildingType) : 0;
 	const bool stoneTowardEnemy = isSteppingStoneExpander && enemyTargetCell != CellStruct::Empty && !architectActive
-		&& offensiveCrawlBias > -400
-		&& (!hasUncolonizedOre || offensiveBank || (stoneIndex % 4) == 3 || (offensiveCrawlBias > 300 && (stoneIndex % 4) == 1));
+		&& (!hasUncolonizedOre || offensiveBank || (stoneIndex % 4) == 3);
 	// Several enemies (free-for-all): the offensive crawl heads for the nearest known enemy base,
 	// rotating stone by stone between every enemy within 1.5x of that distance, so it can choke
 	// several neighbours instead of only the main enemy.

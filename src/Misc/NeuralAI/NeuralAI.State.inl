@@ -1485,9 +1485,8 @@ namespace
 		bool IncomeFalling { false };
 		// The network's economy inputs the last structure pick packed (NeuralEconomyInputs).
 		std::array<int8_t, NeuralEconomyPickInputs> EconomyInputs {};
-		// What the network itself gave each output at the last decision (the base, the LoRA, the output
-		// bias and the memory of the backpack), before the exploration, the hand-written points and the
-		// match style.
+		// What the network itself gave each output at the last decision (the base brain and read-only
+		// map-class offset), before the exploration, the hand-written points and the match style.
 		std::array<int16_t, NeuralAI::OutputVectorSize> LearnedScores {};
 		// The rule advice and the rule state of the last production passes (NeuralRuleAdviceFirst).
 		NeuralRuleAdvice RuleAdvice {};
