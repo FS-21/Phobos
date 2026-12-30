@@ -5431,9 +5431,12 @@ namespace NeuralAIv2
 			return false;
 		}
 
-		BuildingClass* FindOpenUrbanGarrisonNear(const HouseClass* pHouse, CellStruct anchorCell) noexcept
+		BuildingClass* FindOpenUrbanGarrisonNear(const HouseClass* pHouse, CellStruct anchorCell,
+			bool ownPartialOnly = false, int maxDistCells = 16) noexcept
 		{
 			BuildingClass* pBest = nullptr;
+			bool bestOwnPartial = false;
+			int bestOccupants = -1;
 			int bestDist = 9999;
 			DWORD bestUid = 0u;
 
@@ -5447,6 +5450,11 @@ namespace NeuralAIv2
 				if (pBld->Owner != pHouse && !IsCellExploredByV2(pHouse, bc))
 					continue;
 
+				const bool isOwnPartial = (pBld->Owner == pHouse && pBld->Occupants.Count > 0);
+
+				if (ownPartialOnly && !isOwnPartial)
+					continue;
+
 				const bool known = (pBld->Owner == pHouse) || IsCellKnownToV2(pHouse, bc);
 
 				if (known)
@@ -5454,7 +5462,7 @@ namespace NeuralAIv2
 					if (pBld->Owner && !pBld->Owner->IsNeutral() && pBld->Owner != pHouse)
 						continue;
 
-					const int maxOcc = std::clamp(pBld->Type->MaxNumberOccupants, 1, 10);
+					const int maxOcc = std::clamp(pBld->Type->MaxNumberOccupants, 1, 20);
 
 					if (pBld->Occupants.Count >= maxOcc)
 						continue;
@@ -5465,12 +5473,21 @@ namespace NeuralAIv2
 
 				const int dist = ManhattanDist(bc, anchorCell);
 
-				if (dist > 10)
+				if (dist > maxDistCells)
 					continue;
 
-				if (!pBest || dist < bestDist || (dist == bestDist && pBld->UniqueID < bestUid))
+				// Always finish filling partially-occupied own garrisons up to MaxNumberOccupants first
+				// (higher occupancy multiplies garrison firepower and prevents 1-soldier-per-building spread).
+				const bool better = !pBest
+					|| (isOwnPartial != bestOwnPartial ? isOwnPartial
+						: (isOwnPartial && pBld->Occupants.Count != bestOccupants ? (pBld->Occupants.Count > bestOccupants)
+							: (dist < bestDist || (dist == bestDist && pBld->UniqueID < bestUid))));
+
+				if (better)
 				{
 					pBest = pBld;
+					bestOwnPartial = isOwnPartial;
+					bestOccupants = pBld->Occupants.Count;
 					bestDist = dist;
 					bestUid = pBld->UniqueID;
 				}
@@ -9952,10 +9969,9 @@ namespace NeuralAIv2
 		}
 		case V2PrimitiveId::DefendOrInterceptZone:
 		{
-			BuildingClass* const pUrban = (task.Posture == static_cast<uint8_t>(V2Posture::Cautious))
-				? FindOpenUrbanGarrisonNear(pHouse, anchorCell)
-				: nullptr;
-			int urbanSlots = pUrban ? std::clamp(pUrban->Type->MaxNumberOccupants - pUrban->Occupants.Count, 0, 10) : 0;
+			const bool allowEmptyUrban = (task.Posture != static_cast<uint8_t>(V2Posture::Aggressive));
+			BuildingClass* pUrban = FindOpenUrbanGarrisonNear(pHouse, anchorCell, !allowEmptyUrban, 16);
+			int urbanSlots = pUrban ? std::clamp(pUrban->Type->MaxNumberOccupants - pUrban->Occupants.Count, 0, 20) : 0;
 
 			for (auto const& r : recruits)
 			{
@@ -9973,7 +9989,8 @@ namespace NeuralAIv2
 				{
 					auto const pInf = static_cast<InfantryClass*>(r.Foot);
 
-					if (pInf->Type && pInf->Type->Occupier && NeuralAIv1Muscles::OrderFootToEnter(pInf, pUrban))
+					if (pInf->Type && pInf->Type->Occupier
+						&& NeuralAIv1Muscles::OrderInfantryGarrisonCaptureForV2(pHouse, pInf, pUrban))
 					{
 						SetUnitLeaseMode(pHouse, pInf->UniqueID, V2LeaseMode::EnterOrDeploy, taskPrio, pUrban->GetMapCoords());
 						--urbanSlots;
@@ -10768,6 +10785,51 @@ namespace NeuralAIv2
 		}
 
 		EnforceActiveTaskCapacity(pHouse, *pState, graph);
+
+		if (task.Primitive == V2PrimitiveId::AttackZone
+			|| task.Primitive == V2PrimitiveId::HarassEcoZone
+			|| task.Primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone
+			|| task.Primitive == V2PrimitiveId::AirStrikeZone
+			|| task.Primitive == V2PrimitiveId::NavalStrikeZone)
+		{
+			const int coalTarget = NeuralAIv1Muscles::GetCoalitionTargetHouseForV2(pHouse);
+
+			if (coalTarget >= 0 && anchorCell != CellStruct::Empty)
+			{
+				bool hitsCoalTarget = false;
+
+				for (auto const pBld : BuildingClass::Array)
+				{
+					if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Owner || pBld->Owner->ArrayIndex != coalTarget)
+						continue;
+
+					if (IsEnemyBuildingKnownToV2(pHouse, pBld) && ManhattanDist(pBld->GetMapCoords(), anchorCell) <= 22)
+					{
+						hitsCoalTarget = true;
+						break;
+					}
+				}
+
+				if (!hitsCoalTarget)
+				{
+					for (auto const pFoot : FootClass::Array)
+					{
+						if (!pFoot || !pFoot->IsAlive || pFoot->InLimbo || !pFoot->Owner || pFoot->Owner->ArrayIndex != coalTarget)
+							continue;
+
+						if (IsCellKnownToV2(pHouse, pFoot->GetMapCoords())
+							&& ManhattanDist(pFoot->GetMapCoords(), anchorCell) <= 22)
+						{
+							hitsCoalTarget = true;
+							break;
+						}
+					}
+				}
+
+				if (hitsCoalTarget)
+					NeuralAIv1Muscles::NoteCoalitionWaveForV2(pHouse, coalTarget);
+			}
+		}
 
 		inOutAction.IssuedTaskId = task.TaskId;
 		pState->ActiveTasks.push_back(std::move(task));
@@ -12282,6 +12344,50 @@ namespace NeuralAIv2
 
 			if (task.Primitive == V2PrimitiveId::DefendOrInterceptZone)
 			{
+				// Periodically top up partially-filled own garrisons (and open urban strongholds on non-aggressive
+				// defends) using idle occupier infantry assigned to this DefendOrInterceptZone task via Mission::Capture.
+				if (task.AnchorCell != CellStruct::Empty && (now + pHouse->ArrayIndex * 11 + static_cast<int>(task.TaskId)) % 45 == 0)
+				{
+					const bool allowEmpty = (task.Posture != static_cast<uint8_t>(V2Posture::Aggressive));
+
+					if (BuildingClass* const pUrban = FindOpenUrbanGarrisonNear(pHouse, task.AnchorCell, !allowEmpty, 16))
+					{
+						int room = std::clamp(pUrban->Type->MaxNumberOccupants - pUrban->Occupants.Count, 0, 20);
+
+						for (const DWORD uid : task.MemberUids)
+						{
+							if (room <= 0)
+								break;
+
+							auto const itFoot = liveFoots.find(uid);
+
+							if (itFoot == liveFoots.end() || !itFoot->second || itFoot->second->InLimbo
+								|| itFoot->second->WhatAmI() != AbstractType::Infantry)
+							{
+								continue;
+							}
+
+							auto const pInf = static_cast<InfantryClass*>(itFoot->second);
+
+							if (!pInf->Type || !pInf->Type->Occupier || pInf->Target != nullptr
+								|| pInf->CurrentMission == Mission::Capture || pInf->QueuedMission == Mission::Capture)
+							{
+								continue;
+							}
+
+							if (pInf->CurrentMission != Mission::Guard && pInf->CurrentMission != Mission::Area_Guard)
+								continue;
+
+							if (NeuralAIv1Muscles::OrderInfantryGarrisonCaptureForV2(pHouse, pInf, pUrban))
+							{
+								SetUnitLeaseMode(pHouse, pInf->UniqueID, V2LeaseMode::EnterOrDeploy,
+									V2TaskPriority::RoutineTask, pUrban->GetMapCoords());
+								--room;
+							}
+						}
+					}
+				}
+
 				const uint32_t defendQuietKey = (static_cast<uint32_t>(pHouse->ArrayIndex & 0xFFFF) << 16u)
 					| static_cast<uint32_t>(task.TaskId);
 				const bool defendQuietNow = !IsDefendNodeThreatenedV2(pHouse, graph, task.TargetNodeId, task.AnchorCell);
@@ -15684,9 +15790,6 @@ namespace NeuralAIv2
 						continue;
 					}
 
-					if (pFoot->CurrentMission != Mission::Guard && pFoot->CurrentMission != Mission::Area_Guard)
-						continue;
-
 					if (pFoot->WhatAmI() != AbstractType::Unit || IsFootLeavingFactory(pFoot)
 						|| IsHarvesterUnit(pFoot) || IsDeployerVehicle(pFoot))
 					{
@@ -15713,6 +15816,16 @@ namespace NeuralAIv2
 
 					if (pLease && pLease->TaskId != V2TaskNone && !IsRoutineDefendOrZoneHoldV2(pLease))
 						continue;
+
+					const bool stuckDefendNavalMove = pLease && pLease->TaskId != V2TaskNone
+						&& IsRoutineDefendOrZoneHoldV2(pLease)
+						&& pFoot->CurrentMission == Mission::Move;
+
+					if (pFoot->CurrentMission != Mission::Guard && pFoot->CurrentMission != Mission::Area_Guard
+						&& !stuckDefendNavalMove)
+					{
+						continue;
+					}
 
 					++idleNavalShips;
 					idleNavalValue += UnitValueEstimate(pType);

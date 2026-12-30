@@ -97,6 +97,7 @@ namespace NeuralAIv1Muscles
 	void OrderFootToAttackMove(FootClass* pFoot, AbstractClass* pDest) noexcept;
 	void OrderFootAttack(FootClass* pFoot, AbstractClass* pTarget) noexcept;
 	bool OrderFootToEnter(FootClass* pFoot, TechnoClass* pEnterTarget) noexcept;
+	bool OrderInfantryGarrisonCaptureForV2(HouseClass* pHouse, InfantryClass* pInf, BuildingClass* pBld) noexcept;
 	void OrderAircraftAttack(AircraftClass* pAir, AbstractClass* pTarget) noexcept;
 	bool PlanSafeGroundRoute(HouseClass* pHouse, FootClass* pLead, CellStruct goal,
 		std::vector<CellStruct>& outWaypoints, int& outDanger, int& outStraightDanger) noexcept;
@@ -142,6 +143,9 @@ namespace NeuralAIv1Muscles
 	bool AdvanceSpyInfiltration(HouseClass* pHouse, InfantryClass* pSpy, BuildingClass* pTarget) noexcept;
 	bool IsTacitTrucePartnerForV2(HouseClass* pHouse, const HouseClass* pOther) noexcept;
 	int GetCoalitionTargetHouseForV2(HouseClass* pHouse) noexcept;
+	void NoteCoalitionWaveForV2(HouseClass* pHouse, int targetHouseIdx) noexcept;
+	void FormatDiplomacyTelemetryForV2(const HouseClass* pHouse, char* coalitionBuf, size_t coalitionCap,
+		char* truceBuf, size_t truceCap) noexcept;
 	bool MaySuperweaponHitForV2(HouseClass* pHouse, CellStruct cell) noexcept;
 	void SyncTeamBoardForV2(HouseClass* pHouse, CellStruct& outAllyHelpCell, CellStruct& outTeamTargetCell) noexcept;
 	void PublishTeamExpansionSiteForV2(HouseClass* pHouse, CellStruct site) noexcept;
