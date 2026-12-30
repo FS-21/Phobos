@@ -1539,7 +1539,7 @@ namespace NeuralAIv2
 			return true;
 		}
 
-		int ResolveGroundZoneNearV2(CellStruct cell, CellStruct& outGroundCell) noexcept
+		int ResolveGroundZoneNearV2(CellStruct cell, CellStruct& outGroundCell, int maxRadius = 4) noexcept
 		{
 			outGroundCell = cell;
 
@@ -1551,7 +1551,7 @@ namespace NeuralAIv2
 			if (directZone > 1)
 				return directZone;
 
-			for (int r = 1; r <= 4; ++r)
+			for (int r = 1; r <= maxRadius; ++r)
 			{
 				for (int dy = -r; dy <= r; ++dy)
 				{
@@ -3302,6 +3302,17 @@ namespace NeuralAIv2
 					&& NeuralAIv1Muscles::IsOutOfNavalReach(pFoot, targetCell, INT32_MAX))
 				{
 					continue;
+				}
+
+				// On an open-ocean enemy node with no shoreline ground zone within reach, only recruit
+				// flyers / self-water-crossers so landlocked units are never wasted on open water.
+				if (primitive == V2PrimitiveId::AttackZone && targetGroundZone <= 1)
+				{
+					const bool selfWaterOrAir = pFoot->WhatAmI() == AbstractType::Aircraft
+						|| IsOrConvertsToSelfWaterCrosserV2(pType);
+
+					if (!selfWaterOrAir)
+						continue;
 				}
 
 				int tier = 0;
@@ -5557,7 +5568,10 @@ namespace NeuralAIv2
 			const CellStruct footCoords = pFoot->GetMapCoords();
 			const int footZone = MapClass::Instance.GetMovementZoneType(footCoords, MovementZone::Normal, pFoot->OnBridge);
 			CellStruct resolvedGoal = goalCell;
-			const int goalZone = ResolveGroundZoneNearV2(goalCell, resolvedGoal);
+			int goalZone = ResolveGroundZoneNearV2(goalCell, resolvedGoal);
+
+			if (goalZone <= 1)
+				goalZone = ResolveGroundZoneNearV2(goalCell, resolvedGoal, 10);
 
 			if (goalZone > 1 && MapClass::Instance.GetMovementZoneType(goalCell, MovementZone::Normal, false) <= 1)
 				goalCell = resolvedGoal;
@@ -5687,6 +5701,14 @@ namespace NeuralAIv2
 			{
 				if (!isAirFoot && !IsSelfWaterCrosser(pType) && goalZone <= 1 && pCell->LandType == LandType::Water)
 				{
+					if (BuildingClass* const pShoreBld = FindNearestDamageableEnemyBuildingV2(
+						pHouse, pFoot, goalCell, 16, false, true))
+					{
+						V2SyncArchiveTarget(pFoot, pShoreBld->GetMapCoords());
+						OrderFootAttackBuildingV2(pFoot, pShoreBld);
+						return;
+					}
+
 					if (pFoot->MegaMission == Mission::AttackMove)
 						pFoot->ClearMegaMissionData();
 
@@ -5941,7 +5963,15 @@ namespace NeuralAIv2
 
 			const CellStruct firstGoal = !task.RouteWaypoints.empty() ? task.RouteWaypoints[0] : anchorCell;
 			CellStruct resolvedFirstGoal = firstGoal;
-			const int firstGoalZone = ResolveGroundZoneNearV2(firstGoal, resolvedFirstGoal);
+			int firstGoalZone = ResolveGroundZoneNearV2(firstGoal, resolvedFirstGoal);
+
+			if (firstGoalZone <= 1)
+				firstGoalZone = ResolveGroundZoneNearV2(firstGoal, resolvedFirstGoal, 10);
+
+			const CellStruct marchGoal = (firstGoalZone > 1
+					&& MapClass::Instance.GetMovementZoneType(firstGoal, MovementZone::Normal, false) <= 1)
+				? resolvedFirstGoal
+				: firstGoal;
 			std::vector<DWORD> waveCapUids = CollectClaimedCapturableUidsV2(pHouse, &state, 0u);
 
 			for (FootClass* const pFoot : members)
@@ -6021,9 +6051,9 @@ namespace NeuralAIv2
 					&& pFoot->WhatAmI() != AbstractType::Aircraft
 					&& !IsLoadedAssaultTransportV2(pHouse, pFoot)
 					&& GetConvertSelfWaterCrosserTypeV2(pRecType) == nullptr
-					&& (ManhattanDist(recCoords, anchorCell) >= 34 || ManhattanDist(recCoords, firstGoal) > 24))
+					&& (ManhattanDist(recCoords, anchorCell) >= 34 || ManhattanDist(recCoords, marchGoal) > 24))
 				{
-					if (CellClass* const pHop = NeuralAIv1Muscles::GetGroundRouteHopForV2(pFoot, firstGoal, 24))
+					if (CellClass* const pHop = NeuralAIv1Muscles::GetGroundRouteHopForV2(pFoot, marchGoal, 24))
 					{
 						SetUnitLeaseRouteHop(pHouse, pFoot->UniqueID, pHop->MapCoords);
 						V2SyncArchiveTarget(pFoot, pHop->MapCoords);
@@ -6032,7 +6062,7 @@ namespace NeuralAIv2
 					}
 				}
 
-				IssueMemberGroundOrTransportOrder(pHouse, task, pFoot, firstGoal, false, false);
+				IssueMemberGroundOrTransportOrder(pHouse, task, pFoot, marchGoal, false, false);
 			}
 		}
 
@@ -8481,6 +8511,7 @@ namespace NeuralAIv2
 			}
 		}
 
+		uint32_t anyKnownEnemyNodeMask = 0u;
 		uint32_t reachableNonHomeAttackNodes = 0u;
 		uint32_t reachableNonHomeScoutNodes = 0u;
 		CellStruct firstCrossWaterGoalCell = CellStruct::Empty;
@@ -8502,9 +8533,14 @@ namespace NeuralAIv2
 				|| stats.EnemyNavalVal > 0 || stats.EnemyAirVal > 0
 				|| (meta.AnchorFlags & AnchorEnemyBase) != 0u
 				|| (hostileImmuneCapturableNodeMask & bit) != 0u;
+
+			if (n > 0u && hasEnemy)
+				anyKnownEnemyNodeMask |= bit;
+
 			const bool groundReach = (edgeFromHome & (EdgeBit::SameGroundZone | EdgeBit::IntactBridge)) != 0u;
 			const bool waterCross = (edgeFromHome & (EdgeBit::UsefulWaterCrossing | EdgeBit::BrokenBridge)) != 0u;
 			const bool isCrossWaterIslandNode = n > 0u && !groundReach && meta.GroundZone > 1;
+			const bool isWaterOnlyEnemyNode = n > 0u && hasEnemy && !groundReach && meta.GroundZone <= 1;
 
 			if (n > 0u && (waterCross || isCrossWaterIslandNode))
 				hasWaterCrossNode = true;
@@ -8703,6 +8739,19 @@ namespace NeuralAIv2
 					}
 				}
 			}
+			else if (isWaterOnlyEnemyNode)
+			{
+				for (auto const& u : eligibleMaskFoots)
+				{
+					if (!u.IsIdleOrZoneHold || !u.IsSelfWaterOrAir)
+						continue;
+
+					const uint16_t attackMatchBits = static_cast<uint16_t>(u.RoleBit & attackRoleFilter);
+
+					if (attackMatchBits != 0u && (u.IsAssaultEligible || (u.RoleBit & RoleBit(V2RoleId::AirStrike)) != 0u))
+						++directAttackReach;
+				}
+			}
 			else if (groundReach && backdoorAirCapable && hasEnemy && (meta.AnchorFlags & AnchorEnemyBase) != 0u)
 			{
 				for (auto const& u : eligibleMaskFoots)
@@ -8726,6 +8775,7 @@ namespace NeuralAIv2
 			}
 
 			const bool canAttackReach = groundReach
+				|| (isWaterOnlyEnemyNode && directAttackReach > 0)
 				|| (isCrossWaterIslandNode
 					&& (directAttackReach > 0
 						|| exemptAttackReach > 0
@@ -9032,8 +9082,15 @@ namespace NeuralAIv2
 				homeCell, firstCrossWaterGoalCell, strandedMaxSize, std::min(36, strandedTotalSize));
 		}
 
+		// Never fall back AttackZone to explored-empty land nodes while a known enemy already exists
+		// elsewhere on the map (e.g. a coastal/open-water Shipyard); doing so piles the whole army onto
+		// an empty bridge/chokepoint and steals flyers away from AirStrike.
 		if (attackNodes == 0u)
-			attackNodes = probeAttackNodes != 0u ? probeAttackNodes : reachableNonHomeAttackNodes;
+		{
+			attackNodes = probeAttackNodes != 0u
+				? probeAttackNodes
+				: (anyKnownEnemyNodeMask == 0u ? reachableNonHomeAttackNodes : 0u);
+		}
 
 		if (harassNodes == 0u)
 			harassNodes = probeHarassNodes;
@@ -9190,10 +9247,15 @@ namespace NeuralAIv2
 		const bool groundReach = targetNodeId == 0u
 			|| (graph.EdgeMatrix[0][targetNodeId] & (EdgeBit::SameGroundZone | EdgeBit::IntactBridge)) != 0u;
 		const bool isCrossWaterIslandNode = targetNodeId > 0u && !groundReach && meta.GroundZone > 1;
+		const bool isWaterOnlyAttackNode = primitive == V2PrimitiveId::AttackZone
+			&& targetNodeId > 0u && !groundReach && meta.GroundZone <= 1;
 		const bool isSameLandAmphib = primitive == V2PrimitiveId::AmphibiousOrAirborneAssaultZone && groundReach;
 
-		if (primitive != V2PrimitiveId::DefendOrInterceptZone && !isCrossWaterIslandNode && !isSameLandAmphib)
+		if (primitive != V2PrimitiveId::DefendOrInterceptZone && !isCrossWaterIslandNode
+			&& !isWaterOnlyAttackNode && !isSameLandAmphib)
+		{
 			return baseRoleMask;
+		}
 
 		const CellStruct homeCell = SafeNodeCell(graph, 0u);
 		const int homeGroundZone = (graph.NodeCount > 0u && graph.NodeMeta[0].GroundZone > 1)
@@ -9437,7 +9499,15 @@ namespace NeuralAIv2
 
 			bool directCrossUnit = true;
 
-			if (isCrossWaterIslandNode)
+			if (isWaterOnlyAttackNode)
+			{
+				const bool selfWater = pFoot->WhatAmI() == AbstractType::Aircraft
+					|| IsOrConvertsToSelfWaterCrosserV2(pType);
+
+				if (!selfWater)
+					continue;
+			}
+			else if (isCrossWaterIslandNode)
 			{
 				const bool selfWater = pFoot->WhatAmI() == AbstractType::Aircraft
 					|| IsOrConvertsToSelfWaterCrosserV2(pType);

@@ -2926,11 +2926,15 @@ namespace NeuralAIv2
 				m.AnchorFlags = src.AnchorFlags;
 				int32_t nodeGz = MapClass::Instance.GetMovementZoneType(src.Cell, MovementZone::Normal, false);
 
-				// Building-centered anchors (e.g. AnchorTechBuilding) can sit on impassable footprint cells (zone <= 1);
-				// resolve their surrounding perimeter landmass zone so SameGroundZone edges are accurate.
+				// Building-centered anchors (e.g. AnchorTechBuilding or coastal Naval Yards) can sit on
+				// impassable or water footprint cells (zone <= 1); resolve their surrounding shoreline
+				// landmass zone (up to 8 cells for AnchorEnemyBase so ground armies can reach shore firing
+				// positions against coastal Shipyards) so SameGroundZone edges are accurate.
 				if (nodeGz <= 1)
 				{
-					for (int r = 1; r <= 3 && nodeGz <= 1; ++r)
+					const int maxGroundSearchRing = (src.AnchorFlags & AnchorEnemyBase) != 0u ? 8 : 3;
+
+					for (int r = 1; r <= maxGroundSearchRing && nodeGz <= 1; ++r)
 					{
 						for (int dy = -r; dy <= r && nodeGz <= 1; ++dy)
 						{
