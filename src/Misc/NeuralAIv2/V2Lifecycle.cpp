@@ -2182,6 +2182,15 @@ namespace NeuralAIv2
 					}
 				}
 
+				char coalBuf[96] {};
+				char truceBuf[192] {};
+				NeuralAIv1Muscles::FormatDiplomacyTelemetryForV2(
+					pHouse, coalBuf, sizeof(coalBuf), truceBuf, sizeof(truceBuf));
+				n = std::snprintf(tmp, sizeof(tmp), ",\"coalition\":[%s],\"truces\":[%s]", coalBuf, truceBuf);
+
+				if (n > 0)
+					json.append(tmp, static_cast<size_t>(n));
+
 				json.push_back('}');
 			}
 

@@ -7063,11 +7063,67 @@ namespace
 
 namespace NeuralAIv1Muscles
 {
+	void SyncV2IntelToSharedMemory(HouseClass* pHouse) noexcept
+	{
+		if (!pHouse || pHouse->Defeated)
+			return;
+
+		auto const pExt = HouseExt::Fetch(pHouse);
+		auto& macro = ::GetMacroState(pHouse);
+		const int now = Unsorted::CurrentFrame;
+
+		for (auto const pTechno : TechnoClass::Array)
+		{
+			if (!pTechno || pTechno->InLimbo || !pTechno->IsAlive || !pTechno->Owner)
+				continue;
+
+			auto const pOwner = pTechno->Owner;
+
+			if (pOwner == pHouse || pHouse->IsAlliedWith(pOwner) || pOwner->IsNeutral()
+				|| NeuralAI::IsSpectatorHouse(pOwner))
+			{
+				continue;
+			}
+
+			const CellStruct cellCoords = pTechno->GetMapCoords();
+
+			if (!MapClass::Instance.CoordinatesLegal(cellCoords))
+				continue;
+
+			const bool isBuilding = (pTechno->WhatAmI() == AbstractType::Building);
+			const bool cellKnown = ::IsCellKnownToAI(pHouse, cellCoords);
+			const bool visibleNow = isBuilding
+				? (cellKnown || macro.SeenEnemyBuildings.count(pTechno->UniqueID) > 0)
+				: (cellKnown && pTechno->CloakState != CloakState::Cloaked);
+
+			if (!visibleNow)
+				continue;
+
+			if (pExt && pOwner->ArrayIndex >= 0 && pOwner->ArrayIndex < 32)
+				pExt->NeuralAI_ScoutedEnemyMask |= static_cast<int>(1u << pOwner->ArrayIndex);
+
+			if (cellKnown && pTechno->CloakState != CloakState::Cloaked)
+				macro.LastEnemySeenFrame = now;
+
+			::RecordEnemySighting(pHouse, pTechno);
+
+			if (::IsAirborneThreatTechno(pTechno) || ::AircraftSpawnOf(pTechno->GetTechnoType()))
+				::RecordAirThreatSighting(pHouse, pTechno);
+
+			if (isBuilding && cellKnown)
+				macro.SeenEnemyBuildings.insert(pTechno->UniqueID);
+		}
+
+		::RefreshAirThreatSummary(pHouse);
+		::RefreshOpponentModel(pHouse);
+	}
+
 	void RefreshV2MemoryCaches(HouseClass* pHouse) noexcept
 	{
 		if (!pHouse || pHouse->Defeated)
 			return;
 
+		SyncV2IntelToSharedMemory(pHouse);
 		::UpdateAirLossMemory(pHouse);
 		::UpdatePurposefulScouting(pHouse);
 		::UpdateResourceClaim(pHouse);
@@ -7310,6 +7366,92 @@ namespace NeuralAIv1Muscles
 	{
 		const ::NeuralOrderPriorityScope orderPriority { ::NeuralOrderPriority::Operation };
 		return ::OrderFootToEnter(pFoot, pEnterTarget);
+	}
+
+	bool OrderInfantryGarrisonCaptureForV2(HouseClass* pHouse, InfantryClass* pInf, BuildingClass* pBld) noexcept
+	{
+		if (!pHouse || !pInf || !pBld || !pInf->IsAlive || pInf->InLimbo || !pBld->IsAlive || pBld->InLimbo
+			|| !pInf->Type || !pInf->Type->Occupier || !pBld->Type || !pBld->Type->CanBeOccupied)
+		{
+			return false;
+		}
+
+		const int maxOcc = std::max(1, pBld->Type->MaxNumberOccupants);
+
+		if (pBld->Occupants.Count >= maxOcc)
+			return false;
+
+		if (pBld->Owner && !pBld->Owner->IsNeutral() && pBld->Owner != pHouse)
+			return false;
+
+		if ((pInf->CurrentMission == Mission::Capture || pInf->QueuedMission == Mission::Capture)
+			&& pInf->Destination == pBld)
+		{
+			return true;
+		}
+
+		const ::NeuralOrderPriorityScope orderPriority { ::NeuralOrderPriority::Operation };
+		const MovementZone soldierMoveZone = pInf->Type->MovementZone;
+		const int soldierZone = ::ObjectZone(pInf, soldierMoveZone);
+
+		if (soldierZone >= 0 && ::IsBuildingEnterableFromZone(pBld, soldierZone, soldierMoveZone))
+		{
+			if (pInf->DistanceFrom(pBld) > 12 * Unsorted::LeptonsPerCell)
+			{
+				const CellStruct bldCell = pBld->GetMapCoords();
+				const int bw = pBld->Type->GetFoundationWidth();
+				const int bh = pBld->Type->GetFoundationHeight(false);
+				const CellStruct soldierCell = pInf->GetMapCoords();
+				CellClass* pApproach = nullptr;
+				double approachDist = 1e9;
+
+				for (int dy = -1; dy <= bh; ++dy)
+				{
+					for (int dx = -1; dx <= bw; ++dx)
+					{
+						if (dx >= 0 && dx < bw && dy >= 0 && dy < bh)
+							continue;
+
+						const CellStruct c { static_cast<short>(bldCell.X + dx), static_cast<short>(bldCell.Y + dy) };
+						auto const pCell = MapClass::Instance.CoordinatesLegal(c) ? MapClass::Instance.TryGetCellAt(c) : nullptr;
+
+						if (!pCell || pCell->GetBuilding()
+							|| MapClass::Instance.GetMovementZoneType(c, soldierMoveZone, false) != soldierZone)
+						{
+							continue;
+						}
+
+						const double d = soldierCell.DistanceFrom(c) + (::IsPassageMouthCell(c) ? 1000.0 : 0.0);
+
+						if (d < approachDist)
+						{
+							approachDist = d;
+							pApproach = pCell;
+						}
+					}
+				}
+
+				if (!pApproach)
+					return false;
+
+				pInf->ClearMegaMissionData();
+				pInf->SetTarget(nullptr);
+				pInf->SetDestination(pApproach, true);
+				pInf->QueueMission(Mission::Move, false);
+				pInf->NextMission();
+				return true;
+			}
+
+			// YR drops Mission::Enter on occupied/owned garrisons; Mission::Capture enters and stacks up to MaxNumberOccupants.
+			pInf->ClearMegaMissionData();
+			pInf->SetTarget(nullptr);
+			pInf->SetDestination(pBld, true);
+			pInf->QueueMission(Mission::Capture, false);
+			pInf->NextMission();
+			return true;
+		}
+
+		return false;
 	}
 
 	void OrderAircraftAttack(AircraftClass* pAir, AbstractClass* pTarget) noexcept
@@ -8150,6 +8292,55 @@ namespace NeuralAIv1Muscles
 	int GetCoalitionTargetHouseForV2(HouseClass* pHouse) noexcept
 	{
 		return pHouse ? ::CoalitionTargetOf(pHouse) : -1;
+	}
+
+	void NoteCoalitionWaveForV2(HouseClass* pHouse, int targetHouseIdx) noexcept
+	{
+		if (!pHouse || targetHouseIdx < 0 || pHouse->ArrayIndex < 0 || pHouse->ArrayIndex >= 8)
+			return;
+
+		auto& coal = ::GetMacroState(pHouse).Coalition;
+
+		if (coal.Target >= 0 && coal.Target == targetHouseIdx)
+			coal.TargetWaves++;
+	}
+
+	void FormatDiplomacyTelemetryForV2(const HouseClass* pHouse, char* coalitionBuf, size_t coalitionCap,
+		char* truceBuf, size_t truceCap) noexcept
+	{
+		if (coalitionBuf && coalitionCap > 0u)
+			std::snprintf(coalitionBuf, coalitionCap, "0,-1,-1,0,0");
+
+		if (truceBuf && truceCap > 0u)
+			truceBuf[0] = '\0';
+
+		if (!pHouse || pHouse->ArrayIndex < 0 || pHouse->ArrayIndex >= 8)
+			return;
+
+		auto const& coal = ::GetMacroState(const_cast<HouseClass*>(pHouse)).Coalition;
+
+		if (coalitionBuf && coalitionCap > 0u)
+		{
+			std::snprintf(coalitionBuf, coalitionCap, "%d,%d,%d,%d,%d",
+				coal.ActiveFrames, coal.Target, coal.LastTarget, coal.Joined, coal.Declined);
+		}
+
+		if (truceBuf && truceCap > 0u)
+		{
+			size_t truceLen = 0u;
+
+			for (int p = 0; p < 8 && truceLen + 24u < truceCap; ++p)
+			{
+				if (::IsTacitTrucePartner(const_cast<HouseClass*>(pHouse), p))
+				{
+					const int written = std::snprintf(truceBuf + truceLen, truceCap - truceLen, "%s[%d,%d]",
+						truceLen ? "," : "", p, coal.TruceSinceFrame[p]);
+
+					if (written > 0)
+						truceLen += static_cast<size_t>(written);
+				}
+			}
+		}
 	}
 
 	bool MaySuperweaponHitForV2(HouseClass* pHouse, CellStruct cell) noexcept

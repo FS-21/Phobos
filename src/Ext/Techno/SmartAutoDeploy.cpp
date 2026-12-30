@@ -1175,10 +1175,12 @@ namespace SmartAutoDeploy
 			return false;
 
 		// The Neural AI deploys and packs up its siege units, dug-in infantry, and deployable bunkers
-		// itself (Micro.inl, slot 57); allow SmartAutoDeploy only for mobile Convert.Deploy / Convert.Undeploy
-		// mode-switching units so Tick Tanks and Artillery never fight slot 57 in a loop.
+		// itself (Micro.inl, slot 57); allow SmartAutoDeploy for mobile Convert.Deploy / Convert.Undeploy
+		// mode-switching units and airborne IsSimpleDeployer + DeployToLand artillery (e.g. Siege Chopper)
+		// so Tick Tanks and Artillery never fight slot 57 in a loop while SCHP still lands/takes off.
 		if (isAI && NeuralAI::IsEnabledForHouse(pOwner))
 		{
+			const auto pUnitType = abstract_cast<UnitTypeClass*, true>(pType);
 			const bool isMobileConvert = (pTypeExt->Convert_Deploy != nullptr || pTypeExt->Convert_Undeploy != nullptr)
 				&& pAltType != pType
 				&& pAltType->WhatAmI() != AbstractType::BuildingType
@@ -1186,8 +1188,14 @@ namespace SmartAutoDeploy
 				&& pType->DeploysInto == nullptr
 				&& !(pAltType->OpenTopped && pAltType->Passengers > 0)
 				&& !(pType->OpenTopped && pType->Passengers > 0);
+			const bool isSimpleDeployToLand = pUnitType != nullptr
+				&& pUnitType->IsSimpleDeployer
+				&& pUnitType->DeployToLand
+				&& pUnitType->DeployFire
+				&& pUnitType->DeploysInto == nullptr
+				&& !(pUnitType->OpenTopped && pUnitType->Passengers > 0);
 
-			if (!isMobileConvert)
+			if (!isMobileConvert && !isSimpleDeployToLand)
 				return false;
 		}
 

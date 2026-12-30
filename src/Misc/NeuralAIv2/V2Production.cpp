@@ -931,10 +931,21 @@ namespace NeuralAIv2
 
 			int bestRangeCells = 0;
 
+			const NavalTargetingType nt = pUnit->NavalTargeting;
+
 			for (int slot = 0; slot < 2; ++slot)
 			{
 				if (pUnit->LandTargeting == LandTargetingType::Land_Secondary && slot == 0)
 					continue;
+
+				// Slot 1 reserved by NavalTargeting for underwater/organic-only targets (e.g. DEST ASWLauncher)
+				// never bombards land targets.
+				if (slot == 1 && (nt == NavalTargetingType::Underwater_Secondary
+					|| nt == NavalTargetingType::Organic_Secondary
+					|| nt == NavalTargetingType::Naval_Primary))
+				{
+					continue;
+				}
 
 				const WeaponTypeClass* const pW = pUnit->GetWeapon(slot, false).WeaponType;
 
@@ -943,6 +954,13 @@ namespace NeuralAIv2
 
 				if (pW->Spawner)
 				{
+					if (!pUnit->Spawns
+						|| pUnit->Spawns->LandTargeting == LandTargetingType::Land_Not_OK
+						|| pUnit->Spawns->NavalTargeting == NavalTargetingType::Underwater_Only)
+					{
+						continue;
+					}
+
 					const int cells = std::max(0, pW->Range / Unsorted::LeptonsPerCell);
 
 					if (cells > bestRangeCells)
@@ -2460,7 +2478,8 @@ namespace NeuralAIv2
 		int knownHostileAirUnits = 0;
 		int liveSeenEnemyAirVal = 0;
 		int knownHostileGroundUnits = 0;
-		int scannedBombardBlds = 0;
+		int scannedBombardRealBlds = 0;
+		int scannedBombardCivBlds = 0;
 		bool hasUndefeatedHostile = false;
 
 		for (auto const pOther : HouseClass::Array)
@@ -2475,12 +2494,14 @@ namespace NeuralAIv2
 			break;
 		}
 
-		auto recordMinDistForWaterZone = [&](int wz, int distCells) noexcept
+		std::vector<std::pair<int, int>> minEnemyRealBldDistByWaterZone;
+
+		auto recordMinDistInto = [](std::vector<std::pair<int, int>>& vec, int wz, int distCells) noexcept
 		{
 			if (wz <= 1)
 				return;
 
-			for (auto& kv : minEnemyBldDistByWaterZone)
+			for (auto& kv : vec)
 			{
 				if (kv.first == wz)
 				{
@@ -2491,7 +2512,15 @@ namespace NeuralAIv2
 				}
 			}
 
-			minEnemyBldDistByWaterZone.emplace_back(wz, distCells);
+			vec.emplace_back(wz, distCells);
+		};
+
+		auto recordMinDistForWaterZone = [&](int wz, int distCells, bool isRealEnemyStructure) noexcept
+		{
+			recordMinDistInto(minEnemyBldDistByWaterZone, wz, distCells);
+
+			if (isRealEnemyStructure)
+				recordMinDistInto(minEnemyRealBldDistByWaterZone, wz, distCells);
 		};
 
 		auto lookupMinDistForWaterZone = [&](int wz) noexcept -> int
@@ -2499,7 +2528,11 @@ namespace NeuralAIv2
 			if (wz <= 1)
 				return INT32_MAX;
 
-			for (auto const& kv : minEnemyBldDistByWaterZone)
+			const auto& activeMap = !minEnemyRealBldDistByWaterZone.empty()
+				? minEnemyRealBldDistByWaterZone
+				: minEnemyBldDistByWaterZone;
+
+			for (auto const& kv : activeMap)
 			{
 				if (kv.first == wz)
 					return kv.second;
@@ -2563,9 +2596,26 @@ namespace NeuralAIv2
 				if (wz > 1 && knownEnemyNavalCells.size() < 32)
 					knownEnemyNavalCells.emplace_back(bc, wz);
 			}
-			else if (scannedBombardBlds < 40)
+			else
 			{
-				++scannedBombardBlds;
+				const bool isCivilianGarrison = pBld->Type->TechLevel < 0
+					&& pBld->Type->CanBeOccupied
+					&& !pBld->Type->ConstructionYard
+					&& pBld->Type->Factory == AbstractType::None
+					&& !pBld->Type->Refinery
+					&& !pBld->Type->ResourceDestination
+					&& !pBld->Type->IsBaseDefense;
+
+				if ((isCivilianGarrison && scannedBombardCivBlds >= 16)
+					|| (!isCivilianGarrison && scannedBombardRealBlds >= 40))
+				{
+					continue;
+				}
+
+				if (isCivilianGarrison)
+					++scannedBombardCivBlds;
+				else
+					++scannedBombardRealBlds;
 				const CellStruct bc = pBld->GetMapCoords();
 
 				for (int dy = -24; dy <= 24; dy += 3)
@@ -2585,7 +2635,7 @@ namespace NeuralAIv2
 						const int wz = MapClass::Instance.GetMovementZoneType(wc, MovementZone::Water, false);
 
 						if (wz > 1 && NeuralAIv1Muscles::IsUsefulWaterCellForV2(wc))
-							recordMinDistForWaterZone(wz, IntegerSqrtFloorV2(d2));
+							recordMinDistForWaterZone(wz, IntegerSqrtFloorV2(d2), !isCivilianGarrison);
 					}
 				}
 			}
@@ -2706,6 +2756,7 @@ namespace NeuralAIv2
 
 		// Propagate naval reachability across destroyable low bridges (a fleet can blow a low bridge to pass through)
 		NeuralAIv1Muscles::ExpandDestroyableLowBridgeZonesForV2(pHouse, enemyNavalWaterZones, minEnemyBldDistByWaterZone);
+		NeuralAIv1Muscles::ExpandDestroyableLowBridgeZonesForV2(pHouse, enemyNavalWaterZones, minEnemyRealBldDistByWaterZone);
 
 		// Compute longest real ground-bombardment range among naval units our house can build (or owns)
 		int maxHouseShipLandRange = 0;
@@ -4805,6 +4856,11 @@ namespace NeuralAIv2
 							: std::min(facCatCaps[2], ecoIslandYards);
 						int maxYards = contestWaterOrBeachhead ? islandYardCap : maxNonIslandYards;
 
+						// Never scale to 10 shipyards inside an enclosed canal/basin that connects to neither
+						// the enemy fleet nor a water-crossing island route (allow expansion only in a new basin).
+						if (!anyShipyardReachesEnemyNavy && !mapNeedsWaterTransport && !plannedInUncoveredBasin)
+							maxYards = std::min(maxYards, 2);
+
 						if (plannedInUncoveredBasin)
 							maxYards = std::max(maxYards, std::min(6, pHouse->NumShipyards + 1));
 
@@ -6275,10 +6331,13 @@ namespace NeuralAIv2
 							// When there is zero enemy navy in our Shipyards' reachable water zone(s), compare
 							// each ship's real INI land-bombardment range directly against min water->enemy distance
 							// (bestShipyardMinEnemyBldDist <= landRange + 1). Pure anti-ship ships (landRange == 0)
-							// are excluded unless providing limited AA defense against active enemy air.
+							// are excluded unless providing limited AA defense against active enemy air. Also cap
+							// closed-canal shore-bombardment fleets at 12 vessels so floating cash builds ground/air armies.
 							if (!anyShipyardReachesEnemyNavy && knownHostileBuildings > 0)
 							{
-								const bool canShellEnemy = landRange > 0 && bestShipyardMinEnemyBldDist <= landRange + 1;
+								const bool canShellEnemy = landRange > 0
+									&& bestShipyardMinEnemyBldDist <= landRange + 1
+									&& ownedNavalCombatShips < 12;
 								const bool allowDefensiveAA = enemyAirPresent && CanUnitShootAirV2(pUnit) && ownedNavalAABoats < 3;
 								const bool allowCoastalEscort = (anyShipyardReachesEnemyShore || enemyNavalIntelPresent)
 									&& ownedNavalCombatShips < 4;
@@ -6956,7 +7015,10 @@ namespace NeuralAIv2
 							|| enemyNavalIntelPresent || seaBlockadedOrContested);
 					const bool onlyPureAntiShipCapped = hasPureAntiShipWarship && !hasNonPureAntiShipWarship
 						&& ownedPureAntiShipCount >= 4 && ownedPureAntiShipVal >= pureAntiShipBudget;
+					const bool navalAlreadyDominant = ownedNavalCombatShips >= 24
+						&& ownNavalPower >= knownEnemyNavalVal * 2;
 					const bool floatingCashNoWait = q3NeedsActiveBuild && !onlyPureAntiShipCapped
+						&& !navalAlreadyDominant
 						&& hasCashOrIncome && !outPool.InBlackout
 						&& !savingForSoleMcv && money >= q3NoWaitFloor && minShipCost <= money;
 					const bool noWait = urgentFerryNoWait || counterFleetNoWait || floatingCashNoWait;
