@@ -782,6 +782,46 @@ namespace NeuralAIv2
 				|| pDepBld->MovementZone == MovementZone::Water);
 		}
 
+		// Generic INI-driven long-range ground siege artillery detector (e.g. V3, AHOWI, JUGG,
+		// ART2, BEAMARTILLERY, SREF, TELE, ROBOTBASILISK): excludes naval ships, aircraft/flyers,
+		// transports, harvesters, and unarmed base deployers while including deployable artillery.
+		bool IsLongRangeGroundArtilleryV2(const UnitTypeClass* pUnit) noexcept
+		{
+			if (!pUnit || pUnit->Naval || pUnit->Harvester || pUnit->ResourceGatherer || pUnit->Weeder
+				|| pUnit->Enslaves != nullptr || IsBaseDeployerUnitV2(pUnit)
+				|| (pUnit->DeploysInto && pUnit->DeploysInto->ConstructionYard)
+				|| IsTransportUnitV2(pUnit) || IsUnitCarryallV2(pUnit)
+				|| pUnit->ConsideredAircraft || pUnit->BalloonHover || pUnit->JumpJet
+				|| pUnit->MovementZone == MovementZone::Fly)
+			{
+				return false;
+			}
+
+			for (int i = 0; i < 2; ++i)
+			{
+				auto const* const pW = pUnit->GetWeapon(i, false).WeaponType;
+
+				if (!pW)
+					continue;
+
+				const bool hitsGround = !pW->Projectile || pW->Projectile->AG;
+
+				if (!hitsGround)
+					continue;
+
+				if (pW->Spawner || pW->Range >= 10 * Unsorted::LeptonsPerCell)
+				{
+					if (pW->Spawner || IsRealOffensiveWeaponV2(pW)
+						|| (pW->Warhead && pW->Warhead->IsLocomotor))
+					{
+						return true;
+					}
+				}
+			}
+
+			return false;
+		}
+
 		bool CanInfantryCrossWaterSelfV2(const InfantryTypeClass* pInf) noexcept
 		{
 			if (!pInf)
@@ -1773,12 +1813,20 @@ namespace NeuralAIv2
 								if (pUnit->Harvester || pUnit->ResourceGatherer || pUnit->Weeder || pUnit->Enslaves != nullptr)
 									hasHarvester = true;
 
-								if (!IsTransportUnitV2(pUnit) && !pUnit->DeploysInto && CanUnitShootAirV2(pUnit))
+								if (!IsTransportUnitV2(pUnit) && !IsBaseDeployerUnitV2(pUnit)
+									&& !(pUnit->DeploysInto && pUnit->DeploysInto->ConstructionYard)
+									&& CanUnitShootAirV2(pUnit))
+								{
 									hasMobileAA = true;
+								}
 
 								const V2RoleId role = GetCachedRoleId(pUnit);
 
-								if (role == V2RoleId::MBT)
+								if (IsLongRangeGroundArtilleryV2(pUnit))
+								{
+									hasArtillery = true;
+								}
+								else if (role == V2RoleId::MBT)
 								{
 									if (sel.Cost >= 1300)
 										hasHeavyMbt = true;
@@ -1899,17 +1947,24 @@ namespace NeuralAIv2
 								if (!hasHarvester && isHarv && betterEssentialPick(i, bestHarvIdx))
 									bestHarvIdx = i;
 
-								if (!hasMobileAA && !isHarv && !IsTransportUnitV2(pUnit) && !pUnit->DeploysInto
+								if (!hasMobileAA && !isHarv && !IsTransportUnitV2(pUnit) && !IsBaseDeployerUnitV2(pUnit)
+									&& !(pUnit->DeploysInto && pUnit->DeploysInto->ConstructionYard)
 									&& CanUnitShootAirV2(pUnit) && betterEssentialPick(i, bestMobAAIdx))
 								{
 									bestMobAAIdx = i;
 								}
 
-								if (!isHarv && !IsTransportUnitV2(pUnit) && !pUnit->DeploysInto)
+								if (!isHarv && !IsTransportUnitV2(pUnit) && !IsBaseDeployerUnitV2(pUnit)
+									&& !(pUnit->DeploysInto && pUnit->DeploysInto->ConstructionYard))
 								{
 									const V2RoleId role = GetCachedRoleId(pUnit);
 
-									if (role == V2RoleId::MBT)
+									if (!hasArtillery && IsLongRangeGroundArtilleryV2(pUnit)
+										&& betterHeavyPick(i, bestArtyIdx))
+									{
+										bestArtyIdx = i;
+									}
+									else if (role == V2RoleId::MBT)
 									{
 										if (!hasFastMbt && rawReal[i].Cost < 1300 && betterEssentialPick(i, bestFastMbtIdx))
 											bestFastMbtIdx = i;
@@ -1917,8 +1972,8 @@ namespace NeuralAIv2
 										if (!hasHeavyMbt && rawReal[i].Cost >= 1300 && betterHeavyPick(i, bestHeavyMbtIdx))
 											bestHeavyMbtIdx = i;
 									}
-									else if (!hasArtillery && role == V2RoleId::ArtillerySiege
-										&& betterHeavyPick(i, bestArtyIdx))
+									else if (!hasArtillery && bestArtyIdx >= rawReal.size()
+										&& role == V2RoleId::ArtillerySiege && betterHeavyPick(i, bestArtyIdx))
 									{
 										bestArtyIdx = i;
 									}
@@ -2417,8 +2472,12 @@ namespace NeuralAIv2
 			&& Unsorted::CurrentFrame >= 5400
 			&& graph.NodeStats[0].FogFairOreVal <= 1200;
 
+		int knownEnemyGroundDefVal = 0;
+
 		for (uint8_t ni = 0u; ni < graphNodes; ++ni)
 		{
+			knownEnemyGroundDefVal += std::max<int>(0, graph.NodeStats[ni].EnemyGroundDefVal);
+
 			if (graph.NodeStats[ni].EnemyAirVal > 0)
 			{
 				enemyAirPresent = true;
@@ -2926,6 +2985,7 @@ namespace NeuralAIv2
 		int knownUncapturedCashTechs = 0;
 		int ownedResourceGenBlds = 0;
 		int ownedBuildableResourceGenBlds = 0;
+		int ownedLongRangeArtyVehs = 0;
 		int maxEnemyKnownResGen = 0;
 		std::array<int, MAX_HOUSES> enemyKnownResGenByHouse {};
 		bool hasKnownHostileImmuneCapturable = false;
@@ -2933,8 +2993,16 @@ namespace NeuralAIv2
 
 		for (auto const pOwnBld : pHouse->Buildings)
 		{
-			if (pOwnBld && pOwnBld->IsAlive && !pOwnBld->InLimbo && pOwnBld->Type
-				&& HasResourceProductionV2(pOwnBld->Type))
+			if (!pOwnBld || !pOwnBld->IsAlive || pOwnBld->InLimbo || !pOwnBld->Type)
+				continue;
+
+			if (pOwnBld->Type->UndeploysInto != nullptr
+				&& IsLongRangeGroundArtilleryV2(pOwnBld->Type->UndeploysInto))
+			{
+				++ownedLongRangeArtyVehs;
+			}
+
+			if (HasResourceProductionV2(pOwnBld->Type))
 			{
 				++ownedResourceGenBlds;
 
@@ -3147,6 +3215,9 @@ namespace NeuralAIv2
 				if (!pUnit->Type->Naval && !IsUnitCarryallV2(pUnit->Type))
 					ownedMobileAAVehs++;
 			}
+
+			if (IsLongRangeGroundArtilleryV2(pUnit->Type))
+				++ownedLongRangeArtyVehs;
 
 			if (IsUnitCarryallV2(pUnit->Type))
 			{
@@ -6691,6 +6762,48 @@ namespace NeuralAIv2
 							std::erase_if(vehLegal, [](const V2CandEntry& e)
 							{
 								return !e.IsInProgress && !CanUnitShootAirV2(e.Type);
+							});
+						}
+					}
+
+					// Combined-Arms Siege Artillery Floor: once a frontline vehicle core exists (>= 6
+					// combat vehicles) and enemy defenses/fortified structures are present, maintain
+					// 2..10 long-range siege artillery units (<= 25% of vehicle fleet, e.g. V3, JUGG,
+					// ART2, BEAMARTILLERY, SREF, TELE, AHOWI, ROBOTBASILISK) when home isn't under heavy attack.
+					const int desiredSiegeArty = (ownedCombatVehs >= 6
+							&& (knownEnemyGroundDefVal >= 1200 || knownHostileLandProdOrDefBlds >= 5))
+						? std::clamp(2 + knownEnemyGroundDefVal / 1800, 2, std::min(10, ownedCombatVehs / 4))
+						: 0;
+					const bool activeCombatNeedArty = desiredSiegeArty > 0
+						&& !needSoleMcv && !savingForSoleMcv && !harvStarveUnlockQ2
+						&& !(remnantNeedAntiSub && homeQuietForRemnant)
+						&& !(remnantNeedAntiAir && homeQuietForRemnant)
+						&& !activeCombatNeedAAVeh
+						&& !homeUnderHeavyThreat
+						&& ownedLongRangeArtyVehs < desiredSiegeArty;
+
+					if (activeCombatNeedArty && !vehLegal.empty())
+					{
+						bool hasBuildArtyVeh = false;
+
+						for (auto const& e : vehLegal)
+						{
+							if (e.Type && e.Type->WhatAmI() == AbstractType::UnitType
+								&& IsLongRangeGroundArtilleryV2(static_cast<const UnitTypeClass*>(e.Type))
+								&& e.Cost <= std::max(money, 1800))
+							{
+								hasBuildArtyVeh = true;
+								break;
+							}
+						}
+
+						if (hasBuildArtyVeh)
+						{
+							std::erase_if(vehLegal, [](const V2CandEntry& e)
+							{
+								return !e.IsInProgress
+									&& (!e.Type || e.Type->WhatAmI() != AbstractType::UnitType
+										|| !IsLongRangeGroundArtilleryV2(static_cast<const UnitTypeClass*>(e.Type)));
 							});
 						}
 					}
