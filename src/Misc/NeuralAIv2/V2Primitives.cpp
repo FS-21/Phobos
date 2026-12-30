@@ -2029,6 +2029,44 @@ namespace NeuralAIv2
 				|| pUnit->Type->ResourceGatherer || pUnit->Type->Enslaves != nullptr);
 		}
 
+		inline bool IsSurfaceNavalSiegeShipV2(const TechnoTypeClass* pType) noexcept
+		{
+			if (!pType || pType->WhatAmI() != AbstractType::UnitType)
+				return false;
+
+			auto const pUT = static_cast<const UnitTypeClass*>(pType);
+
+			if (!pUT->Naval || pUT->Underwater || pUT->Insignificant || pUT->Immune || pUT->Passengers > 0)
+				return false;
+
+			const WeaponTypeClass* const pPrimary = pUT->GetWeapon(0, false).WeaponType;
+
+			if (pUT->Spawns != nullptr && pPrimary && pPrimary->Spawner)
+				return true;
+
+			if (pUT->LandTargeting == LandTargetingType::Land_Not_OK)
+				return false;
+
+			for (int slot = 0; slot < 2; ++slot)
+			{
+				if (pUT->LandTargeting == LandTargetingType::Land_Secondary && slot == 0)
+					continue;
+
+				const WeaponTypeClass* const pW = pUT->GetWeapon(slot, false).WeaponType;
+
+				if (!pW || pW->Damage <= 1)
+					continue;
+
+				if (pW->Projectile && pW->Projectile->AA && !pW->Projectile->AG)
+					continue;
+
+				if (pW->Range >= 10 * Unsorted::LeptonsPerCell)
+					return true;
+			}
+
+			return false;
+		}
+
 		inline bool IsClosedAssaultTransportTypeV2(const TechnoTypeClass* pType) noexcept
 		{
 			if (!pType || pType->OpenTopped || pType->Gunner || pType->Passengers <= 0 || pType->Naval)
@@ -2374,6 +2412,51 @@ namespace NeuralAIv2
 			const int32_t combatVal = GetCombatValueV2(pType, false);
 			const int32_t costVal = pType->Cost > 0 ? pType->Cost : 100;
 			return combatVal > costVal ? combatVal : costVal;
+		}
+
+		TechnoClass* FindBestSurfaceNavalSiegeNearV2(HouseClass* pHouse, CellStruct anchorCell,
+			CellStruct homeCell, int maxRange) noexcept
+		{
+			if (!pHouse || anchorCell == CellStruct::Empty)
+				return nullptr;
+
+			TechnoClass* pBest = nullptr;
+			int32_t bestScore = INT32_MIN;
+			DWORD bestUid = 0u;
+
+			for (auto const pUnit : UnitClass::Array)
+			{
+				if (!pUnit || !pUnit->IsAlive || pUnit->InLimbo || !pUnit->Type
+					|| !pUnit->Owner || !IsHostileHouse(pHouse, pUnit->Owner))
+				{
+					continue;
+				}
+
+				if (!IsSurfaceNavalSiegeShipV2(pUnit->Type))
+					continue;
+
+				if (IsHostileTechnoHiddenV2(pHouse, pUnit))
+					continue;
+
+				const CellStruct tc = pUnit->GetMapCoords();
+
+				if (ManhattanDist(tc, anchorCell) > maxRange || !IsCellKnownToV2(pHouse, tc))
+					continue;
+
+				const bool nearHome = homeCell != CellStruct::Empty && ManhattanDist(tc, homeCell) <= 34;
+				int32_t score = UnitValueEstimate(pUnit->Type) + (nearHome ? 7000 : 5500);
+				score -= NeuralAIv1Muscles::AirStrikeRiskAt(pHouse, tc) * 16;
+				score -= ManhattanDist(tc, anchorCell) * 16;
+
+				if (!pBest || score > bestScore || (score == bestScore && pUnit->UniqueID < bestUid))
+				{
+					pBest = pUnit;
+					bestScore = score;
+					bestUid = pUnit->UniqueID;
+				}
+			}
+
+			return pBest;
 		}
 
 		CellStruct SafeNodeCell(const V2SpatialGraph& graph, uint8_t nodeId) noexcept
@@ -8333,6 +8416,47 @@ namespace NeuralAIv2
 			}
 		}
 
+		// Mark coastal/home nodes within air-strike reach of known enemy surface naval siege/spawner ships
+		uint32_t enemySurfaceSiegeAirNodeMask = 0u;
+
+		if (hasAir)
+		{
+			for (auto const pUnit : UnitClass::Array)
+			{
+				if (!pUnit || !pUnit->IsAlive || pUnit->InLimbo || !pUnit->Type
+					|| !pUnit->Owner || !IsHostileHouse(pHouse, pUnit->Owner))
+				{
+					continue;
+				}
+
+				if (!IsSurfaceNavalSiegeShipV2(pUnit->Type) || IsHostileTechnoHiddenV2(pHouse, pUnit))
+					continue;
+
+				const CellStruct uc = pUnit->GetMapCoords();
+
+				if (!IsCellKnownToV2(pHouse, uc))
+					continue;
+
+				uint8_t bestNode = V2InvalidNode;
+				int bestDist = 29;
+
+				for (uint8_t ni = 0u; ni < nCount; ++ni)
+				{
+					const CellStruct nc { graph.NodeMeta[ni].CellX, graph.NodeMeta[ni].CellY };
+					const int d = ManhattanDist(uc, nc);
+
+					if (d < bestDist)
+					{
+						bestDist = d;
+						bestNode = ni;
+					}
+				}
+
+				if (bestNode < nCount)
+					enemySurfaceSiegeAirNodeMask |= (1u << bestNode);
+			}
+		}
+
 		uint32_t reachableNonHomeAttackNodes = 0u;
 		uint32_t reachableNonHomeScoutNodes = 0u;
 		CellStruct firstCrossWaterGoalCell = CellStruct::Empty;
@@ -8756,7 +8880,7 @@ namespace NeuralAIv2
 			}
 
 			if (activeAirCount < maxSimultaneousAir && (activeAirNodeMask & bit) == 0u
-				&& (hasEnemy || stats.OwnUnderAttackUrgency > 0))
+				&& (hasEnemy || stats.OwnUnderAttackUrgency > 0 || (enemySurfaceSiegeAirNodeMask & bit) != 0u))
 			{
 				airNodes |= bit;
 			}
@@ -10105,8 +10229,9 @@ namespace NeuralAIv2
 
 					const bool isHarvUnit = !isBuilding && pTech->WhatAmI() == AbstractType::Unit
 						&& IsHarvesterUnit(static_cast<const FootClass*>(pTech));
+					const bool isSurfaceNavalSiege = !isBuilding && !isHarvUnit && IsSurfaceNavalSiegeShipV2(pType);
 					const CellStruct tc = pTech->GetMapCoords();
-					const int maxRange = isHarvUnit ? 20 : 18;
+					const int maxRange = isSurfaceNavalSiege ? 28 : (isHarvUnit ? 20 : 18);
 
 					if (ManhattanDist(tc, anchorCell) > maxRange)
 						continue;
@@ -10114,10 +10239,10 @@ namespace NeuralAIv2
 					if (isBuilding && !IsEnemyBuildingKnownToV2(pHouse, static_cast<const BuildingClass*>(pTech)))
 						continue;
 
-					if (isHarvUnit && !IsCellKnownToV2(pHouse, tc))
+					if ((isHarvUnit || isSurfaceNavalSiege) && !IsCellKnownToV2(pHouse, tc))
 						continue;
 
-					if (!isBuilding && !isHarvUnit && !IsCellInSightOfV2(pHouse, tc))
+					if (!isBuilding && !isHarvUnit && !isSurfaceNavalSiege && !IsCellInSightOfV2(pHouse, tc))
 						continue;
 
 					if (!isBuilding && IsHostileTechnoHiddenV2(pHouse, pTech))
@@ -10154,6 +10279,11 @@ namespace NeuralAIv2
 							score += 3500;
 						else if (pBT->Refinery || pBT->ResourceDestination || pBT->ProduceCashAmount > 0)
 							score += 3000;
+					}
+					else if (isSurfaceNavalSiege)
+					{
+						const bool nearHomeBase = homeCell != CellStruct::Empty && ManhattanDist(tc, homeCell) <= 34;
+						score += nearHomeBase ? 7000 : 5500;
 					}
 					else if (isHarvUnit)
 					{
@@ -11123,21 +11253,34 @@ namespace NeuralAIv2
 								&& (pNearBld->Type->ToProtect
 									|| pNearBld->Type->ConstructionYard
 									|| pNearBld->Type->SuperWeapon != -1);
+							TechnoClass* pSiegeShip = nullptr;
 							TechnoClass* pExposedHarv = nullptr;
 
 							if (!isTopKeyBld)
 							{
-								if (TechnoClass* const pEcoCand = FindBestEnemyEcoTargetV2(pHouse, pFoot, task.AnchorCell, 20, true))
+								pSiegeShip = FindBestSurfaceNavalSiegeNearV2(pHouse, task.AnchorCell, SafeNodeCell(graph, 0u), 28);
+
+								if (!pSiegeShip)
 								{
-									if (pEcoCand->WhatAmI() == AbstractType::Unit
-										&& CountKnownEnemyAANearCellV2(pHouse, pEcoCand->GetMapCoords(), 12) <= 1)
+									if (TechnoClass* const pEcoCand = FindBestEnemyEcoTargetV2(pHouse, pFoot, task.AnchorCell, 20, true))
 									{
-										pExposedHarv = pEcoCand;
+										if (pEcoCand->WhatAmI() == AbstractType::Unit
+											&& CountKnownEnemyAANearCellV2(pHouse, pEcoCand->GetMapCoords(), 12) <= 1)
+										{
+											pExposedHarv = pEcoCand;
+										}
 									}
 								}
 							}
 
-							if (pExposedHarv)
+							if (pSiegeShip)
+							{
+								V2SyncArchiveTarget(pFoot, pSiegeShip->GetMapCoords());
+								NeuralAIv1Muscles::OrderFootAttack(pFoot, pSiegeShip);
+								++airStillFlying;
+								anyActiveProgress = true;
+							}
+							else if (pExposedHarv)
 							{
 								V2SyncArchiveTarget(pFoot, pExposedHarv->GetMapCoords());
 								NeuralAIv1Muscles::OrderFootAttack(pFoot, pExposedHarv);
