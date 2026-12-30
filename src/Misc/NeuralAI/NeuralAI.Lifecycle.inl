@@ -1,4 +1,4 @@
-// NeuralAI.Lifecycle.inl: Lifecycle: command line, base model, backpack, scenario start / end, headless frame tick.
+// NeuralAI.Lifecycle.inl: Lifecycle: command line, base model, auxiliary tables, scenario start / end, headless frame tick.
 // Part of NeuralAI.cpp (included in order; one translation unit).
 
 bool NeuralAI::V2ExclusiveHeadless = false;
@@ -440,108 +440,6 @@ void NeuralAI::EnsureBaseModelLoaded(bool mayWrite)
 	}
 }
 
-bool NeuralAI::LoadBackpackFile(const char* pPath, AIBackpackFile& outBackpack, bool requireSignature)
-{
-	HANDLE hFile = CreateFileA(
-		pPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-
-	if (hFile == INVALID_HANDLE_VALUE)
-		return false;
-
-	LARGE_INTEGER fileSize {};
-	if (!GetFileSizeEx(hFile, &fileSize))
-	{
-		CloseHandle(hFile);
-		return false;
-	}
-
-	constexpr size_t HeaderBytes = offsetof(AIBackpackFile, Entries);
-	constexpr size_t LegacyTotalBytes = HeaderBytes + AIBackpackFile::LegacyEntryCapacity * sizeof(AIBackpackEntry);
-	constexpr size_t FullTotalBytes = sizeof(AIBackpackFile);
-
-	AIBackpackFile loaded = {};
-	DWORD bytesRead = 0;
-	bool valid = false;
-
-	if (static_cast<size_t>(fileSize.QuadPart) == FullTotalBytes)
-	{
-		valid = ReadFile(hFile, &loaded, static_cast<DWORD>(FullTotalBytes), &bytesRead, NULL)
-			&& bytesRead == FullTotalBytes
-			&& std::memcmp(loaded.Magic, "PHOBOSBP", 8) == 0
-			&& (loaded.SchemaVersion == 4 || loaded.SchemaVersion == 3);
-		if (valid)
-			loaded.SchemaVersion = 4;
-	}
-	else if (static_cast<size_t>(fileSize.QuadPart) == LegacyTotalBytes)
-	{
-		valid = ReadFile(hFile, &loaded, static_cast<DWORD>(LegacyTotalBytes), &bytesRead, NULL)
-			&& bytesRead == LegacyTotalBytes
-			&& std::memcmp(loaded.Magic, "PHOBOSBP", 8) == 0
-			&& loaded.SchemaVersion == 3;
-		if (valid)
-			loaded.SchemaVersion = 4;
-	}
-
-	CloseHandle(hFile);
-
-	if (valid)
-	{
-		if (requireSignature && loaded.BaseSignature != NeuralAI::CurrentBaseSignature)
-			loaded.BaseSignature = NeuralAI::CurrentBaseSignature;
-
-		outBackpack = loaded;
-	}
-
-	return valid;
-}
-
-// Reads a training policy handed over by the AI Trainer through a named page-file
-// mapping (RAM only), so per-match policies never touch the SSD.
-static bool LoadBackpackFromSharedMemory(const char* pName, AIBackpackFile& outBackpack)
-{
-	HANDLE hMapping = OpenFileMappingA(FILE_MAP_READ, FALSE, pName);
-
-	if (!hMapping)
-		return false;
-
-	constexpr size_t HeaderBytes = offsetof(AIBackpackFile, Entries);
-	constexpr size_t LegacyTotalBytes = HeaderBytes + AIBackpackFile::LegacyEntryCapacity * sizeof(AIBackpackEntry);
-	bool valid = false;
-
-	if (auto const pHdrView = static_cast<const uint8_t*>(MapViewOfFile(hMapping, FILE_MAP_READ, 0, 0, HeaderBytes)))
-	{
-		uint32_t schema = 0;
-		bool magicOk = (std::memcmp(pHdrView, "PHOBOSBP", 8) == 0);
-		std::memcpy(&schema, pHdrView + 8, sizeof(uint32_t));
-		UnmapViewOfFile(pHdrView);
-
-		if (magicOk && schema == 4)
-		{
-			if (auto const pView = static_cast<const uint8_t*>(MapViewOfFile(hMapping, FILE_MAP_READ, 0, 0, sizeof(AIBackpackFile))))
-			{
-				std::memcpy(&outBackpack, pView, sizeof(AIBackpackFile));
-				UnmapViewOfFile(pView);
-				valid = true;
-			}
-		}
-		else if (magicOk && schema == 3)
-		{
-			if (auto const pView = static_cast<const uint8_t*>(MapViewOfFile(hMapping, FILE_MAP_READ, 0, 0, LegacyTotalBytes)))
-			{
-				std::memset(&outBackpack, 0, sizeof(AIBackpackFile));
-				std::memcpy(&outBackpack, pView, LegacyTotalBytes);
-				outBackpack.SchemaVersion = 4;
-				UnmapViewOfFile(pView);
-				valid = true;
-			}
-		}
-	}
-
-	CloseHandle(hMapping);
-
-	return valid;
-}
-
 // Context routing tables (see NeuralContextRouting). Headless training: the challenger's and the
 // opponent's from the trainer's RAM handoff, slot files as fallback; the opponent shares the
 // challenger's when it has none. Otherwise Resources\AI\ai_context.dat (or AI\ai_context.dat).
@@ -789,25 +687,12 @@ static const uint8_t* SelectHouseBaseModel(
 	return pSharedBaseView;
 }
 
-const AIBackpackFile& NeuralAI::PolicyFor(const HouseClass* pHouse)
-{
-	if (NeuralAI::HeadlessMode && NeuralAI::OpponentLoaded)
-	{
-		auto const pExt = HouseExt::TryFetch(pHouse);
-
-		if (pExt && pExt->NeuralAI_PolicySlot == 1)
-			return NeuralAI::OpponentBackpack;
-	}
-
-	return NeuralAI::Backpack;
-}
-
-// Where the learned data of this match came from, for the saved game load log line.
-static const char* LastBackpackSource = "none";
+// Where the read-only auxiliary tables of this match came from, for the saved game load log line.
+static const char* LastAuxTablesSource = "none";
 
 // onLoad is true on a saved game load: humans are counted without HouseClass::Observer (not saved, and set by the spawner
-// only on the local client after the load), and an invalid backpack is never written back.
-void NeuralAI::LoadOrResetBackpack(bool onLoad)
+// only on the local client after the load). Read-only only: the game never writes back learned files.
+void NeuralAI::LoadAuxiliaryTables(bool onLoad)
 {
 	if (NeuralAI::V2ExclusiveHeadless)
 		return;
@@ -839,13 +724,15 @@ void NeuralAI::LoadOrResetBackpack(bool onLoad)
 	OpponentKnobTable = NeuralKnobTable {};
 	IntentPlan = NeuralIntentPlan {};
 	OpponentIntentPlan = NeuralIntentPlan {};
+	MapClassLoaded = false;
+	MapClassApplied = false;
+	ActiveMapClassBias.fill(0);
 
-	// Campaign and standard Multiplayer use only the shared deterministic base
-	// brain.
+	// Campaign and standard Multiplayer use only the shared deterministic base brain.
 	if (SessionClass::IsCampaign())
 	{
-		NeuralAI::AllowBackpackInference = false;
-		LastBackpackSource = "none (campaign)";
+		NeuralAI::AllowAuxTables = false;
+		LastAuxTablesSource = "none (campaign)";
 
 		return;
 	}
@@ -861,57 +748,16 @@ void NeuralAI::LoadOrResetBackpack(bool onLoad)
 
 		if (humanCount > 1)
 		{
-			NeuralAI::AllowBackpackInference = false;
-			LastBackpackSource = "none (several humans)";
+			NeuralAI::AllowAuxTables = false;
+			LastAuxTablesSource = "none (several humans)";
 			return;
 		}
 	}
 
-	// In headless training the trainer owns both policy files: they are loaded
-	// verbatim and never written back
+	// In headless training the trainer owns all read-only tables and slot base overrides.
 	if (NeuralAI::HeadlessMode)
 	{
 		char policyPath[MAX_PATH];
-
-		std::memset(&NeuralAI::Backpack, 0, sizeof(AIBackpackFile));
-
-		std::memcpy(NeuralAI::Backpack.Magic, "PHOBOSBP", 8);
-
-		NeuralAI::Backpack.SchemaVersion = 4;
-
-		NeuralAI::Backpack.BaseSignature = NeuralAI::CurrentBaseSignature;
-
-		NeuralAI::Backpack.EstimatedELO = 1200;
-
-		// Prefer the trainer's RAM handoff; policy files are the legacy fallback.
-		std::snprintf(policyPath, sizeof(policyPath), "Local\\PhobosAIPolicy_%d", NeuralAI::TrainSlotIndex);
-
-		bool challengerLoaded = LoadBackpackFromSharedMemory(policyPath, NeuralAI::Backpack);
-		const bool challengerFromShm = challengerLoaded;
-
-		if (!challengerLoaded)
-		{
-			std::snprintf(
-				policyPath, sizeof(policyPath), "Resources\\AI\\ai_backpack_slot_%d.dat", NeuralAI::TrainSlotIndex);
-
-			challengerLoaded = NeuralAI::LoadBackpackFile(policyPath, NeuralAI::Backpack, false);
-		}
-
-		std::memcpy(&NeuralAI::OpponentBackpack, &NeuralAI::Backpack, sizeof(AIBackpackFile));
-
-		std::snprintf(policyPath, sizeof(policyPath), "Local\\PhobosAIPolicyOpp_%d", NeuralAI::TrainSlotIndex);
-
-		NeuralAI::OpponentLoaded = LoadBackpackFromSharedMemory(policyPath, NeuralAI::OpponentBackpack);
-
-		if (!NeuralAI::OpponentLoaded)
-		{
-			std::snprintf(
-				policyPath, sizeof(policyPath), "Resources\\AI\\ai_backpack_opp_slot_%d.dat", NeuralAI::TrainSlotIndex);
-
-			NeuralAI::OpponentLoaded = NeuralAI::LoadBackpackFile(policyPath, NeuralAI::OpponentBackpack, false);
-		}
-
-		Debug::Log("[NeuralAI] Headless policy source: %s\n", challengerFromShm ? "shared memory" : "files");
 
 		LoadContextRoutingTables();
 		LoadKnobTables();
@@ -931,30 +777,18 @@ void NeuralAI::LoadOrResetBackpack(bool onLoad)
 			LoadSlotBaseFromFile(policyPath, OpponentSlotBase);
 		}
 
-		NeuralAI::AllowBackpackInference = true;
+		NeuralAI::AllowAuxTables = true;
 
-		NeuralAI::BackpackLoaded = true;
-
-		Debug::Log("[NeuralAI] Headless policies: challenger=%s opponent=%s | base_challenger=%s base_opponent=%s\n",
-			challengerLoaded ? "loaded" : "default",
-			NeuralAI::OpponentLoaded ? "loaded" : "shared",
+		Debug::Log("[NeuralAI] Headless base models: base_challenger=%s base_opponent=%s\n",
 			ChallengerSlotBase.View ? "slot-override" : "shared",
 			OpponentSlotBase.View ? "slot-override" : "shared");
 
-		LastBackpackSource = challengerFromShm ? "slots (shared memory)" : "slots (files)";
+		LastAuxTablesSource = "headless slots";
 
 		return;
 	}
 
-	NeuralAI::AllowBackpackInference = true;
-
-	const char* bpPath = (GetFileAttributesA("Resources\\AI\\ai_backpack.dat") != INVALID_FILE_ATTRIBUTES)
-		? "Resources\\AI\\ai_backpack.dat"
-		: "AI\\ai_backpack.dat";
-
-	const bool valid = NeuralAI::LoadBackpackFile(bpPath, NeuralAI::Backpack, true);
-
-	MapClassLoaded = false;
+	NeuralAI::AllowAuxTables = true;
 
 	for (const char* mcPath : { "Resources\\AI\\ai_mapclass.dat", "AI\\ai_mapclass.dat" })
 	{
@@ -988,80 +822,7 @@ void NeuralAI::LoadOrResetBackpack(bool onLoad)
 	LoadKnobTables();
 	LoadIntentPlans();
 
-	if (!valid)
-	{
-		std::memset(&NeuralAI::Backpack, 0, sizeof(AIBackpackFile));
-
-		std::memcpy(NeuralAI::Backpack.Magic, "PHOBOSBP", 8);
-
-		NeuralAI::Backpack.SchemaVersion = 4;
-
-		NeuralAI::Backpack.BaseSignature = NeuralAI::CurrentBaseSignature;
-
-		NeuralAI::Backpack.EstimatedELO = 1200;
-
-		NeuralAI::Backpack.BackpackHash
-			= HashBytesFNV1a(&NeuralAI::Backpack.LoRA_A[0], sizeof(NeuralAI::Backpack.LoRA_A));
-
-		// A saved game load keeps the empty backpack in memory only: loading writes no file.
-		if (!onLoad)
-		{
-			NeuralAI::SaveBackpack();
-
-			Debug::Log("[NeuralAI] Backpack initialized/reset for BaseSignature %llX.\n", NeuralAI::CurrentBaseSignature);
-		}
-	}
-
-	LastBackpackSource = valid ? bpPath : (onLoad ? "empty (in memory)" : "reset");
-
-	NeuralAI::BackpackLoaded = true;
-}
-
-void NeuralAI::SaveBackpack()
-{
-	if (SessionClass::IsCampaign() || !NeuralAI::AllowBackpackInference || NeuralAI::V2ExclusiveHeadless || FrozenV1SparringMode)
-		return;
-
-	CreateDirectoryA("AI", NULL);
-
-	CreateDirectoryA("Resources\\AI", NULL);
-
-	NeuralAI::Backpack.BackpackHash = HashBytesFNV1a(
-		&NeuralAI::Backpack.LoRA_A[0], sizeof(NeuralAI::Backpack.LoRA_A) + sizeof(NeuralAI::Backpack.LoRA_B));
-
-	char bpPath[MAX_PATH];
-
-	if (NeuralAI::HeadlessMode && NeuralAI::TrainSlotIndex > 0)
-		std::snprintf(bpPath, sizeof(bpPath), "Resources\\AI\\ai_backpack_slot_%d.dat", NeuralAI::TrainSlotIndex);
-	else
-		std::snprintf(bpPath, sizeof(bpPath), "Resources\\AI\\ai_backpack.dat");
-
-	HANDLE hFile
-		= CreateFileA(bpPath, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-
-	if (hFile != INVALID_HANDLE_VALUE)
-	{
-		DWORD written = 0;
-
-		WriteFile(hFile, &NeuralAI::Backpack, sizeof(AIBackpackFile), &written, NULL);
-
-		CloseHandle(hFile);
-	}
-
-	if (!NeuralAI::HeadlessMode || NeuralAI::TrainSlotIndex == 0)
-	{
-		HANDLE hFileAlt = CreateFileA(
-			"AI\\ai_backpack.dat", GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-
-		if (hFileAlt != INVALID_HANDLE_VALUE)
-		{
-			DWORD written = 0;
-
-			WriteFile(hFileAlt, &NeuralAI::Backpack, sizeof(AIBackpackFile), &written, NULL);
-
-			CloseHandle(hFileAlt);
-		}
-	}
+	LastAuxTablesSource = "base+aux (read-only)";
 }
 
 void NeuralAI::InitTelemetrySharedMemory()
@@ -1249,10 +1010,12 @@ void NeuralAI::ResetMatchMemory(bool newMatch)
 	TerritoryStats.fill(NeuralTerritoryStat {});
 	TerritoryLastFrame = -1;
 	BankStats.fill(NeuralBankStat {});
-	// Cleared with a fresh read of the backpack only: on a load, OnSavedGameLoaded clears it after reading it again, or the
-	// map class correction would be added twice to the backpack in memory.
+	// Re-applied once per match/load when the map class is known.
 	if (newMatch)
+	{
 		MapClassApplied = false;
+		ActiveMapClassBias.fill(0);
+	}
 	OreFieldCache.clear();
 	OreFieldCacheFrame = -100000;
 	NeuralMatchSerial++;
@@ -1290,9 +1053,7 @@ void NeuralAI::ResetMatchMemory(bool newMatch)
 void NeuralAI::PrepareForV2HeadlessMatch(bool loadFrozenV1, const char* pFrozenDir)
 {
 	FrozenV1SparringMode = false;
-	NeuralAI::AllowBackpackInference = false;
-	NeuralAI::BackpackLoaded = false;
-	NeuralAI::OpponentLoaded = false;
+	NeuralAI::AllowAuxTables = false;
 	NeuralAI::LoadedFromSave = false;
 
 	ChallengerSlotBase.Close();
@@ -1411,20 +1172,6 @@ void NeuralAI::PrepareForV2HeadlessMatch(bool loadFrozenV1, const char* pFrozenD
 
 	NeuralAI::CurrentBaseSignature = HashValueFNV1a(baseModelHash, NeuralAI::CurrentRulesSignature);
 
-	std::snprintf(pathBuf, sizeof(pathBuf), "%s\\ai_backpack.dat", pDir);
-	const bool bpOk = NeuralAI::LoadBackpackFile(pathBuf, NeuralAI::Backpack, false);
-
-	if (!bpOk)
-	{
-		std::memset(&NeuralAI::Backpack, 0, sizeof(AIBackpackFile));
-		std::memcpy(NeuralAI::Backpack.Magic, "PHOBOSBP", 8);
-		NeuralAI::Backpack.SchemaVersion = 4;
-		NeuralAI::Backpack.BaseSignature = NeuralAI::CurrentBaseSignature;
-		NeuralAI::Backpack.EstimatedELO = 1200;
-	}
-
-	std::memcpy(&NeuralAI::OpponentBackpack, &NeuralAI::Backpack, sizeof(AIBackpackFile));
-
 	std::snprintf(pathBuf, sizeof(pathBuf), "%s\\ai_context.dat", pDir);
 	LoadContextRoutingFile(pathBuf, ContextRouting);
 
@@ -1461,9 +1208,7 @@ void NeuralAI::PrepareForV2HeadlessMatch(bool loadFrozenV1, const char* pFrozenD
 	}
 
 	FrozenV1SparringMode = true;
-	NeuralAI::AllowBackpackInference = true;
-	NeuralAI::BackpackLoaded = true;
-	NeuralAI::OpponentLoaded = false;
+	NeuralAI::AllowAuxTables = true;
 
 	for (auto const pHouse : HouseClass::Array)
 	{
@@ -1475,26 +1220,20 @@ void NeuralAI::PrepareForV2HeadlessMatch(bool loadFrozenV1, const char* pFrozenD
 		pExt->NeuralAI_Archetype = bestArch;
 		GetMacroState(pHouse).IntentHeld[0] = static_cast<int8_t>(std::clamp(bestArch, 0, NeuralAI::NumArchetypes - 1));
 
-		std::array<int, 5> openingTrained {};
-
-		for (size_t o = 0; o < openingTrained.size(); ++o)
-		{
-			if (OpeningKeySlots[o] >= 0)
-				openingTrained[o] = NeuralAI::Backpack.OutputBias[OpeningKeySlots[o]] / 3;
-		}
+		const std::array<int, 5> openingTrained {};
 
 		DrawMatchStyle(pHouse, openingTrained);
 	}
 
-	Debug::Log("[NeuralAI] Frozen v1 sparring loaded anonymously from %s (base=%s, bp=%s).\n",
-		pDir, NeuralAI::BaseMappedView ? "mapped" : "none", bpOk ? "loaded" : "default");
+	Debug::Log("[NeuralAI] Frozen v1 sparring loaded anonymously from %s (base=%s).\n",
+		pDir, NeuralAI::BaseMappedView ? "mapped" : "none");
 }
 
 void NeuralAI::OnScenarioStart()
 {
 	NeuralAI::Initialize();
 
-	NeuralAI::LoadOrResetBackpack(false);
+	NeuralAI::LoadAuxiliaryTables(false);
 
 	NeuralAI::LoadedFromSave = false;
 
@@ -1581,62 +1320,29 @@ void NeuralAI::OnScenarioStart()
 		// few matches is pulled toward the side's mean.
 		int bestArch = ScenarioClass::Instance->Random.RandomRanged(0, NeuralAI::NumArchetypes - 1);
 
-		if (NeuralAI::AllowBackpackInference && NeuralAI::BackpackLoaded)
+		if (NeuralAI::AllowAuxTables)
 		{
-			const AIBackpackFile& policy = NeuralAI::PolicyFor(pHouse);
-
-			std::array<int, NeuralAI::NumArchetypes> deltaSum {};
-			std::array<int, NeuralAI::NumArchetypes> matchesPlayed {};
-			int sideDeltaSum = 0;
-			int sideMatches = 0;
-
-			for (int a = 0; a < NeuralAI::NumArchetypes; ++a)
-			{
-				// The result of a match goes into the entry of the expert that ran most, and every
-				// expert above a twentieth of the choices counts a visit: the most visited entry is
-				// about the number of matches this archetype played for this side.
-				for (int e = 0; e < NeuralAI::NumSpecialists; ++e)
-				{
-					auto const& entry = policy.Entries[NeuralBackpackEntryIndex(pHouse->SideIndex, a, e)];
-
-					if (entry.VisitCount > 0)
-					{
-						deltaSum[a] += entry.ArchetypeScoreDelta[a];
-						matchesPlayed[a] = std::max(matchesPlayed[a], static_cast<int>(std::min(entry.VisitCount, 100000u)));
-					}
-				}
-
-				sideDeltaSum += deltaSum[a];
-				sideMatches += matchesPlayed[a];
-			}
-
-			const int sideMeanX100 = sideMatches > 0 ? sideDeltaSum * 100 / sideMatches : 0;
 			const NeuralIntentPlan& intentPlan = IntentPlanFor(pHouse);
-			int bestArchScore = -999999;
 
-			for (int a = 0; a < NeuralAI::NumArchetypes; ++a)
+			if (intentPlan.Enabled)
 			{
-				const int meanX100 = (deltaSum[a] * 100 + sideMeanX100 * ArchetypeMemoryPrior)
-					/ (matchesPlayed[a] + ArchetypeMemoryPrior);
-				const int memBonus = std::clamp(meanX100 * ArchetypeMemoryWeight / 100, -ArchetypeMemoryCap, ArchetypeMemoryCap);
-				const int tryBonus = NeuralAI::TrainingMode
-					? ExactInvSqrtScaled(static_cast<int>(ArchetypeTryBonus), static_cast<uint32_t>(std::max(0, matchesPlayed[a])))
-					: 0;
-				const int exploreJitter = ScenarioClass::Instance->Random.RandomRanged(-90, 90);
-				const int archBiasSlot = (a < 5) ? (48 + a) : (86 + (a - 5));
-				const int intentBonus = intentPlan.Enabled
-					? static_cast<int>(intentPlan.SegmentValue[0][a])
+				int bestArchScore = -999999;
+
+				for (int a = 0; a < NeuralAI::NumArchetypes; ++a)
+				{
+					const int exploreJitter = ScenarioClass::Instance->Random.RandomRanged(-90, 90);
+					const int intentBonus = static_cast<int>(intentPlan.SegmentValue[0][a])
 						+ ((intentPlan.MapClass >= 0 && intentPlan.MapClass < NumMapClasses)
 							? static_cast<int>(intentPlan.MapValue[intentPlan.MapClass][a])
-							: 0)
-					: 0;
-				const int aScore = static_cast<int>(policy.OutputBias[archBiasSlot]) + memBonus + tryBonus + exploreJitter + intentBonus;
+							: 0);
+					const int aScore = exploreJitter + intentBonus;
 
-				if (aScore > bestArchScore)
-				{
-					bestArchScore = aScore;
+					if (aScore > bestArchScore)
+					{
+						bestArchScore = aScore;
 
-					bestArch = a;
+						bestArch = a;
+					}
 				}
 			}
 		}
@@ -1644,16 +1350,7 @@ void NeuralAI::OnScenarioStart()
 		pExt->NeuralAI_Archetype = FocusedArchetype(bestArch, pExt->NeuralAI_PolicySlot);
 		GetMacroState(pHouse).IntentHeld[0] = static_cast<int8_t>(std::clamp(pExt->NeuralAI_Archetype, 0, NeuralAI::NumArchetypes - 1));
 
-		std::array<int, 5> openingTrained {};
-
-		if (NeuralAI::AllowBackpackInference && NeuralAI::BackpackLoaded)
-		{
-			for (size_t o = 0; o < openingTrained.size(); ++o)
-			{
-				if (OpeningKeySlots[o] >= 0)
-					openingTrained[o] = NeuralAI::PolicyFor(pHouse).OutputBias[OpeningKeySlots[o]] / 3;
-			}
-		}
+		const std::array<int, 5> openingTrained {};
 
 		DrawMatchStyle(pHouse, openingTrained);
 
@@ -1726,11 +1423,11 @@ void NeuralAI::OnScenarioStart()
 			auto const pBase = SelectHouseBaseModel(pHouse, NeuralAI::BaseMappedView, NeuralAI::BaseMappedSize, side.BaseSize);
 			side.pBase = pBase;
 			side.BaseSource = pBase == slotBase.View && slotBase.FileHandle == INVALID_HANDLE_VALUE ? 1 : 2;
-			side.pPolicy = &NeuralAI::PolicyFor(pHouse);
-			side.PolicySize = sizeof(AIBackpackFile);
+			side.pPolicy = nullptr;
+			side.PolicySize = 0;
 		}
 
-		StartShadowRecord(shadowToken, shadowSides, NeuralAI::OpponentLoaded, NeuralAI::CurrentRulesSignature,
+		StartShadowRecord(shadowToken, shadowSides, OpponentSlotBase.View != nullptr, NeuralAI::CurrentRulesSignature,
 			NeuralAI::CurrentBaseSignature);
 		// Step 4 (NeuralAI.Step4.inl) acts only in a recorded match.
 		StartStep4();
@@ -1739,8 +1436,8 @@ void NeuralAI::OnScenarioStart()
 	if (activeAIHouses > 0)
 	{
 		Debug::Log("[NeuralAI] ScenarioStart: %d AI Houses controlled by NeuralAI "
-				"(aimd.ini bypassed) | BaseSignature=%016llX | ELO=%d\n",
-			activeAIHouses, NeuralAI::CurrentBaseSignature, NeuralAI::Backpack.EstimatedELO);
+				"(aimd.ini bypassed) | BaseSignature=%016llX\n",
+			activeAIHouses, NeuralAI::CurrentBaseSignature);
 
 		// What AIBuildThis=no keeps from the Neural AI in this match (user, 2026-11-20): the buildings
 		// of a tech level a house of ours could reach and of a country it can build for. The modder
@@ -1785,11 +1482,9 @@ void NeuralAI::OnScenarioStart()
 			wchar_t bannerBuf[256];
 
 			std::swprintf(bannerBuf, 256,
-				L"[Phobos Neural AI] ACTIVE (%d AI Houses | Brain Sig:%08X | ELO:%d "
-
+				L"[Phobos Neural AI] ACTIVE (%d AI Houses | Brain Sig:%08X "
 				L"| aimd.ini bypassed)",
-				activeAIHouses, static_cast<uint32_t>(NeuralAI::CurrentBaseSignature & 0xFFFFFFFFULL),
-				NeuralAI::Backpack.EstimatedELO);
+				activeAIHouses, static_cast<uint32_t>(NeuralAI::CurrentBaseSignature & 0xFFFFFFFFULL));
 
 			MessageListClass::Instance.PrintMessage(bannerBuf, RulesClass::Instance->MessageDelay,
 				HouseClass::CurrentPlayer ? HouseClass::CurrentPlayer->ColorSchemeIndex : 0, true);
@@ -1862,107 +1557,6 @@ void NeuralAI::OnScenarioEnd(bool playerWon)
 
 			bestHouseIdx = pHouse->ArrayIndex;
 		}
-	}
-
-	// A match from a saved game is not learned (user, 2026-12-02, decision 3): its start and the experts used before
-	// the save are unknown, and finishing the same save again would count it again.
-	if (NeuralAI::AllowBackpackInference && NeuralAI::BackpackLoaded && !NeuralAI::HeadlessMode && !NeuralAI::LoadedFromSave)
-	{
-		NeuralAI::Backpack.GamesPlayed++;
-
-		for (auto const pHouse : HouseClass::Array)
-		{
-			if (!NeuralAI::IsEnabledForHouse(pHouse))
-				continue;
-
-			auto const pExt = HouseExt::Fetch(pHouse);
-			const bool won = (pHouse->ArrayIndex == bestHouseIdx) || pHouse->IsWinner;
-
-			if (won)
-			{
-				NeuralAI::Backpack.WinsCount++;
-
-				NeuralAI::Backpack.EstimatedELO = std::min(3500, NeuralAI::Backpack.EstimatedELO + 8);
-			}
-			else
-			{
-				NeuralAI::Backpack.EstimatedELO = std::max(800, NeuralAI::Backpack.EstimatedELO - 4);
-			}
-
-			const int startArch = GetMacroState(pHouse).IntentHeld[0];
-			const int arch = std::clamp(startArch >= 0 ? static_cast<int>(startArch) : pExt->NeuralAI_Archetype, 0, 7);
-			// Fair credit: the result is shared by every expert that ran for at least 5% of this
-			// house's expert choices, in proportion (twice its share, up to the full delta), not
-			// given whole to the expert in charge when the match ended. The most used one carries
-			// the archetype memory and the LoRA step.
-			std::array<int, NeuralAI::NumSpecialists> ticks {};
-			int totalTicks = 0;
-
-			if (pHouse->ArrayIndex >= 0 && pHouse->ArrayIndex < 32)
-				ticks = ExpertTicks[pHouse->ArrayIndex];
-
-			for (const int t : ticks)
-				totalTicks += t;
-
-			if (totalTicks <= 0)
-			{
-				ticks.fill(0);
-				ticks[std::clamp(pExt->NeuralAI_ActiveExpert, 0, NeuralAI::NumSpecialists - 1)] = 1;
-				totalTicks = 1;
-			}
-
-			int exp = 0;
-
-			for (int e = 1; e < NeuralAI::NumSpecialists; ++e)
-			{
-				if (ticks[e] > ticks[exp])
-					exp = e;
-			}
-
-			const int fastBonus
-				= (!NeuralAI::MatchEndStalemate && won && Unsorted::CurrentFrame > 0 && Unsorted::CurrentFrame <= 18000)
-				? 4
-				: 0;
-
-			// Stalemates are zero-sum and small (+3 ahead on score / -3 behind), so experts that
-			// play long games (expansion, crawl, siege) are not penalized for ending on the timer.
-			const int delta = NeuralAI::MatchEndStalemate ? (won ? 3 : -3) : (won ? (12 + fastBonus) : -6);
-
-			for (int e = 0; e < NeuralAI::NumSpecialists; ++e)
-			{
-				if (ticks[e] * 20 < totalTicks)
-					continue;
-
-				const int expertDelta = std::clamp((delta * 2 * ticks[e] + (delta >= 0 ? totalTicks / 2 : -totalTicks / 2)) / totalTicks,
-					-std::abs(delta), std::abs(delta));
-				const uint32_t entryIdx = NeuralBackpackEntryIndex(pHouse->SideIndex, arch, e);
-
-				if (NeuralAI::Backpack.NumEntries < AIBackpackFile::EntryCapacity)
-					NeuralAI::Backpack.NumEntries = std::max(NeuralAI::Backpack.NumEntries, entryIdx + 1);
-
-				auto& entry = NeuralAI::Backpack.Entries[entryIdx];
-
-				entry.StateClusterHash = (static_cast<uint32_t>(pHouse->SideIndex) << 16) | static_cast<uint32_t>(arch << 8)
-					| static_cast<uint32_t>(e);
-
-				if (e == exp)
-					entry.ArchetypeScoreDelta[arch] = ClampInt16(entry.ArchetypeScoreDelta[arch] + delta);
-
-				if (e < 8)
-					entry.ExpertScoreDelta[e] = ClampInt16(entry.ExpertScoreDelta[e] + expertDelta);
-				else
-					entry.BuildCategoryDelta[14 + (e - 8)] = ClampInt16(entry.BuildCategoryDelta[14 + (e - 8)] + expertDelta);
-
-				entry.VisitCount++;
-			}
-
-			// Update LoRA rank-16 adapter weights deterministically
-			const int loraIdx = (arch * 64 + exp * 8) % (256 * 16);
-
-			NeuralAI::Backpack.LoRA_A[loraIdx] = ClampInt8(NeuralAI::Backpack.LoRA_A[loraIdx] + (won ? 2 : -1));
-		}
-
-		NeuralAI::SaveBackpack();
 	}
 
 	if (NeuralAI::HeadlessMode)
@@ -2387,10 +1981,10 @@ void NeuralAI::OnSavedGameLoaded()
 
 	if (!readSucceeded)
 	{
-		// After a failed read the game state is not reliable: the AI uses no learned data and changes nothing else.
-		NeuralAI::AllowBackpackInference = false;
+		// After a failed read the game state is not reliable: the AI uses no auxiliary tables and changes nothing else.
+		NeuralAI::AllowAuxTables = false;
 
-		Debug::Log("[NeuralAI] Saved game at frame %d: the read failed, the match memory is emptied and no learned data is used.\n",
+		Debug::Log("[NeuralAI] Saved game at frame %d: the read failed, the match memory is emptied and no auxiliary tables are used.\n",
 			now);
 
 		return;
@@ -2398,10 +1992,9 @@ void NeuralAI::OnSavedGameLoaded()
 
 	// The base opens without writing anything; one already open in this process stays in use, as in a new match.
 	NeuralAI::EnsureBaseModelLoaded(false);
-	NeuralAI::LoadOrResetBackpack(true);
+	NeuralAI::LoadAuxiliaryTables(true);
 
-	// The backpack was read again: its map class correction is added once more on the first turn, as in a new match.
-	if (NeuralAI::AllowBackpackInference)
+	if (NeuralAI::AllowAuxTables)
 		MapClassApplied = false;
 
 	// The combat clock: the time of the last kill is not saved, so a match with kills waits as after a fight.
@@ -2453,10 +2046,10 @@ void NeuralAI::OnSavedGameLoaded()
 	if (NeuralAI::BaseMappedView && NeuralAI::BaseMappedSize >= sizeof(AIBaseHeader))
 		baseModelHash = reinterpret_cast<const AIBaseHeader*>(NeuralAI::BaseMappedView)->BaseModelHash;
 
-	Debug::Log("[NeuralAI] Saved game at frame %d: base %016llX, rules %016llX, joint %016llX, learned data %s (%s), "
+	Debug::Log("[NeuralAI] Saved game at frame %d: base %016llX, rules %016llX, joint %016llX, aux tables %s (%s), "
 			"combat clock %d/%d, reviews done:%s.\n",
-		now, baseModelHash, NeuralAI::CurrentRulesSignature, NeuralAI::CurrentBaseSignature, LastBackpackSource,
-		NeuralAI::AllowBackpackInference ? "in use" : "not used", NeuralAI::LastTotalKillsAndCaptures, NeuralAI::LastCombatFrame,
+		now, baseModelHash, NeuralAI::CurrentRulesSignature, NeuralAI::CurrentBaseSignature, LastAuxTablesSource,
+		NeuralAI::AllowAuxTables ? "in use" : "not used", NeuralAI::LastTotalKillsAndCaptures, NeuralAI::LastCombatFrame,
 		used ? reviews : " none");
 }
 

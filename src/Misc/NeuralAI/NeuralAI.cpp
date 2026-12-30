@@ -137,39 +137,9 @@ namespace
 	bool LoggedInvalidV3GateHeader = false;
 	bool LoggedInvalidV3MlpHeader = false;
 	bool LoggedExpertOffsetFallback = false;
-
-	// Exact floor(numerator / sqrt(1 + count)) using pure 64-bit integer arithmetic
-	// (k <= num / sqrt(1 + count) <=> k^2 <= floor(num^2 / (1 + count))), avoiding FPU/SSE ulp drift.
-	int ExactInvSqrtScaled(int numerator, uint32_t count)
-	{
-		if (numerator <= 0)
-			return 0;
-
-		const uint64_t numSq = static_cast<uint64_t>(numerator) * static_cast<uint64_t>(numerator);
-		const uint64_t denom = 1ULL + static_cast<uint64_t>(count);
-		const uint64_t quot = numSq / denom;
-		if (quot == 0)
-			return 0;
-
-		uint64_t x = quot;
-		uint64_t y = (x + 1ULL) >> 1;
-		while (y < x)
-		{
-			x = y;
-			y = (x + quot / x) >> 1;
-		}
-		return static_cast<int>(x);
-	}
 } // namespace
 
-AIBackpackFile NeuralAI::Backpack = {};
-
-bool NeuralAI::BackpackLoaded = false;
-
-AIBackpackFile NeuralAI::OpponentBackpack = {};
-
-bool NeuralAI::OpponentLoaded = false;
-bool NeuralAI::AllowBackpackInference = false;
+bool NeuralAI::AllowAuxTables = false;
 
 uint64_t NeuralAI::CurrentRulesSignature = 0;
 
