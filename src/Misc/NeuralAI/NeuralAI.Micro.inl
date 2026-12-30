@@ -10358,7 +10358,7 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		// Slot 59 (Crate Pickup): Send any idle infantry (map-wide via MapClass::Crates) or non-engaged
 		// infantry near a crate (within 18 cells) to collect the nearest visible safe reachable Crate!
 		if ((isIdle || (!IsFootActivelyAttackingOrMovingToEnemy(pInf) && (IsAITickWindow(45, 15))))
-			&& !pInf->Type->Engineer)
+			&& !pInf->Type->Engineer && !HasActiveUrbanGarrisonApproach(pHouse, pInf))
 		{
 			if (CellClass* pNearCrate = findNearestReachableCrateForFoot(pInf, isIdle ? 10000 : 18))
 			{
@@ -13091,8 +13091,9 @@ void NeuralAI::ExecuteTacticalAndSpecOpsMicro(HouseClass* pHouse, const std::arr
 		if (!IsPlanMember(pHouse, pInf->UniqueID))
 			ClearStaleEnterOrUnreachableCrossIslandMission(pInf, canInfCrossWater);
 
-		// On its way aboard a transport, or linked to one.
-		if (pInf->CurrentMission == Mission::Enter || pInf->QueuedMission == Mission::Enter || pInf->HasAnyLink())
+		// On its way aboard a transport, into an urban garrison, or linked to a transport.
+		if (pInf->CurrentMission == Mission::Enter || pInf->QueuedMission == Mission::Enter
+			|| pInf->HasAnyLink() || HasActiveUrbanGarrisonApproach(pHouse, pInf))
 		{
 			++notIdleInfLinked;
 			continue;
