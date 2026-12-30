@@ -2404,10 +2404,18 @@ namespace NeuralAIv2
 		const uint8_t graphNodes = std::min<uint8_t>(graph.NodeCount, MAX_SPATIAL_NODES);
 		const int homeGroundZone = graphNodes > 0u ? graph.NodeMeta[0].GroundZone : -1;
 		int uncolonizedExpandNodes = 0;
+		int uncolonizedOreNodes = 0;
 		const bool homeUnderThreat = graphNodes > 0u
 			&& (graph.NodeStats[0].OwnUnderAttackUrgency > 0
 				|| graph.NodeStats[0].EnemyGroundArmyVal > 0
 				|| graph.NodeStats[0].EnemyNavalVal > 0);
+		const bool homeUnderHeavyThreat = graphNodes > 0u
+			&& (graph.NodeStats[0].OwnUnderAttackUrgency > 0
+				|| graph.NodeStats[0].EnemyGroundArmyVal >= 1200
+				|| graph.NodeStats[0].EnemyNavalVal >= 1200);
+		const bool homeOreLow = graphNodes > 0u
+			&& Unsorted::CurrentFrame >= 5400
+			&& graph.NodeStats[0].FogFairOreVal <= 1200;
 
 		for (uint8_t ni = 0u; ni < graphNodes; ++ni)
 		{
@@ -2454,6 +2462,9 @@ namespace NeuralAIv2
 					|| (graph.NodeMeta[ni].AnchorFlags & AnchorOreField) != 0u;
 				const bool otherIsland = homeGroundZone > 1 && graph.NodeMeta[ni].GroundZone > 1
 					&& graph.NodeMeta[ni].GroundZone != homeGroundZone;
+
+				if (hasOre)
+					uncolonizedOreNodes++;
 
 				if (hasOre || otherIsland)
 					uncolonizedExpandNodes++;
@@ -4625,17 +4636,20 @@ namespace NeuralAIv2
 						if (factoryBankBottleneck && netPower >= 250)
 							continue;
 
+						const bool hasCrawlEco = effectiveRefineries >= 1 || ownedCashProduces >= 1
+							|| ownedResourceGenBlds >= 1 || money >= 4000;
 						const bool baseCrawlActive = (CountActiveBuildDirectives(pHouse) > 0
+								|| (uncolonizedOreNodes > 0 && money >= 2000)
 								|| (uncolonizedExpandNodes > 0 && money >= 4000))
-							&& effectiveRefineries >= 2 && pHouse->NumWarFactories >= 1;
+							&& hasCrawlEco && pHouse->NumWarFactories >= 1;
 						const bool isCheapStepStonePlant = pBld->BaseNormal && !pBld->Explodes
 							&& pBld->PowerBonus > pBld->PowerDrain;
 						const int crawlPwrCap = std::clamp(
 							10 + effectiveRefineries + pHouse->ConYards.Count * 2 + (money >= 15000 ? 8 : 0),
-							10, 26);
+							10, 28);
 						const int normalPowerCap = std::max(350, maxWantedCoveragePowerDrain + 150);
 						const bool powerOverflow = (baseCrawlActive && isCheapStepStonePlant)
-							? (ownedPowerPlants >= crawlPwrCap || netPower >= 1600)
+							? (ownedPowerPlants >= crawlPwrCap || netPower >= 2600)
 							: (ownedPowerPlants >= 1 && netPower >= normalPowerCap);
 
 						if ((effectiveRefineries == 0 && hasLegalRefinery && ownedPowerPlants >= 1 && netPower >= 50)
@@ -6485,20 +6499,37 @@ namespace NeuralAIv2
 					? PickWaveFerryCandidateV2(vehLegal, reqSizeLimit, money,
 						!deferSurfaceFerryForEscorts && !highSeaDangerPreferAir)
 					: static_cast<int16_t>(-1);
-				// Scale Construction Yards under silo-overflow pressure, large bank surpluses, or when
-				// establishing an enemy-island beachhead ConYard for forward local factory production.
+				// Scale Construction Yards under silo-overflow pressure, large bank surpluses,
+				// distant uncolonized ore expansion (especially once home ore thins or on derrick maps),
+				// or when establishing an enemy-island beachhead ConYard for forward local factory production.
+				const bool hasExpandEcoBase = effectiveRefineries >= 2
+					|| ownedCashProduces >= 2
+					|| (effectiveRefineries >= 1 && money >= 4000)
+					|| money >= 8000;
 				int wantedBankConYards = (!campaignRestricted && !outPool.InBlackout && !remnantFocusEcoAndProd
-						&& !earlyRefExpandReserve && !homeUnderThreat
-						&& effectiveRefineries >= 2 && ownedRealCombatUnits >= 6
+						&& !earlyRefExpandReserve && !homeUnderHeavyThreat
+						&& hasExpandEcoBase && ownedRealCombatUnits >= 6
 						&& ownsIdleUndeployedMcv == 0 && ownsNomadTransitMcv == 0)
 					? (storageBurnPressure
 						? ((money >= 22000) ? 4 : ((money >= 12000) ? 3 : ((money >= 6000) ? 2 : 0)))
-						: ((money >= 35000) ? 4 : ((money >= 18000) ? 3 : ((money >= 10000 && effectiveRefineries >= 4) ? 2 : 0))))
+						: ((money >= 35000) ? 4 : ((money >= 18000) ? 3 : ((money >= 10000) ? 2 : 0))))
 					: 0;
 
+				const bool wantOreExpandMcv = uncolonizedOreNodes > 0
+					&& !campaignRestricted && !outPool.InBlackout && !remnantFocusEcoAndProd
+					&& !earlyRefExpandReserve && !homeUnderHeavyThreat
+					&& hasExpandEcoBase && ownedRealCombatUnits >= 6
+					&& ownsIdleUndeployedMcv == 0 && ownsNomadTransitMcv == 0
+					&& ((homeOreLow && money >= 2500 && pHouse->ConYards.Count < 3)
+						|| (money >= 4500 && pHouse->ConYards.Count < 2)
+						|| (money >= 8500 && pHouse->ConYards.Count < std::min(4, 1 + uncolonizedOreNodes)));
+
+				if (wantOreExpandMcv)
+					wantedBankConYards = std::max(wantedBankConYards, std::min(4, pHouse->ConYards.Count + 1));
+
 				if (needEnemyIslandBeachheadMcv && !campaignRestricted && !outPool.InBlackout
-					&& !remnantFocusEcoAndProd && !earlyRefExpandReserve && !homeUnderThreat
-					&& effectiveRefineries >= 2 && ownedRealCombatUnits >= 10
+					&& !remnantFocusEcoAndProd && !earlyRefExpandReserve && !homeUnderHeavyThreat
+					&& hasExpandEcoBase && ownedRealCombatUnits >= 10
 					&& ownsIdleUndeployedMcv == 0 && ownsNomadTransitMcv == 0 && money >= 3000)
 				{
 					wantedBankConYards = std::max(wantedBankConYards, std::min(6, pHouse->ConYards.Count + 1));
