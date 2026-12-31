@@ -9,6 +9,7 @@
 #include <BuildingClass.h>
 #include <BuildingTypeClass.h>
 #include <BulletTypeClass.h>
+#include <CCINIClass.h>
 #include <CellClass.h>
 #include <FactoryClass.h>
 #include <HouseClass.h>
@@ -16,6 +17,7 @@
 #include <InfantryTypeClass.h>
 #include <LocomotionClass.h>
 #include <MapClass.h>
+#include <ScenarioClass.h>
 #include <TechnoClass.h>
 #include <TechnoTypeClass.h>
 #include <UnitClass.h>
@@ -782,6 +784,23 @@ namespace NeuralAIv2
 				|| pDepBld->MovementZone == MovementZone::Water);
 		}
 
+		// Generic INI-driven detector for pure tracking/recon limpet drones (IsLimpetDrone=yes /
+		// DeploysInto->IsLimpetMine=yes, e.g. LIMPET/NLIMPET): unarmed reconnaissance units only
+		// useful against active enemy Gap Generators or Shroud-Regrows / Eternal Darkness modes.
+		bool IsLimpetTrackingDroneV2(const UnitTypeClass* pUnit) noexcept
+		{
+			if (!pUnit || !CCINIClass::INI_Rules)
+				return false;
+
+			if (CCINIClass::INI_Rules->ReadBool(pUnit->ID, "IsLimpetDrone", false))
+				return true;
+
+			if (pUnit->DeploysInto && CCINIClass::INI_Rules->ReadBool(pUnit->DeploysInto->ID, "IsLimpetMine", false))
+				return true;
+
+			return false;
+		}
+
 		// Generic INI-driven long-range ground siege artillery detector (e.g. V3, AHOWI, JUGG,
 		// ART2, BEAMARTILLERY, SREF, TELE, ROBOTBASILISK): excludes naval ships, aircraft/flyers,
 		// transports, harvesters, and unarmed base deployers while including deployable artillery.
@@ -817,6 +836,35 @@ namespace NeuralAIv2
 						return true;
 					}
 				}
+			}
+
+			return false;
+		}
+
+		// Generic INI-driven ground stealth combat vehicle detector (e.g. TSSTNK, AVATAR5..8, or any
+		// mod's Cloakable non-naval combat vehicle): excludes harvesters, deployers, transports, and flyers.
+		bool IsGroundStealthCombatVehV2(const UnitTypeClass* pUnit) noexcept
+		{
+			if (!pUnit || !pUnit->Cloakable || pUnit->Naval
+				|| pUnit->Harvester || pUnit->ResourceGatherer || pUnit->Weeder
+				|| pUnit->Enslaves != nullptr || IsBaseDeployerUnitV2(pUnit)
+				|| (pUnit->DeploysInto && pUnit->DeploysInto->ConstructionYard)
+				|| IsTransportUnitV2(pUnit) || IsUnitCarryallV2(pUnit)
+				|| pUnit->ConsideredAircraft || pUnit->BalloonHover || pUnit->JumpJet
+				|| pUnit->MovementZone == MovementZone::Fly)
+			{
+				return false;
+			}
+
+			for (int i = 0; i < 2; ++i)
+			{
+				auto const* const pW = pUnit->GetWeapon(i, false).WeaponType;
+
+				if (!pW || pW->Suicide)
+					continue;
+
+				if (pW->Spawner || IsRealOffensiveWeaponV2(pW))
+					return true;
 			}
 
 			return false;
@@ -1783,6 +1831,7 @@ namespace NeuralAIv2
 					bool hasHeavyMbt = false;
 					bool hasArtillery = false;
 					bool hasAntiInfVeh = false;
+					bool hasStealthVeh = false;
 					bool hasHeavyAirVeh = false;
 					bool hasHeavyShip = false;
 
@@ -1832,6 +1881,10 @@ namespace NeuralAIv2
 								if (IsLongRangeGroundArtilleryV2(pUnit))
 								{
 									hasArtillery = true;
+								}
+								else if (IsGroundStealthCombatVehV2(pUnit))
+								{
+									hasStealthVeh = true;
 								}
 								else if (role == V2RoleId::MBT)
 								{
@@ -1907,6 +1960,7 @@ namespace NeuralAIv2
 					size_t bestHeavyMbtIdx = rawReal.size();
 					size_t bestArtyIdx = rawReal.size();
 					size_t bestAntiInfIdx = rawReal.size();
+					size_t bestStealthVehIdx = rawReal.size();
 					size_t bestHeavyAirVehIdx = rawReal.size();
 					size_t bestHeavyShipIdx = rawReal.size();
 
@@ -1971,6 +2025,11 @@ namespace NeuralAIv2
 									{
 										bestArtyIdx = i;
 									}
+									else if (!hasStealthVeh && IsGroundStealthCombatVehV2(pUnit)
+										&& betterHeavyPick(i, bestStealthVehIdx))
+									{
+										bestStealthVehIdx = i;
+									}
 									else if (role == V2RoleId::MBT)
 									{
 										if (!hasFastMbt && rawReal[i].Cost < 1300 && betterEssentialPick(i, bestFastMbtIdx))
@@ -2006,10 +2065,10 @@ namespace NeuralAIv2
 						}
 					}
 
-					const size_t protectOrder[13] {
+					const size_t protectOrder[14] {
 						bestPowerIdx, bestRefIdx, bestWfIdx, bestBarIdx, bestAADefIdx, bestHarvIdx,
-						bestFastMbtIdx, bestHeavyMbtIdx, bestHeavyAirVehIdx, bestArtyIdx, bestMobAAIdx,
-						bestAntiInfIdx, bestHeavyShipIdx
+						bestFastMbtIdx, bestHeavyMbtIdx, bestHeavyAirVehIdx, bestArtyIdx, bestStealthVehIdx,
+						bestMobAAIdx, bestAntiInfIdx, bestHeavyShipIdx
 					};
 
 					for (size_t pickIdx : protectOrder)
@@ -2942,6 +3001,8 @@ namespace NeuralAIv2
 				AddUniqueZoneV2(uncoveredEnemyNavalWaterZones, ewz);
 		}
 
+		int ownedGroundStealthVehs = 0;
+
 		for (auto const pOwnU : UnitClass::Array)
 		{
 			if (!pOwnU || pOwnU->Owner != pHouse || !pOwnU->IsAlive || pOwnU->InLimbo || !pOwnU->Type)
@@ -2949,6 +3010,9 @@ namespace NeuralAIv2
 
 			if (IsAmphibiousAntiSubV2(pOwnU->Type))
 				++ownedAmphibAntiSubCount;
+
+			if (IsGroundStealthCombatVehV2(pOwnU->Type))
+				++ownedGroundStealthVehs;
 
 			if (!pOwnU->Type->Naval || IsTransportUnitV2(pOwnU->Type) || pOwnU->Type->DeploysInto
 				|| IsAmphibiousLandCapableNavalV2(pOwnU->Type))
@@ -2997,6 +3061,7 @@ namespace NeuralAIv2
 		std::array<int, MAX_HOUSES> enemyKnownResGenByHouse {};
 		bool hasKnownHostileImmuneCapturable = false;
 		bool hasKnownHostileDestructibleBld = false;
+		bool enemyHasKnownGapGenerator = false;
 
 		for (auto const pOwnBld : pHouse->Buildings)
 		{
@@ -3028,6 +3093,9 @@ namespace NeuralAIv2
 
 			if (isHostile && !pBld->Type->Insignificant && IsEnemyBuildingKnownToV2(pHouse, pBld))
 			{
+				if (pBld->Type->GapGenerator && pBld->Type->GapRadiusInCells > 0)
+					enemyHasKnownGapGenerator = true;
+
 				if (pBld->Type->TechLevel >= 0 && HasResourceProductionV2(pBld->Type))
 				{
 					const int ehIdx = pBld->Owner->ArrayIndex;
@@ -6131,6 +6199,134 @@ namespace NeuralAIv2
 					}
 				}
 
+				// Q1 Fog-Fair Counter-Cohort & Multi-Counter Rotation: when the enemy army is clearly
+				// profiled (or actively attacking), filter out counter-ineffective combat infantry while
+				// keeping ALL strong counter options in the cohort, and apply a 55% monotony brake so
+				// factions rotate across multiple valid infantry counters instead of spamming one type.
+				if (!savingForSoleMcv && !earlyRefExpandReserve
+					&& !(remnantNeedAntiSub && homeQuietForRemnant)
+					&& !(severeAirDeficit && ownedMobileAAInf < desiredMobileAAInf)
+					&& legal.size() > 1u)
+				{
+					auto isCombatInfCand = [](const InfantryTypeClass* pIT) noexcept -> bool
+					{
+						return pIT && !pIT->Engineer && !(pIT->Infiltrate && pIT->Agent)
+							&& !pIT->Thief && !pIT->VehicleThief && !pIT->C4 && !pIT->Ivan
+							&& !pIT->Doggie && !pIT->Slaved && !pIT->Insignificant
+							&& (pIT->GetWeapon(0, false).WeaponType != nullptr
+								|| pIT->GetWeapon(1, false).WeaponType != nullptr);
+					};
+
+					bool infCounterUnderAttack = false;
+					int bestInfCounter = INT32_MIN;
+
+					for (auto const& e : legal)
+					{
+						if (!e.Type || e.Type->WhatAmI() != AbstractType::InfantryType)
+							continue;
+
+						auto const pIT = static_cast<const InfantryTypeClass*>(e.Type);
+
+						if (!isCombatInfCand(pIT) || e.Cost > std::max(money, 1200))
+							continue;
+
+						const int cb = NeuralAIv1Muscles::GetCounterBonusForV2(pHouse, pIT, infCounterUnderAttack);
+
+						if (cb > bestInfCounter)
+							bestInfCounter = cb;
+					}
+
+					const int infTrigger = infCounterUnderAttack ? 140 : 240;
+
+					if (bestInfCounter >= infTrigger)
+					{
+						const int cohortFloor = std::max(40, bestInfCounter - (infCounterUnderAttack ? 220 : 280));
+						int strongInfCount = 0;
+
+						for (auto const& e : legal)
+						{
+							if (!e.Type || e.Type->WhatAmI() != AbstractType::InfantryType)
+								continue;
+
+							auto const pIT = static_cast<const InfantryTypeClass*>(e.Type);
+
+							if (!isCombatInfCand(pIT) || e.Cost > std::max(money, 1200))
+								continue;
+
+							bool ua = false;
+
+							if (NeuralAIv1Muscles::GetCounterBonusForV2(pHouse, pIT, ua) >= cohortFloor)
+								++strongInfCount;
+						}
+
+						if (strongInfCount >= 1)
+						{
+							std::erase_if(legal, [&](const V2CandEntry& e)
+							{
+								if (e.IsInProgress || !e.Type || e.Type->WhatAmI() != AbstractType::InfantryType)
+									return false;
+
+								auto const pIT = static_cast<const InfantryTypeClass*>(e.Type);
+
+								if (!isCombatInfCand(pIT))
+									return false;
+
+								bool ua = false;
+								const int cb = NeuralAIv1Muscles::GetCounterBonusForV2(pHouse, pIT, ua);
+								return infCounterUnderAttack ? (cb < cohortFloor) : (cb < 0);
+							});
+						}
+					}
+
+					if (ownedCombatInf >= 12 && legal.size() > 1u)
+					{
+						int altInfCands = 0;
+						bool hasDomInf = false;
+
+						for (auto const& e : legal)
+						{
+							if (!e.Type || e.Type->WhatAmI() != AbstractType::InfantryType)
+								continue;
+
+							auto const pIT = const_cast<InfantryTypeClass*>(static_cast<const InfantryTypeClass*>(e.Type));
+
+							if (!isCombatInfCand(pIT))
+								continue;
+
+							const int ownedThis = pHouse->CountOwnedAndPresent(pIT);
+
+							if (ownedThis >= 8 && ownedThis * 100 >= ownedCombatInf * 55)
+							{
+								hasDomInf = true;
+							}
+							else if (e.Cost <= std::max(money, 1000))
+							{
+								bool ua = false;
+
+								if (NeuralAIv1Muscles::GetCounterBonusForV2(pHouse, pIT, ua) >= -40)
+									++altInfCands;
+							}
+						}
+
+						if (hasDomInf && altInfCands >= 1)
+						{
+							std::erase_if(legal, [&](const V2CandEntry& e)
+							{
+								if (e.IsInProgress || !e.Type || e.Type->WhatAmI() != AbstractType::InfantryType)
+									return false;
+
+								auto const pIT = const_cast<InfantryTypeClass*>(static_cast<const InfantryTypeClass*>(e.Type));
+
+								if (!isCombatInfCand(pIT))
+									return false;
+
+								const int ownedThis = pHouse->CountOwnedAndPresent(pIT);
+								return ownedThis >= 8 && ownedThis * 100 >= ownedCombatInf * 55;
+							});
+						}
+					}
+				}
+
 				if (!legal.empty())
 				{
 					int minInfCost = INT32_MAX;
@@ -6359,6 +6555,18 @@ namespace NeuralAIv2
 					// v1-Inspired Support/Transport/Specialist Vehicle & Naval Caps: prevent Nighthawk/LCRF/Repair/TerrorDrone/idle-AA/Nanocore spam
 					if (!isInProg && !isHarvUnit && !isMcv)
 					{
+						if (IsLimpetTrackingDroneV2(pUnit))
+						{
+							const bool shroudRegrows = ScenarioClass::Instance
+								&& ScenarioClass::Instance->ShroudRegrowTimer.StartTime >= 0;
+
+							if ((!enemyHasKnownGapGenerator && !shroudRegrows)
+								|| pHouse->CountOwnedAndPresent(pUnit) >= 1)
+							{
+								continue;
+							}
+						}
+
 						if (IsBaseDeployerUnitV2(pUnit))
 						{
 							if (campaignRestricted)
@@ -6833,15 +7041,62 @@ namespace NeuralAIv2
 						}
 					}
 
-					// Q2 Vehicle Diversity / Monotony Brake: once >= 8 combat vehicles exist, if one
-					// vehicle type exceeds 65% of the ground combat fleet and other affordable combat
-					// vehicles are legal (e.g. anti-infantry, hover/AA, heavy/artillery), temporarily
-					// step it aside so the neural net builds a real combined-arms mix.
+					// Stealth Raider Pack Floor: once a frontline vehicle core exists (>= 6 combat vehicles),
+					// maintain a pack of 3..8 ground Cloakable combat vehicles (e.g. TSSTNK, AVATAR5..8, <= 25%
+					// of vehicle fleet, boosted +2 when enemy air is active and the stealth vehicle shoots AA)
+					// so factions actively exploit stealth flanking, hidden AA screening, and hit-and-run raids.
+					bool stealthPackFocused = false;
+					const int desiredStealthPack = (ownedCombatVehs >= 6 && !activeCombatNeedArty)
+						? std::clamp(3 + ownedCombatVehs / 10 + (enemyAirPresent ? 2 : 0),
+							3, std::max(3, std::min(8, ownedCombatVehs / 4)))
+						: 0;
+					const bool activeNeedStealthPack = desiredStealthPack > 0
+						&& !needSoleMcv && !savingForSoleMcv && !harvStarveUnlockQ2
+						&& !(remnantNeedAntiSub && homeQuietForRemnant)
+						&& !(remnantNeedAntiAir && homeQuietForRemnant)
+						&& !activeCombatNeedAAVeh
+						&& !homeUnderHeavyThreat
+						&& ownedGroundStealthVehs < desiredStealthPack;
+
+					if (activeNeedStealthPack && !vehLegal.empty())
+					{
+						bool hasBuildStealthVeh = false;
+
+						for (auto const& e : vehLegal)
+						{
+							if (e.Type && e.Type->WhatAmI() == AbstractType::UnitType
+								&& IsGroundStealthCombatVehV2(static_cast<const UnitTypeClass*>(e.Type))
+								&& e.Cost <= std::max(money, 1800))
+							{
+								hasBuildStealthVeh = true;
+								break;
+							}
+						}
+
+						if (hasBuildStealthVeh)
+						{
+							stealthPackFocused = true;
+							std::erase_if(vehLegal, [](const V2CandEntry& e)
+							{
+								return !e.IsInProgress
+									&& (!e.Type || e.Type->WhatAmI() != AbstractType::UnitType
+										|| !IsGroundStealthCombatVehV2(static_cast<const UnitTypeClass*>(e.Type)));
+							});
+						}
+					}
+
+					// Q2 Fog-Fair Counter-Unit Cohort & Multi-Counter Rotation: uses NeuralAI.Counters.inl's
+					// Warhead.Versus + Phobos Shield + UnderAttack evaluation to keep ALL valid counters for
+					// the spotted enemy army while pruning clearly counter-ineffective vehicles, and rotates
+					// across multiple strong counters by tightening the monotony brake (45% when >= 2 counters
+					// are available, 52% otherwise).
 					if (!needSoleMcv && !savingForSoleMcv && !harvStarveUnlockQ2
 						&& !(remnantNeedAntiSub && homeQuietForRemnant)
 						&& !(remnantNeedAntiAir && homeQuietForRemnant)
 						&& !activeCombatNeedAAVeh
-						&& ownedCombatVehs >= 8 && vehLegal.size() > 1u)
+						&& !activeCombatNeedArty
+						&& !stealthPackFocused
+						&& vehLegal.size() > 1u)
 					{
 						auto isMonotonyCombatVeh = [](const UnitTypeClass* pUT) noexcept -> bool
 						{
@@ -6857,54 +7112,140 @@ namespace NeuralAIv2
 							return IsArmedNavalUnitV2(pUT);
 						};
 
-						int altCombatCands = 0;
-						int altAACands = 0;
-						bool hasDominantType = false;
+						bool vehCounterUnderAttack = false;
+						int bestVehCounter = INT32_MIN;
 
 						for (auto const& e : vehLegal)
 						{
 							if (!e.Type || e.Type->WhatAmI() != AbstractType::UnitType)
 								continue;
 
-							auto const pUT = const_cast<UnitTypeClass*>(static_cast<const UnitTypeClass*>(e.Type));
+							auto const pUT = static_cast<const UnitTypeClass*>(e.Type);
 
-							if (!isMonotonyCombatVeh(pUT))
+							if (!isMonotonyCombatVeh(pUT) || e.Cost > std::max(money, 1800))
 								continue;
 
-							const int ownedThis = pHouse->CountOwnedAndPresent(pUT);
-							const bool isDominant = ownedThis >= 6 && ownedThis * 100 >= ownedCombatVehs * 65;
+							const int cb = NeuralAIv1Muscles::GetCounterBonusForV2(pHouse, pUT, vehCounterUnderAttack);
 
-							if (isDominant)
+							if (cb > bestVehCounter)
+								bestVehCounter = cb;
+						}
+
+						const int vehTrigger = vehCounterUnderAttack ? 140 : 220;
+
+						if (bestVehCounter >= vehTrigger)
+						{
+							const int cohortFloor = std::max(40, bestVehCounter - (vehCounterUnderAttack ? 240 : 300));
+							int strongVehCount = 0;
+
+							for (auto const& e : vehLegal)
 							{
-								hasDominantType = true;
+								if (!e.Type || e.Type->WhatAmI() != AbstractType::UnitType)
+									continue;
+
+								auto const pUT = static_cast<const UnitTypeClass*>(e.Type);
+
+								if (!isMonotonyCombatVeh(pUT) || e.Cost > std::max(money, 1800))
+									continue;
+
+								bool ua = false;
+
+								if (NeuralAIv1Muscles::GetCounterBonusForV2(pHouse, pUT, ua) >= cohortFloor)
+									++strongVehCount;
 							}
-							else if (e.Cost <= std::max(money, 1500))
-							{
-								++altCombatCands;
 
-								if (CanUnitShootAirV2(pUT))
-									++altAACands;
+							if (strongVehCount >= 1)
+							{
+								std::erase_if(vehLegal, [&](const V2CandEntry& e)
+								{
+									if (e.IsInProgress || !e.Type || e.Type->WhatAmI() != AbstractType::UnitType)
+										return false;
+
+									auto const pUT = static_cast<const UnitTypeClass*>(e.Type);
+
+									if (!isMonotonyCombatVeh(pUT))
+										return false;
+
+									bool ua = false;
+									const int cb = NeuralAIv1Muscles::GetCounterBonusForV2(pHouse, pUT, ua);
+									return vehCounterUnderAttack ? (cb < cohortFloor) : (cb < -20);
+								});
 							}
 						}
 
-						if (hasDominantType && altCombatCands >= 1)
+						if (ownedCombatVehs >= 8 && vehLegal.size() > 1u)
 						{
-							std::erase_if(vehLegal, [&](const V2CandEntry& e)
+							int altCombatCands = 0;
+							int altAACands = 0;
+							int altStrongCounterCands = 0;
+
+							for (auto const& e : vehLegal)
 							{
-								if (e.IsInProgress || !e.Type || e.Type->WhatAmI() != AbstractType::UnitType)
-									return false;
+								if (!e.Type || e.Type->WhatAmI() != AbstractType::UnitType)
+									continue;
 
 								auto const pUT = const_cast<UnitTypeClass*>(static_cast<const UnitTypeClass*>(e.Type));
 
 								if (!isMonotonyCombatVeh(pUT))
-									return false;
-
-								if (severeAirDeficit && CanUnitShootAirV2(pUT) && altAACands == 0)
-									return false;
+									continue;
 
 								const int ownedThis = pHouse->CountOwnedAndPresent(pUT);
-								return ownedThis >= 6 && ownedThis * 100 >= ownedCombatVehs * 65;
-							});
+
+								if (ownedThis * 100 < ownedCombatVehs * 45 && e.Cost <= std::max(money, 1800))
+								{
+									++altCombatCands;
+
+									if (CanUnitShootAirV2(pUT))
+										++altAACands;
+
+									bool ua = false;
+
+									if (NeuralAIv1Muscles::GetCounterBonusForV2(pHouse, pUT, ua) >= 0)
+										++altStrongCounterCands;
+								}
+							}
+
+							const int monotonyPct = (altStrongCounterCands >= 2) ? 45 : 52;
+							bool hasDominantType = false;
+
+							for (auto const& e : vehLegal)
+							{
+								if (!e.Type || e.Type->WhatAmI() != AbstractType::UnitType)
+									continue;
+
+								auto const pUT = const_cast<UnitTypeClass*>(static_cast<const UnitTypeClass*>(e.Type));
+
+								if (!isMonotonyCombatVeh(pUT))
+									continue;
+
+								const int ownedThis = pHouse->CountOwnedAndPresent(pUT);
+
+								if (ownedThis >= 5 && ownedThis * 100 >= ownedCombatVehs * monotonyPct)
+								{
+									hasDominantType = true;
+									break;
+								}
+							}
+
+							if (hasDominantType && altCombatCands >= 1)
+							{
+								std::erase_if(vehLegal, [&](const V2CandEntry& e)
+								{
+									if (e.IsInProgress || !e.Type || e.Type->WhatAmI() != AbstractType::UnitType)
+										return false;
+
+									auto const pUT = const_cast<UnitTypeClass*>(static_cast<const UnitTypeClass*>(e.Type));
+
+									if (!isMonotonyCombatVeh(pUT))
+										return false;
+
+									if (severeAirDeficit && CanUnitShootAirV2(pUT) && altAACands == 0)
+										return false;
+
+									const int ownedThis = pHouse->CountOwnedAndPresent(pUT);
+									return ownedThis >= 5 && ownedThis * 100 >= ownedCombatVehs * monotonyPct;
+								});
+							}
 						}
 					}
 

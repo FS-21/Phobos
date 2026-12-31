@@ -181,4 +181,7 @@ namespace NeuralAIv1Muscles
 	void WatchUndeliveredPick(HouseClass* pHouse, TechnoTypeClass* pType, int factories) noexcept;
 	int GetFactoryCategoryCap(HouseClass* pHouse, int category) noexcept;
 	bool SellFactoriesOverDifficultyCap(HouseClass* pHouse) noexcept;
+	int GetCounterBonusForV2(HouseClass* pHouse, const TechnoTypeClass* pType, bool& outUnderAttack) noexcept;
+	bool IsCellWatchedByKnownCloakDetectorForV2(HouseClass* pHouse, CellStruct cell, int marginCells) noexcept;
+	int CountKnownCloakDetectorsNearForV2(HouseClass* pHouse, CellStruct cell, int radiusCells) noexcept;
 }
