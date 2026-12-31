@@ -11893,11 +11893,11 @@ namespace NeuralAIv2
 				if (isCombatTask && !pFoot->Target
 					&& (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard))
 				{
-					const int selfBldRadius = (task.Primitive == V2PrimitiveId::NavalStrikeZone) ? 16 : 12;
-					const int anchorBldRadius = aggressiveKeyPriority ? 24 : 20;
+					const int selfBldRadius = (task.Primitive == V2PrimitiveId::NavalStrikeZone) ? 20 : 26;
+					const int anchorBldRadius = aggressiveKeyPriority ? 28 : 24;
 					BuildingClass* pTargetBld = (distToAnchor <= anchorBldRadius)
 						? FindNearestDamageableEnemyBuildingV2(
-							pHouse, pFoot, task.AnchorCell, aggressiveKeyPriority ? 22 : 18,
+							pHouse, pFoot, task.AnchorCell, aggressiveKeyPriority ? 26 : 22,
 							isStandoffArty && !aggressiveKeyPriority, aggressiveKeyPriority)
 						: nullptr;
 
@@ -14827,6 +14827,7 @@ namespace NeuralAIv2
 		bool hasKnownHostileBuilding = false;
 		bool hasKnownHostileCoreBuilding = false;
 		bool hasKnownHostileWaterBuilding = false;
+		int knownHostileBuildingCount = 0;
 
 		for (auto const pBld : BuildingClass::Array)
 		{
@@ -14836,6 +14837,7 @@ namespace NeuralAIv2
 				&& IsEnemyBuildingKnownToV2(pHouse, pBld))
 			{
 				hasKnownHostileBuilding = true;
+				++knownHostileBuildingCount;
 
 				if (IsCoreHostileBuildingTypeV2(pBld->Type))
 					hasKnownHostileCoreBuilding = true;
@@ -14853,12 +14855,14 @@ namespace NeuralAIv2
 
 		if (hasKnownHostileBuilding)
 		{
-			const int scanRadius = hasKnownHostileWaterBuilding ? 28 : 14;
+			const int scanRadius = (knownHostileBuildingCount <= 16)
+				? 56
+				: (hasKnownHostileWaterBuilding ? 34 : 30);
 			int finishOrdersIssued = 0;
 
 			for (auto const pFoot : FootClass::Array)
 			{
-				if (finishOrdersIssued >= 48)
+				if (finishOrdersIssued >= 96)
 					break;
 
 				if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->InLimbo
@@ -14872,23 +14876,36 @@ namespace NeuralAIv2
 				if (pFoot->CurrentMission != Mission::Guard && pFoot->CurrentMission != Mission::Area_Guard)
 					continue;
 
-				if (IsFootLeavingFactory(pFoot) || NeuralAIv1Muscles::IsFootInLandTaxi(pHouse, pFoot->UniqueID))
+				if (IsFootLeavingFactory(pFoot) || IsHarvesterUnit(pFoot) || IsDeployerVehicle(pFoot)
+					|| NeuralAIv1Muscles::IsFootInLandTaxi(pHouse, pFoot->UniqueID)
+					|| NeuralAIv1Muscles::IsFootInTransportOp(pHouse, pFoot->UniqueID))
+				{
 					continue;
+				}
 
 				if (auto const* pLease = FindUnitLeaseConst(*pState, pFoot->UniqueID))
 				{
-					if (pLease->TaskId != V2TaskNone && pLease->Mode != V2LeaseMode::ZoneHold)
-						continue;
-
 					if (pLease->PrimitiveId == static_cast<uint8_t>(V2PrimitiveId::RetreatAndRegroup)
+						|| pLease->PrimitiveId == static_cast<uint8_t>(V2PrimitiveId::SpecOpsZone)
+						|| pLease->PrimitiveId == static_cast<uint8_t>(V2PrimitiveId::ScoutZone)
 						|| (pLease->Flags & V2LeaseFlag_InRepairDetour) != 0u)
 					{
 						continue;
 					}
+
+					const bool idleArrivedAssault = pLease->Mode == V2LeaseMode::Transit
+						&& pFoot->Destination == nullptr
+						&& (pLease->PrimitiveId == static_cast<uint8_t>(V2PrimitiveId::AttackZone)
+							|| pLease->PrimitiveId == static_cast<uint8_t>(V2PrimitiveId::AmphibiousOrAirborneAssaultZone)
+							|| pLease->PrimitiveId == static_cast<uint8_t>(V2PrimitiveId::HarassEcoZone));
+
+					if (pLease->TaskId != V2TaskNone && pLease->Mode != V2LeaseMode::ZoneHold && !idleArrivedAssault)
+						continue;
 				}
 
 				if (BuildingClass* const pNearBld = FindNearestDamageableEnemyBuildingV2(pHouse, pFoot, pFoot->GetMapCoords(), scanRadius))
 				{
+					V2SyncArchiveTarget(pFoot, pNearBld->GetMapCoords());
 					OrderFootAttackBuildingV2(pFoot, pNearBld);
 					++finishOrdersIssued;
 				}
@@ -15683,6 +15700,7 @@ namespace NeuralAIv2
 					bool hasIdleSelfWaterUnit = false;
 					std::vector<const TechnoTypeClass*> idleGroundCombatTypes;
 					std::vector<const TechnoTypeClass*> idleStrandedHomeTypes;
+					std::vector<int> idleUnitGroundZones;
 
 					for (auto const pFoot : FootClass::Array)
 					{
@@ -15755,8 +15773,12 @@ namespace NeuralAIv2
 							if (std::find(idleGroundCombatTypes.begin(), idleGroundCombatTypes.end(), pType) == idleGroundCombatTypes.end())
 								idleGroundCombatTypes.push_back(pType);
 
-							if (surgeHomeZone > 1
-								&& MapClass::Instance.GetMovementZoneType(pFoot->GetMapCoords(), MovementZone::Normal, pFoot->OnBridge) == surgeHomeZone)
+							const int fz = MapClass::Instance.GetMovementZoneType(pFoot->GetMapCoords(), MovementZone::Normal, pFoot->OnBridge);
+
+							if (fz > 1 && std::find(idleUnitGroundZones.begin(), idleUnitGroundZones.end(), fz) == idleUnitGroundZones.end())
+								idleUnitGroundZones.push_back(fz);
+
+							if (surgeHomeZone > 1 && fz == surgeHomeZone)
 							{
 								++idleStrandedHomeUnits;
 
@@ -15767,12 +15789,14 @@ namespace NeuralAIv2
 					}
 
 					const bool normalSurgeReady = activeOffensiveTasks < 2 && idleCombatUnits >= 24;
+					const bool sameLandIdleFinisherSurge = activeOffensiveTasks >= 2 && activeOffensiveTasks < 5
+						&& idleCombatUnits >= 20;
 					const bool strandedSealiftSurge = activeOffensiveTasks >= 2
 						&& idleStrandedHomeUnits >= 16
 						&& !idleStrandedHomeTypes.empty()
 						&& homeAnchor != CellStruct::Empty;
 
-					if (normalSurgeReady || strandedSealiftSurge)
+					if (normalSurgeReady || sameLandIdleFinisherSurge || strandedSealiftSurge)
 					{
 						struct SurgeTargetCand
 						{
@@ -15793,32 +15817,39 @@ namespace NeuralAIv2
 							if (nc == CellStruct::Empty)
 								continue;
 
+							const int nodeZone = graph.NodeMeta[ni].GroundZone;
 							const bool groundReach = (graph.EdgeMatrix[0][ni] & (EdgeBit::SameGroundZone | EdgeBit::IntactBridge)) != 0u;
+							const bool idleAlreadyOnNodeLand = nodeZone > 1
+								&& std::find(idleUnitGroundZones.begin(), idleUnitGroundZones.end(), nodeZone) != idleUnitGroundZones.end();
+							const bool directLocalReach = groundReach || idleAlreadyOnNodeLand || hasIdleSelfWaterUnit;
 
-							if (strandedSealiftSurge)
+							if (!normalSurgeReady)
 							{
-								if (groundReach || graph.NodeMeta[ni].GroundZone <= 1)
-									continue;
+								bool acceptedExtraSurge = false;
 
-								bool ownedFerryReach = false;
+								if (sameLandIdleFinisherSurge && directLocalReach)
+									acceptedExtraSurge = true;
 
-								for (auto const pIdleType : idleStrandedHomeTypes)
+								if (!acceptedExtraSurge && strandedSealiftSurge && !groundReach && nodeZone > 1)
 								{
-									if (NeuralAIv1Muscles::CanHouseCarryWithOwnedTransport(pHouse, pIdleType, homeAnchor, nc))
+									for (auto const pIdleType : idleStrandedHomeTypes)
 									{
-										ownedFerryReach = true;
-										break;
+										if (NeuralAIv1Muscles::CanHouseCarryWithOwnedTransport(pHouse, pIdleType, homeAnchor, nc))
+										{
+											acceptedExtraSurge = true;
+											break;
+										}
 									}
 								}
 
-								if (!ownedFerryReach)
+								if (!acceptedExtraSurge)
 									continue;
 							}
 							else
 							{
 								bool ferryReach = false;
 
-								if (!groundReach && !hasIdleSelfWaterUnit && homeAnchor != CellStruct::Empty)
+								if (!directLocalReach && homeAnchor != CellStruct::Empty)
 								{
 									for (auto const pIdleType : idleGroundCombatTypes)
 									{
@@ -15830,7 +15861,7 @@ namespace NeuralAIv2
 									}
 								}
 
-								if (!groundReach && !ferryReach && !hasIdleSelfWaterUnit)
+								if (!directLocalReach && !ferryReach)
 									continue;
 							}
 
@@ -15839,7 +15870,8 @@ namespace NeuralAIv2
 							SurgeTargetCand cand {};
 							cand.NodeId = ni;
 							cand.AlreadyTargeted = (activeOffNodeMask & (1u << ni)) != 0u;
-							cand.Score = graph.NodeStats[ni].EnemyBuildingCost + baseBonus - dist * 20;
+							cand.Score = graph.NodeStats[ni].EnemyBuildingCost + baseBonus
+								+ (idleAlreadyOnNodeLand ? 3000 : 0) - dist * 20;
 							surgeCands.push_back(cand);
 						}
 
