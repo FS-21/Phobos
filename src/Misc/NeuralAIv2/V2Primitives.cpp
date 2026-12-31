@@ -18,6 +18,7 @@
 #include <LocomotionClass.h>
 #include <MapClass.h>
 #include <OverlayTypeClass.h>
+#include <SessionClass.h>
 #include <SuperClass.h>
 #include <SuperWeaponTypeClass.h>
 #include <TechnoClass.h>
@@ -5328,6 +5329,16 @@ namespace NeuralAIv2
 						if (ManhattanDist(pHut->GetMapCoords(), anchorCell) <= 24)
 							pCapBld = pHut;
 					}
+
+					if (!pCapBld)
+					{
+						if (BuildingClass* const pShortcutHut = NeuralAIv1Muscles::PickShortcutBridgeRepairHutForV2(
+							pHouse, pInf->GetMapCoords(), infZone, bridgeSpan))
+						{
+							if (ManhattanDist(pShortcutHut->GetMapCoords(), anchorCell) <= 32)
+								pCapBld = pShortcutHut;
+						}
+					}
 				}
 
 				if (pCapBld)
@@ -5761,7 +5772,8 @@ namespace NeuralAIv2
 				if (requireSafe && HasHostileThreatNearCellV2(pHouse, bc, 12))
 					continue;
 
-				const int d = (refCell != CellStruct::Empty) ? ManhattanDist(bc, refCell) : 0;
+				const int d = ((refCell != CellStruct::Empty) ? ManhattanDist(bc, refCell) : 0)
+					+ (NeuralAIv1Muscles::IsPassageMouthCellForV2(bc) ? 40 : 0);
 
 				if (bestCell == CellStruct::Empty || d < bestDist || (d == bestDist && pBld->UniqueID < bestUid))
 				{
@@ -14149,13 +14161,18 @@ namespace NeuralAIv2
 				}
 			}
 
-			// Same-zone broken bridge repair takes priority over ordinary captures so isolated islands
-			// reopen their exit bridge before sending idle Engineers on distant or cross-island errands.
+			// Same-zone broken bridge repair (both isolating bridges and frontline shortcut bridges)
+			// takes priority over ordinary captures so islands reopen direct attack routes instead of
+			// detouring across the map or funneling armies through a single 2-cell bridge.
 			if (!hasActiveTaskLease && !IsFootLeavingFactory(pInf))
 			{
 				int bridgeSpan = -1;
+				BuildingClass* pBridgeHut = NeuralAIv1Muscles::PickBridgeRepairHut(pHouse, bridgeSpan);
 
-				if (BuildingClass* const pBridgeHut = NeuralAIv1Muscles::PickBridgeRepairHut(pHouse, bridgeSpan))
+				if (!pBridgeHut)
+					pBridgeHut = NeuralAIv1Muscles::PickShortcutBridgeRepairHutForV2(pHouse, here, engZone, bridgeSpan);
+
+				if (pBridgeHut)
 				{
 					const CellStruct hutCell = pBridgeHut->GetMapCoords();
 					const int hutZone = MapClass::Instance.GetMovementZoneType(hutCell, MovementZone::Normal, false);
@@ -14853,6 +14870,263 @@ namespace NeuralAIv2
 			NeuralAIv1Muscles::NoteRemnantLeadsForV2(pHouse);
 		}
 
+		// Track last frame any hostile building or visible hostile unit was observed (100% fog-fair),
+		// driving progressive remnant sensor-sweep scaling.
+		bool hasAnyVisibleHostile = hasKnownHostileBuilding;
+
+		if (!hasAnyVisibleHostile)
+		{
+			for (auto const pTech : TechnoClass::Array)
+			{
+				if (!pTech || pTech->InLimbo || !pTech->IsAlive || !pTech->Owner
+					|| pTech->WhatAmI() == AbstractType::Building
+					|| !IsHostileHouse(pHouse, pTech->Owner)
+					|| IsHostileTechnoHiddenV2(pHouse, pTech))
+				{
+					continue;
+				}
+
+				if (IsCellKnownToV2(pHouse, pTech->GetMapCoords()))
+				{
+					hasAnyVisibleHostile = true;
+					break;
+				}
+			}
+		}
+
+		if (hasAnyVisibleHostile)
+			pState->LastKnownHostileAnyFrame = now;
+
+		// Honorable helpless surrender (skirmish/multiplayer only, never in campaign):
+		// if a V2 house has 0 buildings, 0 MCV/deployers, 0 armed units, and 0 engineers/spies/thieves/C4
+		// (only unarmed units such as cloaked harvesters sitting in Harvest with no refinery), first send
+		// them to any visible reachable crate when Crates are enabled; if Crates are off (after 20s) or
+		// no reachable visible crate exists for 60s, call FlagToDie() so HouseClass::AI cleanly executes
+		// Blowup_All + MPlayer_Defeated deterministically on all clients.
+		if (!SessionClass::IsCampaign() && !pHouse->Defeated && !pHouse->IsNeutral()
+			&& !pHouse->IsHumanPlayer && !pHouse->IsInitiallyObserver() && now >= 1800
+			&& (now + pHouse->ArrayIndex * 17) % 60 == 0 && HasUndefeatedHostileV2(pHouse))
+		{
+			bool hasAliveBuilding = false;
+
+			for (auto const pBld : pHouse->Buildings)
+			{
+				if (pBld && pBld->IsAlive && !pBld->InLimbo && pBld->Type && !pBld->Type->Insignificant)
+				{
+					hasAliveBuilding = true;
+					break;
+				}
+			}
+
+			bool hasDeployer = false;
+
+			if (!hasAliveBuilding)
+			{
+				for (auto const pUnit : UnitClass::Array)
+				{
+					if (pUnit && pUnit->Owner == pHouse && pUnit->IsAlive && pUnit->Type && pUnit->Type->DeploysInto)
+					{
+						hasDeployer = true;
+						break;
+					}
+				}
+			}
+
+			bool hasCapableUnit = false;
+			std::vector<FootClass*> helplessUnarmedUnits;
+
+			if (!hasAliveBuilding && !hasDeployer)
+			{
+				for (auto const pFoot : FootClass::Array)
+				{
+					if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive)
+						continue;
+
+					auto const pFT = pFoot->GetTechnoType();
+
+					if (!pFT || pFT->Insignificant)
+						continue;
+
+					if (pFoot->WhatAmI() == AbstractType::Infantry)
+					{
+						auto const pInfT = static_cast<const InfantryTypeClass*>(pFT);
+
+						if (pInfT->Engineer || pInfT->VehicleThief || (pInfT->Infiltrate && pInfT->Agent) || pInfT->C4)
+						{
+							hasCapableUnit = true;
+							break;
+						}
+					}
+
+					for (int w = 0; w < 2; ++w)
+					{
+						const WeaponTypeClass* const pW = pFT->GetWeapon(w, false).WeaponType;
+
+						if (pW && !pW->NeverUse && !pW->Camera
+							&& (pW->Damage > 0 || pW->Spawner
+								|| (pW->Warhead && (pW->Warhead->MindControl || pW->Warhead->IvanBomb))))
+						{
+							hasCapableUnit = true;
+							break;
+						}
+					}
+
+					if (hasCapableUnit)
+						break;
+
+					if (!pFoot->InLimbo && !pFoot->Transporter && pFoot->WhatAmI() != AbstractType::Aircraft)
+						helplessUnarmedUnits.push_back(pFoot);
+				}
+			}
+
+			if (!hasAliveBuilding && !hasDeployer && !hasCapableUnit && !helplessUnarmedUnits.empty())
+			{
+				bool anyHeadingToCrate = false;
+
+				if (GameModeOptionsClass::Instance.Crates)
+				{
+					std::vector<CellClass*> visibleCrates;
+
+					for (auto const& crate : MapClass::Instance.Crates)
+					{
+						auto const pCrateCell = MapClass::Instance.TryGetCellAt(crate.Location);
+
+						if (!pCrateCell || pCrateCell->OverlayTypeIndex < 0
+							|| pCrateCell->OverlayTypeIndex >= OverlayTypeClass::Array.Count
+							|| !IsCellExploredByV2(pHouse, crate.Location))
+						{
+							continue;
+						}
+
+						if (auto const pOvl = OverlayTypeClass::Array.GetItem(pCrateCell->OverlayTypeIndex);
+							pOvl && pOvl->Crate
+							&& std::find(visibleCrates.begin(), visibleCrates.end(), pCrateCell) == visibleCrates.end())
+						{
+							visibleCrates.push_back(pCrateCell);
+						}
+					}
+
+					std::sort(visibleCrates.begin(), visibleCrates.end(), [](const CellClass* a, const CellClass* b)
+					{
+						if (a->MapCoords.Y != b->MapCoords.Y)
+							return a->MapCoords.Y < b->MapCoords.Y;
+
+						return a->MapCoords.X < b->MapCoords.X;
+					});
+
+					std::sort(helplessUnarmedUnits.begin(), helplessUnarmedUnits.end(), [](const FootClass* a, const FootClass* b)
+					{
+						return a->UniqueID < b->UniqueID;
+					});
+
+					std::vector<CellClass*> claimedCrates;
+
+					for (auto const pUnit : helplessUnarmedUnits)
+					{
+						auto const pUT = pUnit->GetTechnoType();
+
+						if (!pUT)
+							continue;
+
+						if (pUnit->Destination != nullptr)
+						{
+							const CellStruct dstC = CellClass::Coord2Cell(pUnit->Destination->GetCoords());
+
+							if (auto const pDstCell = MapClass::Instance.TryGetCellAt(dstC);
+								pDstCell && pDstCell->OverlayTypeIndex >= 0
+								&& pDstCell->OverlayTypeIndex < OverlayTypeClass::Array.Count)
+							{
+								if (auto const pDstOvl = OverlayTypeClass::Array.GetItem(pDstCell->OverlayTypeIndex);
+									pDstOvl && pDstOvl->Crate)
+								{
+									anyHeadingToCrate = true;
+									claimedCrates.push_back(pDstCell);
+									continue;
+								}
+							}
+						}
+
+						const bool canCross = IsAmphibiousLandAndWaterV2(pUT) || IsFlyerFootV2(pUnit);
+						const CellStruct cur = pUnit->GetMapCoords();
+						const int uZone = canCross
+							? -1
+							: MapClass::Instance.GetMovementZoneType(cur, MovementZone::Normal, pUnit->OnBridge);
+						CellClass* pBestCrate = nullptr;
+						int bestDist = INT32_MAX;
+
+						for (auto const pCrateCell : visibleCrates)
+						{
+							if (std::find(claimedCrates.begin(), claimedCrates.end(), pCrateCell) != claimedCrates.end())
+								continue;
+
+							if (pUT->Naval && !IsAmphibiousLandAndWaterV2(pUT))
+							{
+								if (pCrateCell->LandType != LandType::Water
+									|| NeuralAIv1Muscles::IsOutOfNavalReach(pUnit, pCrateCell->MapCoords, INT32_MAX))
+								{
+									continue;
+								}
+							}
+							else if (!canCross)
+							{
+								if (pCrateCell->LandType == LandType::Water)
+									continue;
+
+								const int cZone = MapClass::Instance.GetMovementZoneType(
+									pCrateCell->MapCoords, MovementZone::Normal, false);
+
+								if (cZone < 0 || !IsFootSameGroundCellV2(pHouse, pUnit, pCrateCell->MapCoords, uZone, cZone))
+									continue;
+							}
+
+							const int d = ManhattanDist(cur, pCrateCell->MapCoords);
+
+							if (d < bestDist)
+							{
+								bestDist = d;
+								pBestCrate = pCrateCell;
+							}
+						}
+
+						if (pBestCrate)
+						{
+							claimedCrates.push_back(pBestCrate);
+							pUnit->ClearMegaMissionData();
+							pUnit->SetDestination(pBestCrate, true);
+							pUnit->QueueMission(Mission::Move, false);
+							anyHeadingToCrate = true;
+						}
+					}
+				}
+
+				if (anyHeadingToCrate)
+				{
+					pState->HelplessSinceFrame = -1;
+				}
+				else
+				{
+					if (pState->HelplessSinceFrame < 0)
+						pState->HelplessSinceFrame = now;
+
+					const int resignGraceFrames = GameModeOptionsClass::Instance.Crates ? 900 : 300;
+
+					if (now >= pState->HelplessSinceFrame
+						&& now - pState->HelplessSinceFrame >= resignGraceFrames)
+					{
+						Debug::Log("[NeuralAIv2] House %d helpless resign (0 buildings, 0 deployers, 0 armed/specialist units, %d unarmed units, crates=%d) at frame %d.\n",
+							pHouse->ArrayIndex, static_cast<int>(helplessUnarmedUnits.size()),
+							GameModeOptionsClass::Instance.Crates ? 1 : 0, now);
+						pHouse->FlagToDie();
+						return;
+					}
+				}
+			}
+			else
+			{
+				pState->HelplessSinceFrame = -1;
+			}
+		}
+
 		if (hasKnownHostileBuilding)
 		{
 			const int scanRadius = (knownHostileBuildingCount <= 16)
@@ -14925,8 +15199,21 @@ namespace NeuralAIv2
 					&& now - pState->LastKnownHostileBldFrame >= 180)
 				|| now >= 10800;
 
+			if (remnantHuntNow && pState->LastKnownHostileAnyFrame < 0)
+			{
+				pState->LastKnownHostileAnyFrame = (pState->LastKnownHostileBldFrame >= 0)
+					? pState->LastKnownHostileBldFrame
+					: now;
+			}
+
+			const int remnantDryFrames = (remnantHuntNow && !hasAnyVisibleHostile
+				&& pState->LastKnownHostileAnyFrame >= 0 && now >= pState->LastKnownHostileAnyFrame)
+				? (now - pState->LastKnownHostileAnyFrame)
+				: 0;
+			const int sweepCadenceFrames = (remnantDryFrames >= 1800) ? 90 : 120;
+
 			if (hasUndefeatedHostile && remnantPhaseActive
-				&& (now < pState->LastRemnantSweepFrame || now - pState->LastRemnantSweepFrame >= 120))
+				&& (now < pState->LastRemnantSweepFrame || now - pState->LastRemnantSweepFrame >= sweepCadenceFrames))
 			{
 				pState->LastRemnantSweepFrame = now;
 
@@ -15300,12 +15587,49 @@ namespace NeuralAIv2
 					}
 				}
 
-				// Fog-fair underwater/cloak sonar sweep: patrol explored water cells not currently covered
-				// by friendly/allied sensors so cloaked submarines are uncovered across all water basins.
+				// Fog-fair underwater/cloak sonar sweep + progressive explored-land stealth/disguise sensor sweep:
+				// escalates sensor count, grid density, and idle-task reclamation over remnantDryFrames so hidden
+				// cloaked/disguised remnants across large maps are uncovered rapidly.
 				if (remnantHuntNow)
 				{
+					auto getEffectiveCloakSensorRadius = [](const TechnoTypeClass* pT) noexcept -> int
+					{
+						if (!pT)
+							return 0;
+
+						if (pT->SensorsSight > 0)
+							return pT->SensorsSight;
+
+						if (pT->Sensors)
+							return std::max(1, pT->Sight);
+
+						return 0;
+					};
+
+					const bool allowReclaimIdleTaskSensors = (remnantDryFrames >= 900);
+					const int maxSonarSent = (remnantDryFrames >= 4500) ? 24
+						: ((remnantDryFrames >= 3150) ? 16
+							: ((remnantDryFrames >= 1800) ? 12
+								: ((remnantDryFrames >= 900) ? 8 : 4)));
+					const int sonarTargetSpacing = (remnantDryFrames >= 3150) ? 8
+						: ((remnantDryFrames >= 1800) ? 10 : 14);
+					const int maxLandSensors = (remnantDryFrames >= 4500) ? 48
+						: ((remnantDryFrames >= 3150) ? 32
+							: ((remnantDryFrames >= 1800) ? 20
+								: ((remnantDryFrames >= 900) ? 12 : 6)));
+					const int landGridStep = (remnantDryFrames >= 4500) ? 4
+						: ((remnantDryFrames >= 3150) ? 5
+							: ((remnantDryFrames >= 1800) ? 6
+								: ((remnantDryFrames >= 900) ? 7 : 8)));
+					const int landTargetSpacing = (remnantDryFrames >= 4500) ? 6
+						: ((remnantDryFrames >= 3150) ? 7
+							: ((remnantDryFrames >= 1800) ? 9
+								: ((remnantDryFrames >= 900) ? 11 : 14)));
+
 					std::vector<DWORD> dispatchedSonarIds;
 					std::vector<int> ownCoveredWaterZones;
+					std::vector<CellStruct> chosenSonarTargets;
+					std::vector<CellStruct> chosenLandSensorTargets;
 
 					for (auto const pBld : pHouse->Buildings)
 					{
@@ -15321,6 +15645,8 @@ namespace NeuralAIv2
 							ownCoveredWaterZones.push_back(wz);
 					}
 
+					// Pre-seed target lists with in-transit own sensor destinations so consecutive waves
+					// fan out into uncovered regions instead of sending multiple sensors to the same sector.
 					std::vector<FootClass*> sonarSensors;
 
 					for (auto const pFoot : FootClass::Array)
@@ -15342,6 +15668,23 @@ namespace NeuralAIv2
 
 							if (swz >= 0 && std::find(ownCoveredWaterZones.begin(), ownCoveredWaterZones.end(), swz) == ownCoveredWaterZones.end())
 								ownCoveredWaterZones.push_back(swz);
+						}
+
+						const bool footHasAnySensor = pHT->Sensors || pHT->SensorsSight > 0
+							|| pHT->DetectDisguise || pHT->DetectDisguiseRange > 0;
+
+						if (footHasAnySensor && pFoot->Destination != nullptr
+							&& (pFoot->CurrentMission == Mission::Move || pFoot->CurrentMission == Mission::AttackMove))
+						{
+							const CellStruct dstC = CellClass::Coord2Cell(pFoot->Destination->GetCoords());
+
+							if (auto const pDstCell = MapClass::Instance.TryGetCellAt(dstC))
+							{
+								if (pDstCell->LandType == LandType::Water)
+									chosenSonarTargets.push_back(dstC);
+								else
+									chosenLandSensorTargets.push_back(dstC);
+							}
 						}
 
 						if (pFoot->Deactivated || pFoot->IsUnderEMP() || pFoot->Target != nullptr)
@@ -15388,14 +15731,18 @@ namespace NeuralAIv2
 
 						if (auto const* pLease = FindUnitLeaseConst(*pState, pFoot->UniqueID))
 						{
-							if (pLease->TaskId != V2TaskNone && !IsRoutineDefendOrZoneHoldV2(pLease))
+							if (pLease->TaskId != V2TaskNone
+								&& !IsRoutineDefendOrZoneHoldV2(pLease)
+								&& !allowReclaimIdleTaskSensors)
+							{
 								continue;
+							}
 						}
 
 						sonarSensors.push_back(pFoot);
 					}
 
-					std::sort(sonarSensors.begin(), sonarSensors.end(), [](FootClass* a, FootClass* b)
+					std::sort(sonarSensors.begin(), sonarSensors.end(), [&](FootClass* a, FootClass* b)
 					{
 						auto const pTA = a->GetTechnoType();
 						auto const pTB = b->GetTechnoType();
@@ -15404,6 +15751,12 @@ namespace NeuralAIv2
 
 						if (crossA != crossB)
 							return crossA;
+
+						const int radA = getEffectiveCloakSensorRadius(pTA);
+						const int radB = getEffectiveCloakSensorRadius(pTB);
+
+						if (radA != radB)
+							return radA > radB;
 
 						const int sa = pTA ? pTA->Speed : 0;
 						const int sb = pTB ? pTB->Speed : 0;
@@ -15414,42 +15767,41 @@ namespace NeuralAIv2
 						return a->UniqueID < b->UniqueID;
 					});
 
-					std::vector<CellStruct> chosenSonarTargets;
 					const int spanX = std::max(1, bounds.Right - bounds.Left);
 					const int spanY = std::max(1, bounds.Bottom - bounds.Top);
 					int sonarSent = 0;
 
 					for (auto const pSensor : sonarSensors)
 					{
-						if (sonarSent >= 4)
+						if (sonarSent >= maxSonarSent)
 							break;
 
 						auto const pHT = pSensor->GetTechnoType();
 						const bool pureNavalSensor = pHT->Naval && !IsAmphibiousLandAndWaterV2(pHT);
 						const bool crossBasinSensor = IsAmphibiousLandAndWaterV2(pHT) || IsFlyerFootV2(pSensor);
-						const int phase = (now / 120) + pHouse->ArrayIndex * 3 + sonarSent * 5;
-						const int offsetX = ((phase * 3) % 10 + 10) % 10;
-						const int offsetY = ((phase * 7) % 10 + 10) % 10;
-						const int qIdx = ((phase % 16) + 16) % 16;
+						const int phase = (now / sweepCadenceFrames) + pHouse->ArrayIndex * 3 + sonarSent * 13;
+						const int offsetX = ((phase * 3) % 8 + 8) % 8;
+						const int offsetY = ((phase * 5) % 8 + 8) % 8;
+						const int qIdx = ((phase % 64) + 64) % 64;
 						const CellStruct sweepPivot {
-							static_cast<short>(bounds.Left + (spanX * ((qIdx % 4) * 2 + 1)) / 8),
-							static_cast<short>(bounds.Top + (spanY * ((qIdx / 4) * 2 + 1)) / 8)
+							static_cast<short>(bounds.Left + (spanX * ((qIdx % 8) * 2 + 1)) / 16),
+							static_cast<short>(bounds.Top + (spanY * ((qIdx / 8) * 2 + 1)) / 16)
 						};
 						const CellStruct cur = pSensor->GetMapCoords();
 						CellStruct bestSonarCell = CellStruct::Empty;
 						int bestTier = INT32_MAX;
 						int bestPivotDist = INT32_MAX;
 
-						for (int y = std::max(4, bounds.Top + 4) + offsetY; y <= bounds.Bottom - 4; y += 10)
+						for (int y = std::max(2, bounds.Top + 2) + offsetY; y <= bounds.Bottom - 2; y += 8)
 						{
-							for (int x = std::max(4, bounds.Left + 4) + offsetX; x <= bounds.Right - 4; x += 10)
+							for (int x = std::max(2, bounds.Left + 2) + offsetX; x <= bounds.Right - 2; x += 8)
 							{
 								const CellStruct c { static_cast<short>(x), static_cast<short>(y) };
 
 								if (!MapClass::Instance.IsWithinUsableArea(c, true) || !IsCellExploredByV2(pHouse, c))
 									continue;
 
-								if (ManhattanDist(cur, c) < 10)
+								if (ManhattanDist(cur, c) < 8)
 									continue;
 
 								auto const pCell = MapClass::Instance.TryGetCellAt(c);
@@ -15472,7 +15824,7 @@ namespace NeuralAIv2
 
 								for (const CellStruct& prev : chosenSonarTargets)
 								{
-									if (ManhattanDist(c, prev) < 14)
+									if (ManhattanDist(c, prev) < sonarTargetSpacing)
 									{
 										tooCloseToOther = true;
 										break;
@@ -15525,8 +15877,8 @@ namespace NeuralAIv2
 
 					// Fog-fair explored-land stealth & disguise sensor sweep: once shroud is cleared,
 					// patrol explored passable land cells not currently covered by friendly/allied
-					// sensors/disguise-detectors so cloaked or disguised land remnants (e.g. Chameleon
-					// Spies, Spies, Stealth Tanks, Subterranean Tanks) cannot stall endgame victory.
+					// sensors/disguise-detectors, escalating progressively from 6 up to 48 sweepers
+					// so cloaked or disguised land remnants cannot stall endgame victory.
 					std::vector<FootClass*> landSensors;
 
 					for (auto const pFoot : FootClass::Array)
@@ -15592,14 +15944,18 @@ namespace NeuralAIv2
 
 						if (auto const* pLease = FindUnitLeaseConst(*pState, pFoot->UniqueID))
 						{
-							if (pLease->TaskId != V2TaskNone && !IsRoutineDefendOrZoneHoldV2(pLease))
+							if (pLease->TaskId != V2TaskNone
+								&& !IsRoutineDefendOrZoneHoldV2(pLease)
+								&& !allowReclaimIdleTaskSensors)
+							{
 								continue;
+							}
 						}
 
 						landSensors.push_back(pFoot);
 					}
 
-					std::sort(landSensors.begin(), landSensors.end(), [](FootClass* a, FootClass* b)
+					std::sort(landSensors.begin(), landSensors.end(), [&](FootClass* a, FootClass* b)
 					{
 						auto const pTA = a->GetTechnoType();
 						auto const pTB = b->GetTechnoType();
@@ -15615,8 +15971,8 @@ namespace NeuralAIv2
 						if (crossA != crossB)
 							return crossA;
 
-						const int radA = pTA ? std::max(pTA->SensorsSight, pTA->DetectDisguiseRange) : 0;
-						const int radB = pTB ? std::max(pTB->SensorsSight, pTB->DetectDisguiseRange) : 0;
+						const int radA = std::max(getEffectiveCloakSensorRadius(pTA), pTA ? pTA->DetectDisguiseRange : 0);
+						const int radB = std::max(getEffectiveCloakSensorRadius(pTB), pTB ? pTB->DetectDisguiseRange : 0);
 
 						if (radA != radB)
 							return radA > radB;
@@ -15630,18 +15986,17 @@ namespace NeuralAIv2
 						return a->UniqueID < b->UniqueID;
 					});
 
-					std::vector<CellStruct> chosenLandSensorTargets;
 					std::vector<int> sweptGroundZones;
 					std::vector<DWORD> dispatchedLandSensorIds;
 					int landSensorSent = 0;
 
 					// Pass 0 ensures each distinct occupied ground island gets at least one sweeper
-					// alongside cross-water sensors; Pass 1 fills remaining sweep slots up to 6.
-					for (int pass = 0; pass < 2 && landSensorSent < 6; ++pass)
+					// alongside cross-water sensors; Pass 1 fills remaining progressive sweep slots.
+					for (int pass = 0; pass < 2 && landSensorSent < maxLandSensors; ++pass)
 					{
 						for (auto const pSensor : landSensors)
 						{
-							if (landSensorSent >= 6)
+							if (landSensorSent >= maxLandSensors)
 								break;
 
 							if (std::find(dispatchedLandSensorIds.begin(), dispatchedLandSensorIds.end(), pSensor->UniqueID) != dispatchedLandSensorIds.end())
@@ -15662,27 +16017,27 @@ namespace NeuralAIv2
 
 							const bool hasCloakSensor = pHT->Sensors || pHT->SensorsSight > 0;
 							const bool hasDisguiseSensor = pHT->DetectDisguise || pHT->DetectDisguiseRange > 0;
-							const int phase = (now / 120) + pHouse->ArrayIndex * 5 + landSensorSent * 7;
-							const int offsetX = ((phase * 3) % 8 + 8) % 8;
-							const int offsetY = ((phase * 5) % 8 + 8) % 8;
-							const int qIdx = ((phase % 16) + 16) % 16;
+							const int phase = (now / sweepCadenceFrames) * 7 + pHouse->ArrayIndex * 5 + landSensorSent * 13;
+							const int offsetX = ((phase * 3) % landGridStep + landGridStep) % landGridStep;
+							const int offsetY = ((phase * 5) % landGridStep + landGridStep) % landGridStep;
+							const int qIdx = ((phase % 64) + 64) % 64;
 							const CellStruct sweepPivot {
-								static_cast<short>(bounds.Left + (spanX * ((qIdx % 4) * 2 + 1)) / 8),
-								static_cast<short>(bounds.Top + (spanY * ((qIdx / 4) * 2 + 1)) / 8)
+								static_cast<short>(bounds.Left + (spanX * ((qIdx % 8) * 2 + 1)) / 16),
+								static_cast<short>(bounds.Top + (spanY * ((qIdx / 8) * 2 + 1)) / 16)
 							};
 							CellStruct bestLandCell = CellStruct::Empty;
 							int bestPivotDist = INT32_MAX;
 
-							for (int y = std::max(4, bounds.Top + 4) + offsetY; y <= bounds.Bottom - 4; y += 8)
+							for (int y = std::max(2, bounds.Top + 2) + offsetY; y <= bounds.Bottom - 2; y += landGridStep)
 							{
-								for (int x = std::max(4, bounds.Left + 4) + offsetX; x <= bounds.Right - 4; x += 8)
+								for (int x = std::max(2, bounds.Left + 2) + offsetX; x <= bounds.Right - 2; x += landGridStep)
 								{
 									const CellStruct c { static_cast<short>(x), static_cast<short>(y) };
 
 									if (!MapClass::Instance.IsWithinUsableArea(c, true) || !IsCellExploredByV2(pHouse, c))
 										continue;
 
-									if (ManhattanDist(cur, c) < 8)
+									if (ManhattanDist(cur, c) < 6)
 										continue;
 
 									auto const pCell = MapClass::Instance.TryGetCellAt(c);
@@ -15723,7 +16078,7 @@ namespace NeuralAIv2
 
 									for (const CellStruct& prev : chosenLandSensorTargets)
 									{
-										if (ManhattanDist(c, prev) < 14)
+										if (ManhattanDist(c, prev) < landTargetSpacing)
 										{
 											tooCloseToOther = true;
 											break;

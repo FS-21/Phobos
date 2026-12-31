@@ -3172,6 +3172,20 @@ namespace NeuralAIv2
 		int ownedMindControlInf = 0;
 		int ownedHealerInf = 0;
 		int ownedAAOnlyInf = 0;
+		auto getEffectiveCloakSensorRad = [](const TechnoTypeClass* pT) noexcept -> int
+		{
+			if (!pT)
+				return 0;
+
+			if (pT->SensorsSight > 0)
+				return pT->SensorsSight;
+
+			if (pT->Sensors)
+				return std::max(1, pT->Sight);
+
+			return 0;
+		};
+
 		int ownedMobileAAInf = 0;
 		int ownedCombatInf = 0;
 		int ownedGroundOnlyCombatInf = 0;
@@ -3183,8 +3197,11 @@ namespace NeuralAIv2
 			if (!pInf || pInf->Owner != pHouse || !pInf->IsAlive || pInf->InLimbo || !pInf->Type)
 				continue;
 
-			if (pInf->Type->DetectDisguise || pInf->Type->DetectDisguiseRange > 0 || pInf->Type->SensorsSight >= 3)
+			if (pInf->Type->DetectDisguise || pInf->Type->DetectDisguiseRange > 0
+				|| getEffectiveCloakSensorRad(pInf->Type) >= 3)
+			{
 				++ownedDedicatedLandSensors;
+			}
 
 			if (NeuralAIv1Muscles::IsFootInTransportOp(pHouse, pInf->UniqueID))
 			{
@@ -3276,7 +3293,8 @@ namespace NeuralAIv2
 				continue;
 
 			if ((!pUnit->Type->Naval || CanVehicleCrossWaterSelfV2(pUnit->Type))
-				&& (pUnit->Type->DetectDisguise || pUnit->Type->DetectDisguiseRange > 0 || pUnit->Type->SensorsSight >= 3))
+				&& (pUnit->Type->DetectDisguise || pUnit->Type->DetectDisguiseRange > 0
+					|| getEffectiveCloakSensorRad(pUnit->Type) >= 3))
 			{
 				++ownedDedicatedLandSensors;
 			}
@@ -4224,6 +4242,12 @@ namespace NeuralAIv2
 			&& knownHostileGroundUnits == 0
 			&& knownHostileNavalUnits == 0
 			&& knownHostileAirUnits == 0;
+		const int remnantDryFrames = (remnantNeedLandSweep && pTaskState
+			&& pTaskState->LastKnownHostileAnyFrame >= 0
+			&& Unsorted::CurrentFrame >= pTaskState->LastKnownHostileAnyFrame)
+			? (Unsorted::CurrentFrame - pTaskState->LastKnownHostileAnyFrame)
+			: 0;
+		const int wantedRemnantLandSensors = std::clamp(2 + remnantDryFrames / 900, 2, 8);
 		const bool remnantFocusEcoAndProd = remnantCleanupActive
 			&& (effectiveRefineries >= 4 || money >= 8000)
 			&& homeQuietForRemnant;
@@ -6124,11 +6148,12 @@ namespace NeuralAIv2
 
 			if (bestObjEngIdx < 0 && bestBridgeEngIdx < 0 && bestCashTechEngIdx < 0
 				&& bestRemnantAntiSubInfIdx < 0 && !needHostileObjectiveEngineer
-				&& remnantNeedLandSweep && homeQuietForRemnant && ownedDedicatedLandSensors < 2
+				&& remnantNeedLandSweep && homeQuietForRemnant && ownedDedicatedLandSensors < wantedRemnantLandSensors
 				&& inProg[1] < 0 && !savingForSoleMcv)
 			{
 				bool bestHasDisguise = false;
 				bool bestCanCrossWater = false;
+				int bestRad = 0;
 				int bestSensorCost = INT32_MAX;
 
 				for (auto const pInf : InfantryTypeClass::Array)
@@ -6140,8 +6165,9 @@ namespace NeuralAIv2
 						continue;
 
 					const bool hasDisguise = pInf->DetectDisguise || pInf->DetectDisguiseRange > 0;
+					const int effRad = std::max(getEffectiveCloakSensorRad(pInf), pInf->DetectDisguiseRange);
 
-					if (!hasDisguise && pInf->SensorsSight < 3)
+					if (!hasDisguise && effRad < 3)
 						continue;
 
 					if (NeuralAI::PracticeRefusesFactoryType(pHouse, pInf))
@@ -6172,10 +6198,12 @@ namespace NeuralAIv2
 					if (bestRemnantLandSensorInfIdx < 0
 						|| (hasDisguise && !bestHasDisguise)
 						|| (hasDisguise == bestHasDisguise && canCross && !bestCanCrossWater)
-						|| (hasDisguise == bestHasDisguise && canCross == bestCanCrossWater && cost < bestSensorCost))
+						|| (hasDisguise == bestHasDisguise && canCross == bestCanCrossWater && effRad > bestRad)
+						|| (hasDisguise == bestHasDisguise && canCross == bestCanCrossWater && effRad == bestRad && cost < bestSensorCost))
 					{
 						bestHasDisguise = hasDisguise;
 						bestCanCrossWater = canCross;
+						bestRad = effRad;
 						bestSensorCost = cost;
 						bestRemnantLandSensorInfIdx = static_cast<int16_t>(pInf->ArrayIndex);
 					}
@@ -7172,6 +7200,49 @@ namespace NeuralAIv2
 					}
 				}
 
+				int16_t q2RemnantSensorIdx = -1;
+
+				if (remnantNeedLandSweep && homeQuietForRemnant && ownedDedicatedLandSensors < wantedRemnantLandSensors
+					&& !lockBusyQ2 && !needSoleMcv && !savingForSoleMcv && !savingForMcvFerry
+					&& !harvStarveUnlockQ2 && inProg[2] < 0 && q2McvFerryIdx < 0 && q2WaveFerryIdx < 0 && q2BankMcvIdx < 0)
+				{
+					bool bestCross = false;
+					int bestRad = 0;
+					int bestSpeed = 0;
+					int bestCost = INT32_MAX;
+
+					for (auto const& e : vehLegal)
+					{
+						if (!e.Type || e.Cost > money)
+							continue;
+
+						auto const* const pU = static_cast<const UnitTypeClass*>(e.Type);
+
+						if (pU->Naval && !CanVehicleCrossWaterSelfV2(pU))
+							continue;
+
+						const int effRad = std::max(getEffectiveCloakSensorRad(pU), pU->DetectDisguiseRange);
+
+						if (!pU->DetectDisguise && effRad < 2)
+							continue;
+
+						const bool canCross = CanVehicleCrossWaterSelfV2(pU);
+
+						if (q2RemnantSensorIdx < 0
+							|| (canCross && !bestCross)
+							|| (canCross == bestCross && effRad > bestRad)
+							|| (canCross == bestCross && effRad == bestRad && pU->Speed > bestSpeed)
+							|| (canCross == bestCross && effRad == bestRad && pU->Speed == bestSpeed && e.Cost < bestCost))
+						{
+							q2RemnantSensorIdx = e.EngineTypeIdx;
+							bestCross = canCross;
+							bestRad = effRad;
+							bestSpeed = pU->Speed;
+							bestCost = e.Cost;
+						}
+					}
+				}
+
 				if (lockBusyQ2)
 				{
 					q2.Open = false;
@@ -7207,6 +7278,13 @@ namespace NeuralAIv2
 					q2.Open = false;
 					q2.LayerALocked = true;
 					q2.LayerAForcedTypeIdx = q2BankMcvIdx;
+					outPool.LayerAMask |= (1u << 2);
+				}
+				else if (q2RemnantSensorIdx >= 0)
+				{
+					q2.Open = false;
+					q2.LayerALocked = true;
+					q2.LayerAForcedTypeIdx = q2RemnantSensorIdx;
 					outPool.LayerAMask |= (1u << 2);
 				}
 				else
