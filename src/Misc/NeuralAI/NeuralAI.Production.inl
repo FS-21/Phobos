@@ -117,6 +117,72 @@ namespace
 	// hacks/limbo dummies and TechLevel=11 disabled types. What a captured secret lab
 	// grants the house is outside those levels on purpose: for it the level is not
 	// looked at and the other prerequisites decide (HouseExt::PrerequisitesMet)
+	// Enforces Ares Prerequisite.Negative (including [GenericPrerequisites] groups) against both
+	// standing buildings (closing the same-frame window before RecheckTechTree updates ActiveBuildingTypes)
+	// and buildings currently under construction in any factory owned by pHouse (closing concurrent /
+	// stale-pick races between mutually exclusive tech branches such as TSNATECH vs TSNATECHLAB).
+	bool HasStandingOrQueuedNegativePrereq(HouseClass* pHouse, TechnoTypeClass* pType)
+	{
+		if (!pHouse || !pType)
+			return false;
+
+		auto const pTypeExt = TechnoTypeExt::TryFetch(pType);
+
+		if (!pTypeExt || pTypeExt->Prerequisite_Negative.empty())
+			return false;
+
+		std::vector<int> excluded;
+
+		for (const int negative : pTypeExt->Prerequisite_Negative)
+		{
+			excluded.clear();
+			CollectPrerequisiteBuildings(negative, excluded, 0);
+
+			for (const int negIdx : excluded)
+			{
+				if (negIdx < 0 || negIdx >= BuildingTypeClass::Array.Count)
+					continue;
+
+				auto const pNegType = BuildingTypeClass::Array.GetItem(negIdx);
+
+				if (!pNegType)
+					continue;
+
+				for (auto const pOwnB : pHouse->Buildings)
+				{
+					if (!pOwnB || !pOwnB->IsAlive || pOwnB->InLimbo || pOwnB->Health <= 0 || !pOwnB->Type)
+						continue;
+
+					if (pOwnB->CurrentMission == Mission::Selling || pOwnB->QueuedMission == Mission::Selling)
+						continue;
+
+					if (pOwnB->Type == pNegType)
+						return true;
+
+					for (auto const pUpg : pOwnB->Upgrades)
+					{
+						if (pUpg == pNegType)
+							return true;
+					}
+				}
+
+				for (auto const pFac : FactoryClass::Array)
+				{
+					if (!pFac || pFac->Owner != pHouse || !pFac->Object)
+						continue;
+
+					if (pFac->Object->WhatAmI() != AbstractType::Building)
+						continue;
+
+					if (pFac->Object->GetTechnoType() == pNegType)
+						return true;
+				}
+			}
+		}
+
+		return false;
+	}
+
 	// - AIBuildThis as the INI writes it decides for the AI (IsKeptFromAI, IsAIOnlyBuilding):
 	// =no keeps a building from it, =yes lets it build a TechLevel=-1 one (the AI variants of
 	// a mod) under the other prerequisites; NeuralAI::OnScenarioStart lists what =no keeps out
@@ -237,6 +303,9 @@ namespace
 		// ConsideredSecretLabTech, BuildLimit/BuildLimitGroup, and PowersUpBuilding /
 		// PowersUp.Buildings parent upgrade slots.
 		if (!HouseExt::PrerequisitesMet(pHouse, pType))
+			return false;
+
+		if (HasStandingOrQueuedNegativePrereq(pHouse, pType))
 			return false;
 
 		// Ares BuiltAt: one of the factory types it names has to stand (the queue is built at one of
@@ -10097,6 +10166,15 @@ void NeuralAI::UpdateBuildingProduction(HouseClass* pHouse)
 
 	if (Unsorted::CurrentFrame - pExt->NeuralAI_LastInferenceFrame > 60)
 		NeuralAI::UpdateExpertAI(pHouse);
+
+	if (pExt->NeuralAI_NextBuildingTarget >= 0
+		&& pExt->NeuralAI_NextBuildingTarget < BuildingTypeClass::Array.Count)
+	{
+		auto const pNextBld = BuildingTypeClass::Array.GetItem(pExt->NeuralAI_NextBuildingTarget);
+
+		if (!pNextBld || !CanBuildUnderHumanRules(pHouse, pNextBld))
+			pExt->NeuralAI_NextBuildingTarget = -1;
+	}
 
 	pHouse->ProducingBuildingTypeIndex = pExt->NeuralAI_NextBuildingTarget;
 

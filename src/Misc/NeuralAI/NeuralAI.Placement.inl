@@ -6486,6 +6486,20 @@ int NeuralAI::PlaceCompletedBuilding(BuildingClass* pFactory, BuildingClass* pBu
 		if (st.IslandHoldUntilFrame > Unsorted::CurrentFrame)
 			pExt->NeuralAI_NextBuildingTarget = -1;
 
+		// Never carry a stale building pick across placement if placing pBuildingType just invalidated
+		// it (e.g. Prerequisite.Negative mutual exclusion such as TSNATECH vs TSNATECHLAB, or BuildLimit).
+		if (pExt->NeuralAI_NextBuildingTarget >= 0
+			&& pExt->NeuralAI_NextBuildingTarget < BuildingTypeClass::Array.Count)
+		{
+			auto const pQueuedNext = BuildingTypeClass::Array.GetItem(pExt->NeuralAI_NextBuildingTarget);
+
+			if (!pQueuedNext || !CanBuildUnderHumanRules(pHouse, pQueuedNext))
+			{
+				pExt->NeuralAI_NextBuildingTarget = -1;
+				pHouse->ProducingBuildingTypeIndex = -1;
+			}
+		}
+
 		if (pBuildingType->Refinery)
 		{
 			if (st.RefineryReachFailures > 0)
