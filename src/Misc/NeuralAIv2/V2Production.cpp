@@ -978,11 +978,11 @@ namespace NeuralAIv2
 				if (pUnit->LandTargeting == LandTargetingType::Land_Secondary && slot == 0)
 					continue;
 
-				// Slot 1 reserved by NavalTargeting for underwater/organic-only targets (e.g. DEST ASWLauncher)
-				// never bombards land targets.
+				// Slot 1 reserved by NavalTargeting for underwater/organic-only targets (e.g. DEST ASWLauncher,
+				// SQD SquidPunch) never bombards land targets. Naval_Primary (7, e.g. BSUB) reserves slot 0
+				// for naval/underwater targets and leaves slot 1 (CruiseLauncher) for Land_Secondary bombardment.
 				if (slot == 1 && (nt == NavalTargetingType::Underwater_Secondary
-					|| nt == NavalTargetingType::Organic_Secondary
-					|| nt == NavalTargetingType::Naval_Primary))
+					|| nt == NavalTargetingType::Organic_Secondary))
 				{
 					continue;
 				}
@@ -1404,8 +1404,9 @@ namespace NeuralAIv2
 			}
 
 			const int totalWaterAir = ctx.OwnedWaterSurfaceTrans + ctx.OwnedAirTransports;
+			const int maxTotalWaterAir = std::max(12, ctx.WantedWaveFerries);
 
-			if (totalWaterAir >= 12)
+			if (totalWaterAir >= maxTotalWaterAir)
 				return false;
 
 			const int candDangerPenalty = NeuralAIv1Muscles::GetOpCrossingDangerPenaltyForV2(pHouse, pCandType);
@@ -1448,9 +1449,11 @@ namespace NeuralAIv2
 			}
 
 			const bool isCandNeeded = IsCandInTypeListV2(ctx.CrossingNeedTypes, pCandType);
+			const bool needArmadaScale = ctx.WantedWaveFerries > totalWaterAir
+				&& (ctx.IdleWaterAirTransTotal < 2 || totalWaterAir * 2 < ctx.WantedWaveFerries);
 			const bool hasWaveDemand = ctx.WaitingWaterTotalSize > 0
 				|| isCandNeeded
-				|| (ctx.WantedWaveFerries > totalWaterAir && ctx.IdleWaterAirTransTotal == 0);
+				|| needArmadaScale;
 			const int modalityOwned = isAirCand ? ctx.OwnedAirTransports : ctx.OwnedWaterSurfaceTrans;
 			const bool needFirstHeavy = ctx.MapNeedsWaterTransport && ctx.OwnedHeavyFerrySeats == 0 && candLimit >= 3;
 
@@ -1465,7 +1468,9 @@ namespace NeuralAIv2
 				return modalityOwned < standbyCap || needFirstHeavy;
 			}
 
-			const int activeModalityCap = isAirCand ? 6 : 10;
+			const int activeModalityCap = isAirCand
+				? std::clamp(ctx.WantedWaveFerries / 2, 6, 10)
+				: std::clamp(ctx.WantedWaveFerries, 10, 14);
 
 			if (modalityOwned >= activeModalityCap)
 				return false;
@@ -1507,7 +1512,9 @@ namespace NeuralAIv2
 
 			const int effIdle = (!isNavalSurfaceCand && isCandNeeded) ? nonNavalCapableIdle : capableIdle;
 
-			return capableOwned == 0 || effIdle == 0 || capableSeats < ctx.WaitingWaterTotalSize;
+			return capableOwned == 0 || effIdle == 0 || capableSeats < ctx.WaitingWaterTotalSize
+				|| (ctx.WantedWaveFerries > totalWaterAir
+					&& (effIdle < 2 || totalWaterAir * 2 < ctx.WantedWaveFerries));
 		}
 
 		bool IsPass2ProtectedCandidateV2(HouseClass* pHouse, const V2CandEntry& e,
@@ -4921,11 +4928,15 @@ namespace NeuralAIv2
 
 						// v1-parity Refinery scaling: never trap a 1-ConYard base-crawling or multi-outpost house at 9 refineries
 						// while v1 scales to 15-17 refineries across free ore fields; scale with ConYards, War Factories, and bank.
+						// Slave-spawning refineries (e.g. YAREFN) spawn multiple worker units each, so cap them at 14.
 						const int maxRefs = std::clamp(
 							6 + pHouse->ConYards.Count * 4 + std::min(6, pHouse->NumWarFactories) + (money >= 15000 ? 4 : 0),
 							10, 24);
+						const int effMaxRefs = (pBld->Enslaves != nullptr)
+							? std::min(maxRefs, std::clamp(5 + pHouse->ConYards.Count * 2 + uncolonizedOreNodes * 2, 6, 14))
+							: maxRefs;
 
-						if (effectiveRefineries >= maxRefs)
+						if (effectiveRefineries >= effMaxRefs)
 							continue;
 					}
 
@@ -6319,11 +6330,25 @@ namespace NeuralAIv2
 						continue;
 
 					// Harvester Spam Shield: scale with refineries up to 32 so multi-outpost expansions boom like v1.
+					// Mobile/slave refineries (e.g. SMIN deploying into YAREFN) also increment effectiveRefineries,
+					// so cap them against refinery scaling (6..14) to prevent an unbounded self-reinforcing loop.
 					// Under groundOreExhausted (0 known ore & 0 spawner trees), stop building useless harvesters!
 					if (!isNaval && isHarvUnit && !isInProg)
 					{
 						if (groundOreExhausted && (ownedHarvesters >= 1 || exploredPctQ10 >= 200 || Unsorted::CurrentFrame >= 3600))
 							continue;
+
+						const bool isMobileRefineryUnit = pUnit->Enslaves != nullptr
+							|| (pUnit->DeploysInto != nullptr && IsRefineryOrMinerBldV2(pUnit->DeploysInto));
+
+						if (isMobileRefineryUnit)
+						{
+							const int maxMobileRefs = std::clamp(
+								5 + pHouse->ConYards.Count * 2 + uncolonizedOreNodes * 2, 6, 14);
+
+							if (effectiveRefineries >= maxMobileRefs)
+								continue;
+						}
 
 						const int maxHarvs = std::clamp(effectiveRefineries * 2, 2, 32);
 
