@@ -231,6 +231,8 @@ namespace NeuralAIv2
 			st.LastNomadPackFrame = -100000;
 			st.LastRemnantSweepFrame = -100000;
 			st.LastKnownHostileBldFrame = -1;
+			st.LastKnownHostileAnyFrame = -1;
+			st.HelplessSinceFrame = -1;
 			st.McvTransportWaitStartFrame = -1;
 			st.McvTransportWaitCooldownUntilFrame = -1;
 			st.McvFerrySaveStartFrame = -1;

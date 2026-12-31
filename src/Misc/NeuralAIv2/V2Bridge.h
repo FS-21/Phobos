@@ -151,7 +151,9 @@ namespace NeuralAIv1Muscles
 	void SyncTeamBoardForV2(HouseClass* pHouse, CellStruct& outAllyHelpCell, CellStruct& outTeamTargetCell) noexcept;
 	void PublishTeamExpansionSiteForV2(HouseClass* pHouse, CellStruct site) noexcept;
 	BuildingClass* PickBridgeRepairHut(HouseClass* pHouse, int& outSpan) noexcept;
+	BuildingClass* PickShortcutBridgeRepairHutForV2(HouseClass* pHouse, CellStruct engCell, int engZone, int& outSpan) noexcept;
 	void NoteBridgeRepairWorker(HouseClass* pHouse, int spanIndex, TechnoClass* pWorker, bool dispatched) noexcept;
+	bool IsPassageMouthCellForV2(CellStruct cell) noexcept;
 	CellStruct PickBridgeDemolitionCell(HouseClass* pHouse, CellStruct nearCell, int maxDistCells) noexcept;
 	bool PickBridgeDemolitionForUnitV2(HouseClass* pHouse, TechnoClass* pUnit, CellStruct& outCell, bool& outIsSeaLane) noexcept;
 	bool QueryBridgeDemolitionTargetV2(HouseClass* pHouse, CellStruct& outDeckCell, BuildingClass*& outHut,

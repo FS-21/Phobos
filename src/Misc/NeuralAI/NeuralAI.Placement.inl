@@ -7968,12 +7968,156 @@ namespace NeuralAIv1Muscles
 		return ::PickBridgeToRepair(pHouse, outSpan);
 	}
 
+	BuildingClass* PickShortcutBridgeRepairHutForV2(HouseClass* pHouse, CellStruct engCell, int engZone, int& outSpan) noexcept
+	{
+		outSpan = -1;
+
+		if (!pHouse || engCell == CellStruct::Empty || ::BridgeSpans.empty())
+			return nullptr;
+
+		auto const& state = ::GetBridgeState(pHouse);
+		const int now = Unsorted::CurrentFrame;
+		const int spanCount = std::min(static_cast<int>(::BridgeSpans.size()), static_cast<int>(state.Spans.size()));
+		auto const& knownBlds = ::GetKnownEnemyBuildingCache(pHouse).Entries;
+
+		if (knownBlds.empty())
+			return nullptr;
+
+		BuildingClass* pBestHut = nullptr;
+		int bestSpan = -1;
+		int bestDist = INT_MAX;
+
+		for (int i = 0; i < spanCount; ++i)
+		{
+			auto const& span = ::BridgeSpans[static_cast<size_t>(i)];
+
+			if (span.Duplicate || !span.Charted
+				|| span.BankCenterA == CellStruct::Empty || span.BankCenterB == CellStruct::Empty)
+			{
+				continue;
+			}
+
+			auto const& knowledge = state.Spans[static_cast<size_t>(i)];
+
+			if (knowledge.Known != 1
+				|| !::IsBridgeActionAllowed(knowledge, ::NeuralBridgeAction::Repair)
+				|| now < knowledge.BlockedUntilFrame)
+			{
+				continue;
+			}
+
+			// Do not close a low bridge while our own ships are actively using its water channel.
+			if (span.Low)
+			{
+				bool ownShipUsingGap = false;
+
+				for (auto const pUnit : UnitClass::Array)
+				{
+					if (!pUnit || pUnit->Owner != pHouse || !pUnit->IsAlive || pUnit->InLimbo || !pUnit->Type || !pUnit->Type->Naval)
+						continue;
+
+					const CellStruct uc = pUnit->GetMapCoords();
+					const int dx = static_cast<int>(uc.X) - static_cast<int>(span.Center.X);
+					const int dy = static_cast<int>(uc.Y) - static_cast<int>(span.Center.Y);
+
+					if (dx * dx + dy * dy <= 15 * 15)
+					{
+						ownShipUsingGap = true;
+						break;
+					}
+				}
+
+				if (ownShipUsingGap)
+					continue;
+			}
+
+			// Pick the closest reachable living hut of this span on the engineer's ground zone.
+			BuildingClass* pNearHut = nullptr;
+			int nearHutDist = INT_MAX;
+			const int hutCandidates = 1 + static_cast<int>(span.OtherHutCells.size());
+
+			for (int hi = 0; hi < hutCandidates; ++hi)
+			{
+				const CellStruct hc = (hi == 0) ? span.HutCell : span.OtherHutCells[static_cast<size_t>(hi - 1)];
+
+				if (hc == CellStruct::Empty)
+					continue;
+
+				BuildingClass* const pCandHut = ::GetBridgeHutAt(hc);
+
+				if (!pCandHut)
+					continue;
+
+				const CellStruct pcc = pCandHut->GetMapCoords();
+				const int hz = MapClass::Instance.GetMovementZoneType(pcc, MovementZone::Normal, false);
+
+				if (engZone > 1 && hz > 1 && hz != engZone)
+					continue;
+
+				const int hd = std::abs(static_cast<int>(engCell.X) - static_cast<int>(pcc.X))
+					+ std::abs(static_cast<int>(engCell.Y) - static_cast<int>(pcc.Y));
+
+				if (hd <= 48 && hd < nearHutDist)
+				{
+					nearHutDist = hd;
+					pNearHut = pCandHut;
+				}
+			}
+
+			if (!pNearHut || ::IsBridgeWorkerBusy(knowledge, pNearHut))
+				continue;
+
+			// Determine far bank relative to our chosen hut and require known hostile buildings near far bank.
+			const CellStruct hutPos = pNearHut->GetMapCoords();
+			const int dA = ::CellDistanceSq(hutPos, span.BankCenterA);
+			const int dB = ::CellDistanceSq(hutPos, span.BankCenterB);
+			const CellStruct farBank = (dA <= dB) ? span.BankCenterB : span.BankCenterA;
+			bool enemyNearFarBank = false;
+
+			for (auto const& info : knownBlds)
+			{
+				if (!info.Building || !info.Building->IsAlive || info.Building->InLimbo || !info.Building->Owner
+					|| ::IsTacitTrucePartner(pHouse, info.Building->Owner->ArrayIndex))
+				{
+					continue;
+				}
+
+				const int dFar = ::CellDistanceSq(info.Coords, farBank);
+				const int dNear = ::CellDistanceSq(info.Coords, (dA <= dB) ? span.BankCenterA : span.BankCenterB);
+
+				if (dFar <= 42 * 42 && dFar < dNear)
+				{
+					enemyNearFarBank = true;
+					break;
+				}
+			}
+
+			if (!enemyNearFarBank)
+				continue;
+
+			if (nearHutDist < bestDist || (nearHutDist == bestDist && (pBestHut == nullptr || i < bestSpan)))
+			{
+				bestDist = nearHutDist;
+				bestSpan = i;
+				pBestHut = pNearHut;
+			}
+		}
+
+		outSpan = bestSpan;
+		return pBestHut;
+	}
+
 	void NoteBridgeRepairWorker(HouseClass* pHouse, int spanIndex, TechnoClass* pWorker, bool dispatched) noexcept
 	{
 		if (!pHouse || spanIndex < 0)
 			return;
 
 		::NoteBridgeWorker(pHouse, spanIndex, pWorker, dispatched);
+	}
+
+	bool IsPassageMouthCellForV2(CellStruct cell) noexcept
+	{
+		return ::IsPassageMouthCell(cell);
 	}
 
 	CellStruct PickBridgeDemolitionCell(HouseClass* pHouse, CellStruct nearCell, int maxDistCells) noexcept
