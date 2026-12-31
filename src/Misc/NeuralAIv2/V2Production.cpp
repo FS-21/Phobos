@@ -3176,11 +3176,15 @@ namespace NeuralAIv2
 		int ownedCombatInf = 0;
 		int ownedGroundOnlyCombatInf = 0;
 		int strandedHomeGroundCombat = 0;
+		int ownedDedicatedLandSensors = 0;
 
 		for (auto const pInf : InfantryClass::Array)
 		{
 			if (!pInf || pInf->Owner != pHouse || !pInf->IsAlive || pInf->InLimbo || !pInf->Type)
 				continue;
+
+			if (pInf->Type->DetectDisguise || pInf->Type->DetectDisguiseRange > 0 || pInf->Type->SensorsSight >= 3)
+				++ownedDedicatedLandSensors;
 
 			if (NeuralAIv1Muscles::IsFootInTransportOp(pHouse, pInf->UniqueID))
 			{
@@ -3270,6 +3274,12 @@ namespace NeuralAIv2
 		{
 			if (!pUnit || pUnit->Owner != pHouse || !pUnit->IsAlive || pUnit->InLimbo || !pUnit->Type)
 				continue;
+
+			if ((!pUnit->Type->Naval || CanVehicleCrossWaterSelfV2(pUnit->Type))
+				&& (pUnit->Type->DetectDisguise || pUnit->Type->DetectDisguiseRange > 0 || pUnit->Type->SensorsSight >= 3))
+			{
+				++ownedDedicatedLandSensors;
+			}
 
 			if (!IsTransportUnitV2(pUnit->Type) && NeuralAIv1Muscles::IsFootInTransportOp(pHouse, pUnit->UniqueID))
 			{
@@ -4209,6 +4219,11 @@ namespace NeuralAIv2
 			&& knownHostileGroundUnits == 0
 			&& knownHostileNavalUnits == 0
 			&& knownHostileLandBuildings == 0;
+		const bool remnantNeedLandSweep = remnantCleanupActive
+			&& knownHostileLandBuildings == 0
+			&& knownHostileGroundUnits == 0
+			&& knownHostileNavalUnits == 0
+			&& knownHostileAirUnits == 0;
 		const bool remnantFocusEcoAndProd = remnantCleanupActive
 			&& (effectiveRefineries >= 4 || money >= 8000)
 			&& homeQuietForRemnant;
@@ -6105,6 +6120,68 @@ namespace NeuralAIv2
 				}
 			}
 
+			int16_t bestRemnantLandSensorInfIdx = -1;
+
+			if (bestObjEngIdx < 0 && bestBridgeEngIdx < 0 && bestCashTechEngIdx < 0
+				&& bestRemnantAntiSubInfIdx < 0 && !needHostileObjectiveEngineer
+				&& remnantNeedLandSweep && homeQuietForRemnant && ownedDedicatedLandSensors < 2
+				&& inProg[1] < 0 && !savingForSoleMcv)
+			{
+				bool bestHasDisguise = false;
+				bool bestCanCrossWater = false;
+				int bestSensorCost = INT32_MAX;
+
+				for (auto const pInf : InfantryTypeClass::Array)
+				{
+					if (!pInf || !NeuralAIv1Muscles::CanBuildUnderHumanRules(pHouse, pInf))
+						continue;
+
+					if (pInf->Engineer || (pInf->Infiltrate && pInf->Agent) || pInf->VehicleThief)
+						continue;
+
+					const bool hasDisguise = pInf->DetectDisguise || pInf->DetectDisguiseRange > 0;
+
+					if (!hasDisguise && pInf->SensorsSight < 3)
+						continue;
+
+					if (NeuralAI::PracticeRefusesFactoryType(pHouse, pInf))
+						continue;
+
+					if (NeuralAIv1Muscles::IsProductionBanned(pHouse, 2, pInf->ArrayIndex))
+						continue;
+
+					if (enforceUnitTierCap && !NeuralAIv1Muscles::IsUnitTierAllowedForV2(pHouse, pInf))
+						continue;
+
+					const int cost = std::max(0, pInf->GetActualCost(pHouse));
+
+					if (blackoutPowerReserve > 0
+						&& static_cast<int64_t>(money) < static_cast<int64_t>(blackoutPowerReserve) + cost)
+					{
+						continue;
+					}
+
+					if (!HasStartableFactoryForCandidateV2(pHouse, pInf, AbstractType::InfantryType, false, ownedDockingAircraft)
+						|| !CanStartCandidateWithCreditsV2(money, cost, false))
+					{
+						continue;
+					}
+
+					const bool canCross = CanInfantryCrossWaterSelfV2(pInf);
+
+					if (bestRemnantLandSensorInfIdx < 0
+						|| (hasDisguise && !bestHasDisguise)
+						|| (hasDisguise == bestHasDisguise && canCross && !bestCanCrossWater)
+						|| (hasDisguise == bestHasDisguise && canCross == bestCanCrossWater && cost < bestSensorCost))
+					{
+						bestHasDisguise = hasDisguise;
+						bestCanCrossWater = canCross;
+						bestSensorCost = cost;
+						bestRemnantLandSensorInfIdx = static_cast<int16_t>(pInf->ArrayIndex);
+					}
+				}
+			}
+
 			if (bestObjEngIdx >= 0)
 			{
 				q1.Open = false;
@@ -6131,6 +6208,13 @@ namespace NeuralAIv2
 				q1.Open = false;
 				q1.LayerALocked = true;
 				q1.LayerAForcedTypeIdx = bestRemnantAntiSubInfIdx;
+				outPool.LayerAMask |= (1u << 1);
+			}
+			else if (bestRemnantLandSensorInfIdx >= 0)
+			{
+				q1.Open = false;
+				q1.LayerALocked = true;
+				q1.LayerAForcedTypeIdx = bestRemnantLandSensorInfIdx;
 				outPool.LayerAMask |= (1u << 1);
 			}
 			else if (savingForSoleMcv || savingForMcvFerry || q0NeedsCashFromQ1 || starveTanksGuard || wfIdleNeedsCash || shipyardIdleNeedsCash)

@@ -15304,6 +15304,7 @@ namespace NeuralAIv2
 				// by friendly/allied sensors so cloaked submarines are uncovered across all water basins.
 				if (remnantHuntNow)
 				{
+					std::vector<DWORD> dispatchedSonarIds;
 					std::vector<int> ownCoveredWaterZones;
 
 					for (auto const pBld : pHouse->Buildings)
@@ -15516,13 +15517,282 @@ namespace NeuralAIv2
 								V2SyncArchiveTarget(pSensor, bestSonarCell);
 								NeuralAIv1Muscles::OrderFootToAttackMove(pSensor, pSC);
 								chosenSonarTargets.push_back(bestSonarCell);
+								dispatchedSonarIds.push_back(pSensor->UniqueID);
 								++sonarSent;
+							}
+						}
+					}
+
+					// Fog-fair explored-land stealth & disguise sensor sweep: once shroud is cleared,
+					// patrol explored passable land cells not currently covered by friendly/allied
+					// sensors/disguise-detectors so cloaked or disguised land remnants (e.g. Chameleon
+					// Spies, Spies, Stealth Tanks, Subterranean Tanks) cannot stall endgame victory.
+					std::vector<FootClass*> landSensors;
+
+					for (auto const pFoot : FootClass::Array)
+					{
+						if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->InLimbo
+							|| pFoot->Transporter || pFoot->BunkerLinkedItem || pFoot->WhatAmI() == AbstractType::Aircraft)
+						{
+							continue;
+						}
+
+						if (std::find(dispatchedSonarIds.begin(), dispatchedSonarIds.end(), pFoot->UniqueID) != dispatchedSonarIds.end())
+							continue;
+
+						auto const pHT = pFoot->GetTechnoType();
+
+						if (!pHT || pFoot->SlaveOwner != nullptr || pHT->Slaved)
+							continue;
+
+						if (pFoot->Deactivated || pFoot->IsUnderEMP() || pFoot->Target != nullptr)
+							continue;
+
+						if (pFoot->CurrentMission != Mission::Guard && pFoot->CurrentMission != Mission::Area_Guard)
+							continue;
+
+						if (pFoot->Destination != nullptr
+							|| pFoot->QueuedMission == Mission::Move || pFoot->QueuedMission == Mission::AttackMove)
+						{
+							continue;
+						}
+
+						if (IsFootLeavingFactory(pFoot) || IsHarvesterUnit(pFoot) || IsDeployerVehicle(pFoot)
+							|| NeuralAIv1Muscles::IsFootInLandTaxi(pHouse, pFoot->UniqueID)
+							|| NeuralAIv1Muscles::IsFootInTransportOp(pHouse, pFoot->UniqueID))
+						{
+							continue;
+						}
+
+						if (GetCachedRoleId(pHT) == V2RoleId::TransportCarryall
+							|| (pHT->Passengers > 0 && !pHT->OpenTopped && !pHT->Gunner
+								&& !NeuralAIv1Muscles::HasNoManualTransportTags(pHT)))
+						{
+							continue;
+						}
+
+						if (pFoot->WhatAmI() == AbstractType::Infantry)
+						{
+							auto const pInfT = static_cast<const InfantryTypeClass*>(pHT);
+
+							if (pInfT->Engineer || (pInfT->Infiltrate && pInfT->Agent) || pInfT->VehicleThief)
+								continue;
+						}
+
+						const bool hasCloakSensor = pHT->Sensors || pHT->SensorsSight > 0;
+						const bool hasDisguiseSensor = pHT->DetectDisguise || pHT->DetectDisguiseRange > 0;
+
+						if (!hasCloakSensor && !hasDisguiseSensor)
+							continue;
+
+						const bool canTraverseLand = !pHT->Naval || IsAmphibiousLandAndWaterV2(pHT) || IsFlyerFootV2(pFoot);
+
+						if (!canTraverseLand)
+							continue;
+
+						if (auto const* pLease = FindUnitLeaseConst(*pState, pFoot->UniqueID))
+						{
+							if (pLease->TaskId != V2TaskNone && !IsRoutineDefendOrZoneHoldV2(pLease))
+								continue;
+						}
+
+						landSensors.push_back(pFoot);
+					}
+
+					std::sort(landSensors.begin(), landSensors.end(), [](FootClass* a, FootClass* b)
+					{
+						auto const pTA = a->GetTechnoType();
+						auto const pTB = b->GetTechnoType();
+						const bool disgA = pTA && (pTA->DetectDisguise || pTA->DetectDisguiseRange > 0);
+						const bool disgB = pTB && (pTB->DetectDisguise || pTB->DetectDisguiseRange > 0);
+
+						if (disgA != disgB)
+							return disgA;
+
+						const bool crossA = IsAmphibiousLandAndWaterV2(pTA) || IsFlyerFootV2(a);
+						const bool crossB = IsAmphibiousLandAndWaterV2(pTB) || IsFlyerFootV2(b);
+
+						if (crossA != crossB)
+							return crossA;
+
+						const int radA = pTA ? std::max(pTA->SensorsSight, pTA->DetectDisguiseRange) : 0;
+						const int radB = pTB ? std::max(pTB->SensorsSight, pTB->DetectDisguiseRange) : 0;
+
+						if (radA != radB)
+							return radA > radB;
+
+						const int sa = pTA ? pTA->Speed : 0;
+						const int sb = pTB ? pTB->Speed : 0;
+
+						if (sa != sb)
+							return sa > sb;
+
+						return a->UniqueID < b->UniqueID;
+					});
+
+					std::vector<CellStruct> chosenLandSensorTargets;
+					std::vector<int> sweptGroundZones;
+					std::vector<DWORD> dispatchedLandSensorIds;
+					int landSensorSent = 0;
+
+					// Pass 0 ensures each distinct occupied ground island gets at least one sweeper
+					// alongside cross-water sensors; Pass 1 fills remaining sweep slots up to 6.
+					for (int pass = 0; pass < 2 && landSensorSent < 6; ++pass)
+					{
+						for (auto const pSensor : landSensors)
+						{
+							if (landSensorSent >= 6)
+								break;
+
+							if (std::find(dispatchedLandSensorIds.begin(), dispatchedLandSensorIds.end(), pSensor->UniqueID) != dispatchedLandSensorIds.end())
+								continue;
+
+							auto const pHT = pSensor->GetTechnoType();
+							const bool canCrossWater = IsAmphibiousLandAndWaterV2(pHT) || IsFlyerFootV2(pSensor);
+							const CellStruct cur = pSensor->GetMapCoords();
+							const int footZone = canCrossWater
+								? -1
+								: MapClass::Instance.GetMovementZoneType(cur, MovementZone::Normal, pSensor->OnBridge);
+
+							if (pass == 0 && !canCrossWater && footZone >= 0
+								&& std::find(sweptGroundZones.begin(), sweptGroundZones.end(), footZone) != sweptGroundZones.end())
+							{
+								continue;
+							}
+
+							const bool hasCloakSensor = pHT->Sensors || pHT->SensorsSight > 0;
+							const bool hasDisguiseSensor = pHT->DetectDisguise || pHT->DetectDisguiseRange > 0;
+							const int phase = (now / 120) + pHouse->ArrayIndex * 5 + landSensorSent * 7;
+							const int offsetX = ((phase * 3) % 8 + 8) % 8;
+							const int offsetY = ((phase * 5) % 8 + 8) % 8;
+							const int qIdx = ((phase % 16) + 16) % 16;
+							const CellStruct sweepPivot {
+								static_cast<short>(bounds.Left + (spanX * ((qIdx % 4) * 2 + 1)) / 8),
+								static_cast<short>(bounds.Top + (spanY * ((qIdx / 4) * 2 + 1)) / 8)
+							};
+							CellStruct bestLandCell = CellStruct::Empty;
+							int bestPivotDist = INT32_MAX;
+
+							for (int y = std::max(4, bounds.Top + 4) + offsetY; y <= bounds.Bottom - 4; y += 8)
+							{
+								for (int x = std::max(4, bounds.Left + 4) + offsetX; x <= bounds.Right - 4; x += 8)
+								{
+									const CellStruct c { static_cast<short>(x), static_cast<short>(y) };
+
+									if (!MapClass::Instance.IsWithinUsableArea(c, true) || !IsCellExploredByV2(pHouse, c))
+										continue;
+
+									if (ManhattanDist(cur, c) < 8)
+										continue;
+
+									auto const pCell = MapClass::Instance.TryGetCellAt(c);
+
+									if (!pCell || pCell->LandType == LandType::Water || pCell->LandType == LandType::Rock
+										|| pCell->GetBuilding() != nullptr)
+									{
+										continue;
+									}
+
+									const int cellZone = MapClass::Instance.GetMovementZoneType(c, MovementZone::Normal, false);
+
+									if (cellZone < 0)
+										continue;
+
+									if (!canCrossWater && !IsFootSameGroundCellV2(pHouse, pSensor, c, footZone, cellZone))
+										continue;
+
+									const bool coveredCloak = hasCloakSensor && HasHouseOrAllySensorV2(pHouse, pCell, false);
+									const bool coveredDisguise = hasDisguiseSensor && HasHouseOrAllySensorV2(pHouse, pCell, true);
+
+									if (hasCloakSensor && hasDisguiseSensor)
+									{
+										if (coveredCloak && coveredDisguise)
+											continue;
+									}
+									else if (hasDisguiseSensor)
+									{
+										if (coveredDisguise)
+											continue;
+									}
+									else if (coveredCloak)
+									{
+										continue;
+									}
+
+									bool tooCloseToOther = false;
+
+									for (const CellStruct& prev : chosenLandSensorTargets)
+									{
+										if (ManhattanDist(c, prev) < 14)
+										{
+											tooCloseToOther = true;
+											break;
+										}
+									}
+
+									if (tooCloseToOther)
+										continue;
+
+									const int pivotDist = ManhattanDist(c, sweepPivot);
+
+									if (pivotDist < bestPivotDist
+										|| (pivotDist == bestPivotDist && (c.Y < bestLandCell.Y
+											|| (c.Y == bestLandCell.Y && c.X < bestLandCell.X))))
+									{
+										bestPivotDist = pivotDist;
+										bestLandCell = c;
+									}
+								}
+							}
+
+							if (bestLandCell != CellStruct::Empty)
+							{
+								if (CellClass* const pLC = MapClass::Instance.TryGetCellAt(bestLandCell))
+								{
+									if (auto const* pLease = FindUnitLeaseConst(*pState, pSensor->UniqueID);
+										pLease && pLease->TaskId != V2TaskNone)
+									{
+										DetachUnitFromTask(pHouse, pSensor->UniqueID, pLease->TaskId);
+									}
+
+									bool sensorArmed = false;
+
+									for (int w = 0; w < 2; ++w)
+									{
+										const WeaponTypeClass* const pW = pHT->GetWeapon(w, false).WeaponType;
+
+										if (pW && pW->Damage > 0 && !pW->NeverUse && !pW->Camera)
+										{
+											sensorArmed = true;
+											break;
+										}
+									}
+
+									V2SyncArchiveTarget(pSensor, bestLandCell);
+
+									if (sensorArmed)
+										NeuralAIv1Muscles::OrderFootToAttackMove(pSensor, pLC);
+									else
+										NeuralAIv1Muscles::IssueMoveOrder(pSensor, pLC, 1.5);
+
+									chosenLandSensorTargets.push_back(bestLandCell);
+									dispatchedLandSensorIds.push_back(pSensor->UniqueID);
+
+									if (!canCrossWater && footZone >= 0
+										&& std::find(sweptGroundZones.begin(), sweptGroundZones.end(), footZone) == sweptGroundZones.end())
+									{
+										sweptGroundZones.push_back(footZone);
+									}
+
+									++landSensorSent;
+								}
 							}
 						}
 					}
 				}
 
-				// Finish off visible remnant airborne, afloat, underwater, or landed-aircraft enemy stragglers (100% fog-fair)
+				// Finish off visible remnant airborne, afloat, underwater, landed-aircraft, or revealed
+				// ground enemy stragglers (100% fog-fair; selects nearest reachable hunters deterministically)
 				auto canHitTargetLayer = [](const TechnoTypeClass* pT, bool targetAir) -> bool
 				{
 					if (!pT)
@@ -15562,17 +15832,19 @@ namespace NeuralAIv2
 					auto const pRemCell = remAir ? nullptr : MapClass::Instance.TryGetCellAt(rc);
 					const bool remAfloat = pRemCell && pRemCell->LandType == LandType::Water && !pRem->OnBridge;
 					const bool remLandedAir = !remAir && pRem->WhatAmI() == AbstractType::Aircraft;
+					const bool remGround = remnantHuntNow && !remAir && !remAfloat && !remLandedAir && !remUnderwater;
 
-					if (!remAir && !remAfloat && !remLandedAir && !remUnderwater)
+					if (!remAir && !remAfloat && !remLandedAir && !remUnderwater && !remGround)
 						continue;
 
-					int huntersAssigned = 0;
+					const int remGroundZone = remGround
+						? MapClass::Instance.GetMovementZoneType(rc, MovementZone::Normal, pRem->OnBridge)
+						: -1;
+
+					std::vector<std::pair<int, FootClass*>> hunterCands;
 
 					for (auto const pHunter : FootClass::Array)
 					{
-						if (huntersAssigned >= 6)
-							break;
-
 						if (!pHunter || pHunter->Owner != pHouse || !pHunter->IsAlive || pHunter->InLimbo
 							|| pHunter->Transporter || pHunter->Deactivated
 							|| pHunter->IsUnderEMP() || pHunter->Target != nullptr)
@@ -15595,13 +15867,12 @@ namespace NeuralAIv2
 						if (!canHit)
 							continue;
 
+						const int rawDist = ManhattanDist(pHunter->GetMapCoords(), rc);
+
 						if (auto* const pAirHunter = abstract_cast<AircraftClass*>(pHunter))
 						{
 							if (IsAircraftReadyForSortie(pAirHunter))
-							{
-								NeuralAIv1Muscles::OrderAircraftAttack(pAirHunter, pRem);
-								++huntersAssigned;
-							}
+								hunterCands.emplace_back(rawDist / 2, pHunter);
 
 							continue;
 						}
@@ -15613,7 +15884,7 @@ namespace NeuralAIv2
 
 						if (pLease && pLease->TaskId != V2TaskNone)
 						{
-							const bool canUseLease = (remUnderwater || remAfloat)
+							const bool canUseLease = (remUnderwater || remAfloat || remGround)
 								? IsRoutineDefendOrZoneHoldV2(pLease)
 								: (pLease->Mode == V2LeaseMode::ZoneHold);
 
@@ -15630,13 +15901,60 @@ namespace NeuralAIv2
 							}
 							else if (!IsAmphibiousLandAndWaterV2(pHT) && !IsFlyerFootV2(pHunter))
 							{
-								if (remUnderwater || ManhattanDist(pHunter->GetMapCoords(), rc) > 12)
+								if (remUnderwater || rawDist > 12)
 									continue;
 							}
 						}
+						else if (remGround)
+						{
+							if (pHT->Naval && !IsAmphibiousLandAndWaterV2(pHT) && !IsFlyerFootV2(pHunter))
+								continue;
 
-						if (pLease && pLease->TaskId != V2TaskNone && (remUnderwater || remAfloat))
+							if (!IsAmphibiousLandAndWaterV2(pHT) && !IsFlyerFootV2(pHunter))
+							{
+								const int hZone = MapClass::Instance.GetMovementZoneType(
+									pHunter->GetMapCoords(), MovementZone::Normal, pHunter->OnBridge);
+
+								if (remGroundZone >= 0
+									&& !IsFootSameGroundCellV2(pHouse, pHunter, rc, hZone, remGroundZone))
+								{
+									continue;
+								}
+							}
+						}
+
+						hunterCands.emplace_back(rawDist, pHunter);
+					}
+
+					std::sort(hunterCands.begin(), hunterCands.end(), [](const auto& a, const auto& b)
+					{
+						if (a.first != b.first)
+							return a.first < b.first;
+
+						return a.second->UniqueID < b.second->UniqueID;
+					});
+
+					int huntersAssigned = 0;
+
+					for (const auto& cand : hunterCands)
+					{
+						if (huntersAssigned >= 6)
+							break;
+
+						FootClass* const pHunter = cand.second;
+
+						if (auto* const pAirHunter = abstract_cast<AircraftClass*>(pHunter))
+						{
+							NeuralAIv1Muscles::OrderAircraftAttack(pAirHunter, pRem);
+							++huntersAssigned;
+							continue;
+						}
+
+						if (const auto* const pLease = FindUnitLeaseConst(*pState, pHunter->UniqueID);
+							pLease && pLease->TaskId != V2TaskNone && (remUnderwater || remAfloat || remGround))
+						{
 							DetachUnitFromTask(pHouse, pHunter->UniqueID, pLease->TaskId);
+						}
 
 						V2SyncArchiveTarget(pHunter, rc);
 						NeuralAIv1Muscles::OrderFootAttack(pHunter, pRem);
