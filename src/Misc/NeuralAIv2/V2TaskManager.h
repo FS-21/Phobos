@@ -32,6 +32,15 @@ namespace NeuralAIv2
 		int32_t LastKnownHostileBldFrame { -1 };
 		int32_t LastKnownHostileAnyFrame { -1 };
 		int32_t HelplessSinceFrame { -1 };
+		int32_t LastUrbanTopupFrame { -100000 };
+		int32_t LastOrphanTransSweepFrame { -100000 };
+		int32_t LastHelplessCheckFrame { -100000 };
+		int32_t LastArmySurgeFrame { -100000 };
+		int32_t LastNavalSurgeFrame { -100000 };
+		int32_t LastHarvSnipeFrame { -100000 };
+		int32_t LastBridgeDemoFrame { -100000 };
+		int32_t LastSubRaidFrame { -100000 };
+		int32_t LastCrateSweepFrame { -100000 };
 		int32_t McvTransportWaitStartFrame { -1 };
 		int32_t McvTransportWaitCooldownUntilFrame { -1 };
 		int32_t McvFerrySaveStartFrame { -1 };
