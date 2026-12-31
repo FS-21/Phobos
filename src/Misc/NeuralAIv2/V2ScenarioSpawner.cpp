@@ -4154,8 +4154,8 @@ namespace NeuralAIv2
 
 			if (earlyWinAllowed
 				&& ((frame >= 450 && pRoleB->NumConYards == 0 && pRoleB->NumWarFactories == 0)
-					|| (frame >= 1800 && refsA >= 2 && harvsA >= 3 && oreHarvestedA >= 8000
-						&& pRoleA->NumConYards > 0 && progressB < 26214)))
+					|| (frame >= 2400 && refsA >= 2 && harvsA >= 3 && oreHarvestedA >= 11000
+						&& pRoleA->NumConYards > 0 && progressB < 19661)))
 			{
 				earlyWinnerIdx = idxA;
 				objA = 65536;
@@ -4247,12 +4247,25 @@ namespace NeuralAIv2
 		{
 			const int32_t nwA = ComputeHouseNetWorthInt(pRoleA);
 			const int32_t nwB = std::max(1, ComputeHouseNetWorthInt(pRoleB));
-			const int32_t ratioQ16 = static_cast<int32_t>((static_cast<int64_t>(nwA) * 65536LL) / static_cast<int64_t>(nwA + nwB));
-			objA = std::clamp<int32_t>(ratioQ16, 0, 65536);
+			const int32_t rawShareA = std::clamp<int32_t>(
+				static_cast<int32_t>((static_cast<int64_t>(nwA) * 65536LL) / static_cast<int64_t>(nwA + nwB)), 0, 65536);
+			const int32_t normShareA = ComputeNormalizedNwShareQ16(
+				nwA, ScenarioState.InitialRoleANetWorth, nwB, ScenarioState.InitialRoleBNetWorth);
+			objA = std::clamp<int32_t>((normShareA * 70 + rawShareA * 30) / 100, 0, 65536);
 			objB = 65536 - objA;
 
-			if (earlyWinAllowed && frame >= 900 && nwA * 100 >= nwB * 115)
+			if (earlyWinAllowed && frame >= 1800 && nwA >= nwB)
+			{
 				earlyWinnerIdx = idxA;
+				objA = 65536;
+				objB = 0;
+			}
+			else if (earlyWinAllowed && frame >= 450 && pRoleA->NumConYards == 0 && pRoleA->NumWarFactories == 0)
+			{
+				earlyWinnerIdx = idxB;
+				objA = 0;
+				objB = 65536;
+			}
 
 			break;
 		}
@@ -4322,12 +4335,13 @@ namespace NeuralAIv2
 				const CellStruct c = pBld->GetMapCoords();
 				const int dA = ManhattanDistCells(c, ScenarioState.HomeCellA);
 				const int dB = ManhattanDistCells(c, ScenarioState.HomeCellB);
+				const int dSum = std::max(1, dA + dB);
 				const int32_t val = std::max(300, pBld->Type->Cost);
 
-				if (pBld->Owner == pRoleA && dB < dA)
-					fwdBldA += val;
-				else if (pBld->Owner == pRoleB && dA < dB)
-					fwdBldB += val;
+				if (pBld->Owner == pRoleA && dA * 100 >= dSum * 35)
+					fwdBldA += (dB < dA) ? (val * 2) : val;
+				else if (pBld->Owner == pRoleB && dB * 100 >= dSum * 35)
+					fwdBldB += (dA < dB) ? (val * 2) : val;
 			}
 
 			const int32_t crawlShareA = (fwdBldA + fwdBldB > 0)

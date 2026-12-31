@@ -7179,6 +7179,7 @@ namespace NeuralAIv1Muscles
 		::UpdateBridgePlanner(pHouse);
 		::UpdateAirWings(pHouse);
 		::UpdateTacitCoalition(pHouse);
+		::UpdateCounterComposition(pHouse);
 	}
 
 	void RunSurvivalMicroAndWatchdogs(HouseClass* pHouse) noexcept
@@ -8955,6 +8956,55 @@ namespace NeuralAIv1Muscles
 	bool IsUnitTierAllowedForV2(HouseClass* pHouse, TechnoTypeClass* pType) noexcept
 	{
 		return pHouse && pType && ::IsUnitTierAllowed(pHouse, pType);
+	}
+
+	int GetCounterBonusForV2(HouseClass* pHouse, const TechnoTypeClass* pType, bool& outUnderAttack) noexcept
+	{
+		outUnderAttack = false;
+
+		if (!pHouse || !pType || !HouseExt::Fetch(pHouse))
+			return 0;
+
+		auto const& macro = ::GetMacroState(pHouse);
+		outUnderAttack = macro.CounterUnderAttack;
+		auto const it = macro.CounterBonus.find(pType);
+		return it != macro.CounterBonus.end() ? it->second : 0;
+	}
+
+	bool IsCellWatchedByKnownCloakDetectorForV2(HouseClass* pHouse, CellStruct cell, int marginCells) noexcept
+	{
+		if (!pHouse || cell == CellStruct::Empty)
+			return false;
+
+		for (auto const& detector : ::GetKnownDisguiseDetectors(pHouse))
+		{
+			if (detector.CloakReach > 0
+				&& detector.Cell.DistanceFrom(cell) <= static_cast<double>(detector.CloakReach + marginCells))
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	int CountKnownCloakDetectorsNearForV2(HouseClass* pHouse, CellStruct cell, int radiusCells) noexcept
+	{
+		if (!pHouse || cell == CellStruct::Empty)
+			return 0;
+
+		int count = 0;
+
+		for (auto const& detector : ::GetKnownDisguiseDetectors(pHouse))
+		{
+			if (detector.CloakReach > 0
+				&& detector.Cell.DistanceFrom(cell) <= static_cast<double>(detector.CloakReach + radiusCells))
+			{
+				++count;
+			}
+		}
+
+		return count;
 	}
 } // namespace NeuralAIv1Muscles
 

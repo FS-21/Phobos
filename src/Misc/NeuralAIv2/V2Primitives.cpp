@@ -13242,7 +13242,8 @@ namespace NeuralAIv2
 
 						const bool isOreNode = ns.FogFairOreVal > 0 || (graph.NodeMeta[ni].AnchorFlags & AnchorOreField) != 0u;
 						const int oreBonus = isOreNode ? (400 + std::min(1200, static_cast<int>(ns.FogFairOreVal) / 6)) : 0;
-						const int sc = oreBonus - ManhattanDist(here, nc) * 2;
+						const int techBonus = (ns.NeutralTechScore >= 40) ? 350 : 0;
+						const int sc = oreBonus + techBonus - ManhattanDist(here, nc) * 2;
 
 						if (sc > bestScore)
 						{
@@ -17740,6 +17741,434 @@ namespace NeuralAIv2
 							V2SyncArchiveTarget(pBestHunter, cc);
 							usedHunterUids.push_back(pBestHunter->UniqueID);
 						}
+					}
+				}
+			}
+		}
+
+		// Generic INI-driven tactical micro for Cloakable ground raiders (e.g. TSSTNK, AVATAR5..8,
+		// NODCOMMANDO), DeployFire combat vehicles (e.g. CAOS, MOBILEMP/CMOBILEMP), and manual-fire
+		// (!CanPassiveAquire) combat units (e.g. TSSTNK, TELE, V3, DRED, CARRIER, MSUB):
+		//  1) Cloakable ground units retreat on low HP or detector exposure to re-cloak & self-heal,
+		//     approach silently (Move instead of AttackMove) outside known detectors, and prefer
+		//     unguarded backline targets / ambush AA intercepts.
+		//  2) DeployFire vehicles trigger Mission::Unload when enemy clusters enter blast radius
+		//     without gassing friendly armies (AffectsAllies check).
+		//  3) Armed !CanPassiveAquire units receive explicit Mission::Attack + AssignTarget against
+		//     the highest-value visible enemy unit/aircraft/building within engagement range.
+		{
+			const CellStruct microHomeCell = (graph.NodeCount > 0u)
+				? CellStruct { graph.NodeMeta[0].CellX, graph.NodeMeta[0].CellY }
+				: pHouse->BaseCenter;
+
+			for (auto const pFoot : FootClass::Array)
+			{
+				if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->InLimbo
+					|| pFoot->Health <= 0 || pFoot->Transporter || pFoot->BunkerLinkedItem
+					|| pFoot->Deactivated || pFoot->IsUnderEMP()
+					|| pFoot->WhatAmI() == AbstractType::Aircraft)
+				{
+					continue;
+				}
+
+				auto const pType = pFoot->GetTechnoType();
+
+				if (!pType || pType->Insignificant || pFoot->SlaveOwner != nullptr || pType->Slaved)
+					continue;
+
+				if (IsHarvesterUnit(pFoot) || IsDeployerVehicle(pFoot)
+					|| IsLoadedAssaultTransportV2(pHouse, pFoot)
+					|| IsFootLeavingFactory(pFoot)
+					|| NeuralAIv1Muscles::IsFootInTransportOp(pHouse, pFoot->UniqueID)
+					|| NeuralAIv1Muscles::IsFootInLandTaxi(pHouse, pFoot->UniqueID)
+					|| NeuralAIv1Muscles::IsFootOnRepairTrip(pHouse, pFoot->UniqueID))
+				{
+					continue;
+				}
+
+				if (pFoot->WhatAmI() == AbstractType::Infantry)
+				{
+					auto const pInf = static_cast<const InfantryClass*>(pFoot);
+
+					if (!pInf->Type || pInf->Type->Engineer
+						|| (pInf->Type->Infiltrate && pInf->Type->Agent)
+						|| pInf->Type->Thief || pInf->Type->VehicleThief
+						|| NeuralAIv1Muscles::IsInfantryInActiveUrbanGarrisonForV2(pHouse, pInf))
+					{
+						continue;
+					}
+				}
+
+				// Exclude transports & suicide units from manual-fire acquisition.
+				if (pType->Passengers > 0 && !pType->OpenTopped)
+					continue;
+
+				auto const pW0 = pType->GetWeapon(0, false).WeaponType;
+				auto const pW1 = pType->GetWeapon(1, false).WeaponType;
+
+				if ((pW0 && pW0->Suicide) || (pW1 && pW1->Suicide))
+					continue;
+
+				const bool isVehicle = pFoot->WhatAmI() == AbstractType::Unit;
+				const bool isNaval = pType->Naval;
+				const bool isGroundCloakRaider = !isNaval && pType->Cloakable
+					&& !IsFlyerFootV2(pFoot)
+					&& ((pW0 && (pW0->Damage > 0 || pW0->Spawner)) || (pW1 && (pW1->Damage > 0 || pW1->Spawner)));
+
+				const bool isDeployFireVeh = isVehicle && !isNaval && !IsFlyerFootV2(pFoot)
+					&& pType->DeployFire
+					&& (pType->Ammo <= 0 || pFoot->Ammo > 0);
+				const bool isManualFireCombat = !pType->CanPassiveAquire
+					&& !isDeployFireVeh
+					&& ((pW0 && (pW0->Damage > 0 || pW0->Spawner || (pW0->Warhead && pW0->Warhead->IsLocomotor)))
+						|| (pW1 && (pW1->Damage > 0 || pW1->Spawner || (pW1->Warhead && pW1->Warhead->IsLocomotor))));
+
+				if (!isGroundCloakRaider && !isDeployFireVeh && !isManualFireCombat)
+					continue;
+
+				const CellStruct fc = pFoot->GetMapCoords();
+				const double hpPct = pFoot->GetHealthPercentage();
+
+				// 1) Cloakable ground raiders: hit-and-run retreat when damaged or spotted by a known detector
+				if (isGroundCloakRaider && microHomeCell != CellStruct::Empty)
+				{
+					const bool watchedByDetector = NeuralAIv1Muscles::IsCellWatchedByKnownCloakDetectorForV2(pHouse, fc, 2);
+					const bool shouldDisengage = (hpPct < 0.60)
+						|| (watchedByDetector && hpPct < 0.82 && pFoot->HasBeenAttacked);
+
+					if (shouldDisengage && ManhattanDist(fc, microHomeCell) > 10)
+					{
+						if (pFoot->CurrentMission != Mission::Move || pFoot->Target != nullptr)
+						{
+							const int dx = static_cast<int>(microHomeCell.X) - static_cast<int>(fc.X);
+							const int dy = static_cast<int>(microHomeCell.Y) - static_cast<int>(fc.Y);
+							const int dist = std::max(1, std::abs(dx) + std::abs(dy));
+							const int step = std::min(14, dist);
+							const CellStruct retreatCell {
+								static_cast<short>(fc.X + (dx * step) / dist),
+								static_cast<short>(fc.Y + (dy * step) / dist)
+							};
+							const CellStruct destCell = (MapClass::Instance.IsWithinUsableArea(retreatCell, true)
+								&& !NeuralAIv1Muscles::IsCellWatchedByKnownCloakDetectorForV2(pHouse, retreatCell, 1))
+								? retreatCell
+								: microHomeCell;
+
+							if (CellClass* const pRetCell = MapClass::Instance.TryGetCellAt(destCell))
+							{
+								pFoot->ClearMegaMissionData();
+								pFoot->SetTarget(nullptr);
+								NeuralAIv1Muscles::IssueMoveOrder(pFoot, pRetCell, 2.0);
+								V2SyncArchiveTarget(pFoot, destCell);
+							}
+						}
+
+						continue;
+					}
+
+					// Silent transit: convert long-distance AttackMove into cloaked Move while clear of detectors
+					if (pFoot->MegaMission == Mission::AttackMove && pFoot->Target == nullptr
+						&& pFoot->Destination != nullptr && !watchedByDetector)
+					{
+						const CellStruct dstC = CellClass::Coord2Cell(pFoot->Destination->GetCoords());
+
+						if (ManhattanDist(fc, dstC) > 9)
+						{
+							if (CellClass* const pDstCell = MapClass::Instance.TryGetCellAt(dstC))
+							{
+								pFoot->ClearMegaMissionData();
+								NeuralAIv1Muscles::IssueMoveOrder(pFoot, pDstCell, 2.0);
+								V2SyncArchiveTarget(pFoot, dstC);
+							}
+						}
+					}
+				}
+
+				// 2) DeployFire combat vehicles (e.g. CAOS, charged CMOBILEMP)
+				if (isDeployFireVeh)
+				{
+					const WeaponTypeClass* const pDeployWep = pW0;
+
+					const int fireRadiusCells = std::clamp(
+						(pDeployWep ? std::max(pDeployWep->Range / Unsorted::LeptonsPerCell,
+							(pDeployWep->Warhead ? static_cast<int>(pDeployWep->Warhead->CellSpread) : 0)) : 4),
+						3, 7);
+					const bool affectsAllies = pDeployWep && pDeployWep->Warhead && pDeployWep->Warhead->AffectsAllies;
+
+					int enemyValInRadius = 0;
+					int ownValInRadius = 0;
+					int enemyValNear = 0;
+					TechnoClass* pClosestEnemy = nullptr;
+					int bestEnemyDist = INT32_MAX;
+
+					for (auto const pTech : TechnoClass::Array)
+					{
+						if (!pTech || !pTech->IsAlive || pTech->InLimbo || pTech == pFoot || !pTech->Owner)
+							continue;
+
+						auto const pTT = pTech->GetTechnoType();
+
+						if (!pTT || pTT->Insignificant || pTT->Immune)
+							continue;
+
+						const int d = ManhattanDist(fc, pTech->GetMapCoords());
+
+						if (d > fireRadiusCells + 8)
+							continue;
+
+						if (pTech->Owner == pHouse || pHouse->IsAlliedWith(pTech->Owner))
+						{
+							if (d <= fireRadiusCells + 1 && pTech->WhatAmI() != AbstractType::Building)
+								ownValInRadius += std::max(100, pTT->Cost);
+
+							continue;
+						}
+
+						if (!IsHostileHouse(pHouse, pTech->Owner) || IsHostileTechnoHiddenV2(pHouse, pTech))
+							continue;
+
+						if (pTech->WhatAmI() == AbstractType::Building)
+						{
+							if (!IsEnemyBuildingKnownToV2(pHouse, static_cast<const BuildingClass*>(pTech)))
+								continue;
+						}
+						else if (!IsCellInSightOfV2(pHouse, pTech->GetMapCoords()))
+						{
+							continue;
+						}
+
+						const int val = std::max(150, pTT->Cost);
+
+						if (d <= fireRadiusCells + 1)
+							enemyValInRadius += val;
+
+						if (d <= fireRadiusCells + 7)
+						{
+							enemyValNear += val;
+
+							if (d < bestEnemyDist)
+							{
+								bestEnemyDist = d;
+								pClosestEnemy = pTech;
+							}
+						}
+					}
+
+					const bool safeFriendly = !affectsAllies || enemyValInRadius >= ownValInRadius * 2;
+
+					if (enemyValInRadius >= 600 && safeFriendly)
+					{
+						if (pFoot->CurrentMission != Mission::Unload)
+						{
+							pFoot->ClearMegaMissionData();
+							pFoot->SetTarget(nullptr);
+							pFoot->QueueMission(Mission::Unload, true);
+						}
+
+						continue;
+					}
+
+					if (enemyValNear >= 800 && pClosestEnemy
+						&& (pFoot->CurrentMission == Mission::Guard || pFoot->CurrentMission == Mission::Area_Guard))
+					{
+						if (CellClass* const pChaseCell = MapClass::Instance.TryGetCellAt(pClosestEnemy->GetMapCoords()))
+							NeuralAIv1Muscles::IssueMoveOrder(pFoot, pChaseCell, 2.0);
+
+						continue;
+					}
+				}
+
+				// 3) Explicit target acquisition for !CanPassiveAquire combat units (TSSTNK, TELE, V3, DRED, CARRIER, MSUB)
+				if (isManualFireCombat)
+				{
+					// Keep existing valid hostile attack target if already firing/engaging.
+					if (pFoot->Target != nullptr && pFoot->CurrentMission == Mission::Attack)
+					{
+						if (auto const pCurTgt = abstract_cast<TechnoClass*>(pFoot->Target))
+						{
+							if (pCurTgt->IsAlive && !pCurTgt->InLimbo && pCurTgt->Owner
+								&& IsHostileHouse(pHouse, pCurTgt->Owner)
+								&& !IsHostileTechnoHiddenV2(pHouse, pCurTgt))
+							{
+								continue;
+							}
+						}
+					}
+
+					// Determine exact AG and AA weapon ranges from INI (respecting LandTargeting).
+					int agRangeCells = 0;
+					int aaRangeCells = 0;
+
+					for (int slot = 0; slot < 2; ++slot)
+					{
+						auto const pW = pType->GetWeapon(slot, false).WeaponType;
+
+						if (!pW || pW->NeverUse || pW->Camera)
+							continue;
+
+						const bool armed = pW->Damage > 0 || pW->Spawner || (pW->Warhead && pW->Warhead->IsLocomotor);
+
+						if (!armed)
+							continue;
+
+						const int rCells = std::max(2, pW->Range / Unsorted::LeptonsPerCell);
+
+						if (pW->Projectile && pW->Projectile->AA)
+							aaRangeCells = std::max(aaRangeCells, rCells);
+
+						const bool agOk = (!pW->Projectile || pW->Projectile->AG)
+							&& pType->LandTargeting != LandTargetingType::Land_Not_OK
+							&& !(pType->LandTargeting == LandTargetingType::Land_Secondary && slot == 0);
+
+						if (agOk)
+							agRangeCells = std::max(agRangeCells, rCells);
+					}
+
+					if (agRangeCells == 0 && aaRangeCells == 0)
+						continue;
+
+					// Stealth units in deep transit only interrupt to ambush aircraft or high-value eco/tech within range.
+					const bool stealthSilentTransit = isGroundCloakRaider
+						&& pFoot->CurrentMission == Mission::Move
+						&& pFoot->Destination != nullptr
+						&& ManhattanDist(fc, CellClass::Coord2Cell(pFoot->Destination->GetCoords())) > 10;
+					const int maxScanCells = std::max(agRangeCells, aaRangeCells) + (isNaval ? 1 : 3);
+					const int footGroundZone = !isNaval
+						? MapClass::Instance.GetMovementZoneType(fc, MovementZone::Normal, pFoot->OnBridge)
+						: -1;
+
+					TechnoClass* pBestTarget = nullptr;
+					int bestScore = INT32_MIN;
+					DWORD bestUid = UINT32_MAX;
+
+					for (auto const pEnemy : TechnoClass::Array)
+					{
+						if (!pEnemy || !pEnemy->IsAlive || pEnemy->InLimbo || !pEnemy->Owner
+							|| !IsHostileHouse(pHouse, pEnemy->Owner)
+							|| IsHostileTechnoHiddenV2(pHouse, pEnemy))
+						{
+							continue;
+						}
+
+						auto const pET = pEnemy->GetTechnoType();
+
+						if (!pET || pET->Immune || pET->Insignificant)
+							continue;
+
+						const CellStruct ec = pEnemy->GetMapCoords();
+						const int dist = ManhattanDist(fc, ec);
+
+						if (dist > maxScanCells)
+							continue;
+
+						const bool inAir = pEnemy->IsInAir();
+
+						if (inAir)
+						{
+							if (aaRangeCells <= 0 || dist > aaRangeCells + 2)
+								continue;
+
+							if (!IsCellInSightOfV2(pHouse, ec))
+								continue;
+
+							const int score = 1600 + std::min(2500, std::max(200, pET->Cost)) - dist * 40;
+
+							if (score > bestScore || (score == bestScore && pEnemy->UniqueID < bestUid))
+							{
+								bestScore = score;
+								bestUid = pEnemy->UniqueID;
+								pBestTarget = pEnemy;
+							}
+
+							continue;
+						}
+
+						if (agRangeCells <= 0 || dist > agRangeCells + (isNaval ? 1 : 3))
+							continue;
+
+						if (pEnemy->WhatAmI() == AbstractType::Building)
+						{
+							auto const pEBld = static_cast<BuildingClass*>(pEnemy);
+
+							if (!IsEnemyBuildingKnownToV2(pHouse, pEBld) || pEBld->Type->Wall)
+								continue;
+
+							int dummyRange = 0;
+
+							if (!CanFootDamageBuildingV2(pFoot, pEBld, dummyRange))
+								continue;
+
+							const bool highValBld = pEBld->Type->ConstructionYard || pEBld->Type->Refinery
+								|| pEBld->Type->HasSuperWeapon() || pEBld->Type->Factory != AbstractType::None
+								|| pEBld->Type->PowerBonus > pEBld->Type->PowerDrain || pEBld->Type->IsBaseDefense;
+
+							if (stealthSilentTransit && !highValBld)
+								continue;
+
+							int score = (highValBld ? 950 : 500) + std::min(2000, std::max(200, pET->Cost)) - dist * 35;
+
+							if (isGroundCloakRaider && NeuralAIv1Muscles::CountKnownCloakDetectorsNearForV2(pHouse, ec, 2) == 0)
+								score += 350;
+
+							if (score > bestScore || (score == bestScore && pEnemy->UniqueID < bestUid))
+							{
+								bestScore = score;
+								bestUid = pEnemy->UniqueID;
+								pBestTarget = pEnemy;
+							}
+						}
+						else
+						{
+							if (!IsCellInSightOfV2(pHouse, ec))
+								continue;
+
+							auto const pEFoot = abstract_cast<FootClass*>(pEnemy);
+
+							if (!pEFoot)
+								continue;
+
+							// Naval-only targets require naval-capable weapon; skip underwater unless weapon hits underwater.
+							if (pET->Underwater && !CanTechnoHitUnderwaterV2(pType))
+								continue;
+
+							const bool isEco = IsHarvesterUnit(pEFoot);
+							const bool isHighVal = isEco || pET->Cost >= 900 || GetCachedRoleId(pET) == V2RoleId::ArtillerySiege;
+
+							if (stealthSilentTransit && !isEco)
+								continue;
+
+							// Ground vehicles outside current weapon range only chase enemies on same landmass.
+							if (dist > agRangeCells && !isNaval && !IsSelfWaterCrosser(pType) && !IsFlyerFootV2(pFoot))
+							{
+								const int ez = MapClass::Instance.GetMovementZoneType(ec, MovementZone::Normal, pEFoot->OnBridge);
+
+								if (footGroundZone > 1 && ez > 1 && ez != footGroundZone)
+									continue;
+							}
+
+							int score = (isEco ? 1300 : (isHighVal ? 1050 : 700))
+								+ std::min(2000, std::max(100, pET->Cost)) - dist * 45;
+
+							if (isGroundCloakRaider && NeuralAIv1Muscles::CountKnownCloakDetectorsNearForV2(pHouse, ec, 2) == 0)
+								score += 350;
+
+							if (score > bestScore || (score == bestScore && pEnemy->UniqueID < bestUid))
+							{
+								bestScore = score;
+								bestUid = pEnemy->UniqueID;
+								pBestTarget = pEnemy;
+							}
+						}
+					}
+
+					if (pBestTarget != nullptr)
+					{
+						pFoot->ClearMegaMissionData();
+						V2SyncArchiveTarget(pFoot, pBestTarget->GetMapCoords());
+
+						if (auto* const pBestBld = abstract_cast<BuildingClass*>(pBestTarget))
+							OrderFootAttackBuildingV2(pFoot, pBestBld);
+						else
+							NeuralAIv1Muscles::OrderFootAttack(pFoot, pBestTarget);
 					}
 				}
 			}
