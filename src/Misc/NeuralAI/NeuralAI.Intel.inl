@@ -1391,6 +1391,79 @@ namespace
 			&& (Unsorted::CurrentFrame - macroState.AttackedBuildingsLIFO.back().AttackFrame) <= 270)
 		{
 			defenseGoal = macroState.AttackedBuildingsLIFO.back().BuildingCoords;
+
+			// For V2, never let a minor/naval/superweapon scratch on another island yank Primary Factory
+			// off an active enemy-island beachhead factory when the attacked zone either has no known
+			// nearby enemy ground troops or already has >= 10 local defenders standing there.
+			if (NeuralAIv2::UseV2Commander(pHouse)
+				&& defenseGoal != CellStruct::Empty
+				&& !AreZonesConnected(defenseGoal, targetCoords, MovementZone::Normal))
+			{
+				const int defZone = MapClass::Instance.GetMovementZoneType(defenseGoal, MovementZone::Normal, false);
+				const int tgtZone = MapClass::Instance.GetMovementZoneType(targetCoords, MovementZone::Normal, false);
+				bool hasForwardFactoryOnTarget = false;
+
+				if (tgtZone > 1)
+				{
+					for (auto const pBld : pHouse->Buildings)
+					{
+						if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type)
+							continue;
+
+						if (pBld->CurrentMission == Mission::Selling || pBld->QueuedMission == Mission::Selling)
+							continue;
+
+						const bool isGroundFac = pBld->Type->Factory == AbstractType::InfantryType
+							|| (pBld->Type->Factory == AbstractType::UnitType && !pBld->Type->Naval);
+
+						if (isGroundFac && MapClass::Instance.GetMovementZoneType(pBld->GetMapCoords(), MovementZone::Normal, pBld->OnBridge) == tgtZone)
+						{
+							hasForwardFactoryOnTarget = true;
+							break;
+						}
+					}
+				}
+
+				if (hasForwardFactoryOnTarget && defZone > 1)
+				{
+					int ownDefendersOnDefZone = 0;
+					bool knownEnemyGroundNearDef = false;
+
+					for (auto const pFoot : FootClass::Array)
+					{
+						if (!pFoot || !pFoot->IsAlive || pFoot->InLimbo || pFoot->Transporter
+							|| pFoot->WhatAmI() == AbstractType::Aircraft)
+						{
+							continue;
+						}
+
+						auto const pFT = pFoot->GetTechnoType();
+
+						if (!pFT || pFT->Naval || pFT->ResourceGatherer || pFT->Insignificant)
+							continue;
+
+						if (pFoot->Owner == pHouse)
+						{
+							if (MapClass::Instance.GetMovementZoneType(pFoot->GetMapCoords(), MovementZone::Normal, pFoot->OnBridge) == defZone)
+								ownDefendersOnDefZone++;
+						}
+						else if (pFoot->Owner && !pFoot->Owner->IsNeutral() && !pHouse->IsAlliedWith(pFoot->Owner))
+						{
+							const CellStruct ec = pFoot->GetMapCoords();
+
+							if (IsCellKnownToAI(pHouse, ec)
+								&& std::abs(ec.X - defenseGoal.X) + std::abs(ec.Y - defenseGoal.Y) <= 20
+								&& MapClass::Instance.GetMovementZoneType(ec, MovementZone::Normal, pFoot->OnBridge) == defZone)
+							{
+								knownEnemyGroundNearDef = true;
+							}
+						}
+					}
+
+					if (!knownEnemyGroundNearDef || ownDefendersOnDefZone >= 10)
+						defenseGoal = CellStruct::Empty;
+				}
+			}
 		}
 
 		CellStruct vehGoal = (defenseGoal != CellStruct::Empty) ? defenseGoal : targetCoords;

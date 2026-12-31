@@ -121,8 +121,7 @@ namespace NeuralAIv2
 			case V2BuildDirectiveKind::ForwardFactory:
 				return pBldType->Factory == AbstractType::InfantryType
 					|| (pBldType->Factory == AbstractType::UnitType && !pBldType->Naval)
-					|| pBldType->WeaponsFactory
-					|| (pBldType->BaseNormal && pBldType->PowerBonus > pBldType->PowerDrain && !pBldType->Explodes);
+					|| pBldType->WeaponsFactory;
 			case V2BuildDirectiveKind::ForwardRepair:
 				return pBldType->UnitRepair && !pBldType->Naval;
 			case V2BuildDirectiveKind::NavalYard:

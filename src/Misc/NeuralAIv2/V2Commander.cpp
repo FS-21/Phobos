@@ -347,6 +347,33 @@ namespace NeuralAIv2
 			if (!pHouse)
 				return CellStruct::Empty;
 
+			auto hasOwnGroundFactoryOnZone = [&](int zone) noexcept -> bool
+			{
+				if (zone <= 1)
+					return false;
+
+				for (auto const pBld : pHouse->Buildings)
+				{
+					if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type)
+						continue;
+
+					if (pBld->CurrentMission == Mission::Selling || pBld->QueuedMission == Mission::Selling)
+						continue;
+
+					const bool isGroundFac = pBld->Type->Factory == AbstractType::InfantryType
+						|| (pBld->Type->Factory == AbstractType::UnitType && !pBld->Type->Naval);
+
+					if (!isGroundFac)
+						continue;
+
+					if (MapClass::Instance.GetMovementZoneType(pBld->GetMapCoords(), MovementZone::Normal, pBld->OnBridge) == zone)
+						return true;
+				}
+
+				return false;
+			};
+
+			const bool homeQuiet = graph.NodeCount == 0u || graph.NodeStats[0].OwnUnderAttackUrgency == 0;
 			CellStruct bestTaskCell = CellStruct::Empty;
 			int bestTaskPrio = -1;
 			uint16_t bestTaskId = 0xFFFFu;
@@ -384,6 +411,16 @@ namespace NeuralAIv2
 						prio = 300;
 					}
 
+					// Strongly prefer routing Primary Factory to an off-home beachhead landmass where
+					// we already own a War Factory or Barracks so new armies spawn directly on the enemy island.
+					if (prio > 0 && homeQuiet
+						&& task.TargetGroundZone > 1
+						&& task.TargetGroundZone != graph.HomeGroundZone
+						&& hasOwnGroundFactoryOnZone(task.TargetGroundZone))
+					{
+						prio += 150;
+					}
+
 					if (prio > bestTaskPrio || (prio == bestTaskPrio && task.TaskId < bestTaskId))
 					{
 						bestTaskPrio = prio;
@@ -419,6 +456,14 @@ namespace NeuralAIv2
 							+ std::abs(static_cast<int>(nc.Y) - static_cast<int>(graph.HomeAnchor.Y)))
 						: 0;
 					score = 3000 - distHome;
+				}
+
+				if (score > INT32_MIN && homeQuiet
+					&& meta.GroundZone > 1
+					&& meta.GroundZone != graph.HomeGroundZone
+					&& hasOwnGroundFactoryOnZone(meta.GroundZone))
+				{
+					score += 5000;
 				}
 
 				if (score > bestNodeScore)

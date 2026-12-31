@@ -3175,6 +3175,7 @@ namespace NeuralAIv2
 		int ownedMobileAAInf = 0;
 		int ownedCombatInf = 0;
 		int ownedGroundOnlyCombatInf = 0;
+		int strandedHomeGroundCombat = 0;
 
 		for (auto const pInf : InfantryClass::Array)
 		{
@@ -3230,7 +3231,15 @@ namespace NeuralAIv2
 				ownedCombatInf++;
 
 				if (!CanInfantryCrossWaterSelfV2(pInf->Type))
+				{
 					ownedGroundOnlyCombatInf++;
+
+					if (homeGroundZone > 1
+						&& MapClass::Instance.GetMovementZoneType(pInf->GetMapCoords(), MovementZone::Normal, pInf->OnBridge) == homeGroundZone)
+					{
+						strandedHomeGroundCombat++;
+					}
+				}
 
 				if (CanUnitShootAirV2(pInf->Type))
 				{
@@ -3394,7 +3403,15 @@ namespace NeuralAIv2
 				ownedCombatVehs++;
 
 				if (!pUnit->Type->Naval && !CanVehicleCrossWaterSelfV2(pUnit->Type))
+				{
 					ownedGroundOnlyCombatVehs++;
+
+					if (homeGroundZone > 1
+						&& MapClass::Instance.GetMovementZoneType(pUnit->GetMapCoords(), MovementZone::Normal, pUnit->OnBridge) == homeGroundZone)
+					{
+						strandedHomeGroundCombat++;
+					}
+				}
 
 				if (pUnit->Type->Bunkerable && !pUnit->Type->Naval)
 				{
@@ -3983,6 +4000,9 @@ namespace NeuralAIv2
 		bool hasEnemyIslandWarFactory = false;
 		bool enemyIslandNeedsWf = false;
 		bool enemyIslandNeedsBar = false;
+		bool beachheadMissingFirstWf = false;
+		bool beachheadMissingFirstBar = false;
+		int beachheadWantedFactories = 0;
 		bool needEnemyIslandBeachheadMcv = false;
 		CellStruct beachheadHubCell = CellStruct::Empty;
 		int beachheadHubZone = -1;
@@ -4025,8 +4045,8 @@ namespace NeuralAIv2
 			}
 
 			std::vector<bool> zoneHasHub(enemyIslandZones.size(), false);
-			std::vector<bool> zoneHasWf(enemyIslandZones.size(), false);
-			std::vector<bool> zoneHasBar(enemyIslandZones.size(), false);
+			std::vector<int> zoneWfCount(enemyIslandZones.size(), 0);
+			std::vector<int> zoneBarCount(enemyIslandZones.size(), 0);
 			std::vector<CellStruct> zoneHubCell(enemyIslandZones.size(), CellStruct::Empty);
 
 			for (auto const pOwnB : pHouse->Buildings)
@@ -4056,35 +4076,51 @@ namespace NeuralAIv2
 
 					if (pOwnB->Type->Factory == AbstractType::UnitType && !pOwnB->Type->Naval)
 					{
-						zoneHasWf[ei] = true;
+						zoneWfCount[ei]++;
 						hasEnemyIslandWarFactory = true;
 					}
 
 					if (pOwnB->Type->Factory == AbstractType::InfantryType)
-						zoneHasBar[ei] = true;
+						zoneBarCount[ei]++;
 
 					break;
 				}
 			}
 
 			const bool ownsAnyHeavyMcvCarrier = ownedCarryalls > 0 || ownedHeavyFerrySeats >= 3;
+			const int targetBeachheadWf = (money >= 8000 || pHouse->NumWarFactories >= 6) ? 2 : 1;
+			const int targetBeachheadBar = (money >= 8000 || pHouse->NumBarracks >= 6) ? 2 : 1;
 
 			for (size_t ei = 0u; ei < enemyIslandZones.size(); ++ei)
 			{
 				if (zoneHasHub[ei])
 				{
-					if (!zoneHasWf[ei] || !zoneHasBar[ei])
+					const int needWf = std::max(0, targetBeachheadWf - zoneWfCount[ei]);
+					const int needBar = std::max(0, targetBeachheadBar - zoneBarCount[ei]);
+
+					if (needWf > 0 || needBar > 0)
 					{
-						if (!zoneHasWf[ei])
+						if (needWf > 0)
+						{
 							enemyIslandNeedsWf = true;
 
-						if (!zoneHasBar[ei])
+							if (zoneWfCount[ei] == 0)
+								beachheadMissingFirstWf = true;
+						}
+
+						if (needBar > 0)
+						{
 							enemyIslandNeedsBar = true;
+
+							if (zoneBarCount[ei] == 0)
+								beachheadMissingFirstBar = true;
+						}
 
 						if (beachheadHubCell == CellStruct::Empty && zoneHubCell[ei] != CellStruct::Empty)
 						{
 							beachheadHubCell = zoneHubCell[ei];
 							beachheadHubZone = enemyIslandZones[ei];
+							beachheadWantedFactories = std::clamp(needWf + needBar, 1, 4);
 						}
 					}
 				}
@@ -4111,7 +4147,7 @@ namespace NeuralAIv2
 			fwdDir.UntilFrame = beachNowFrame + 2400;
 			fwdDir.NoRoomUntilFrame = -1;
 			fwdDir.BuildingsPlaced = 0u;
-			fwdDir.BuildingsWanted = 2u;
+			fwdDir.BuildingsWanted = static_cast<uint8_t>(std::clamp(beachheadWantedFactories, 1, 4));
 
 			if (pTaskState)
 			{
@@ -4774,6 +4810,9 @@ namespace NeuralAIv2
 
 							if (islandWithoutForwardFactory && !enemyIslandNeedsBar)
 								effCatCap = std::min(effCatCap, 4);
+
+							if (enemyIslandNeedsBar)
+								effCatCap = std::max(effCatCap, std::min(facCatCaps[0] + 2, facCatCounts[0] + 1));
 						}
 						else if (cat == 1)
 						{
@@ -4789,6 +4828,9 @@ namespace NeuralAIv2
 
 							if (islandWithoutForwardFactory && !enemyIslandNeedsWf)
 								effCatCap = std::min(effCatCap, 5);
+
+							if (enemyIslandNeedsWf)
+								effCatCap = std::max(effCatCap, std::min(facCatCaps[1] + 2, facCatCounts[1] + 1));
 						}
 						else if (cat == 2)
 						{
@@ -5646,6 +5688,40 @@ namespace NeuralAIv2
 						}
 					}
 
+					// Enemy-island beachhead factory bootstrap: when an active hub on an enemy island
+					// still lacks its first War Factory or Barracks, immediately narrow Q0 to build it
+					// so ForwardFactory placement lands it on the enemy island and Primary Factory
+					// switching spawns new armies directly inside enemy territory.
+					if (!didNarrowToAADefs && !didNarrowToCounterSiegeAirpad
+						&& hasActiveIncome && !outPool.InBlackout && !campaignRestricted
+						&& !prioritizeNativeTechUnlockQ0 && !prioritizeFirstShipyardQ0 && !prioritizeBeachheadShipyardQ0
+						&& (beachheadMissingFirstWf || beachheadMissingFirstBar)
+						&& money >= 2000)
+					{
+						const int wantCat = beachheadMissingFirstWf ? 1 : 0;
+						bool hasAffordableBeachFac = false;
+
+						for (auto const& e : allLegal)
+						{
+							auto const* const pCandBld = static_cast<const BuildingTypeClass*>(e.Type);
+
+							if (pCandBld && FactoryCapCategoryV2(pCandBld) == wantCat && e.Cost <= money)
+							{
+								hasAffordableBeachFac = true;
+								break;
+							}
+						}
+
+						if (hasAffordableBeachFac)
+						{
+							std::erase_if(allLegal, [wantCat](const V2CandEntry& e)
+							{
+								auto const* const pCandBld = static_cast<const BuildingTypeClass*>(e.Type);
+								return !e.IsInProgress && (!pCandBld || FactoryCapCategoryV2(pCandBld) != wantCat);
+							});
+						}
+					}
+
 					int minAllCost = INT32_MAX;
 
 					for (auto const& e : allLegal)
@@ -6439,18 +6515,19 @@ namespace NeuralAIv2
 		{
 			if (mapNeedsWaterTransport && !anyGroundReachFront)
 			{
-				if (hasEnemyIslandWarFactory)
+				if (hasEnemyIslandWarFactory && strandedHomeGroundCombat < 20)
 				{
-					// Local War Factory on the enemy island is online: keep a light reserve fleet
-					// and pour credits directly into forward-spawned combat armies.
+					// Local War Factory on the enemy island is online and home island has been evacuated:
+					// keep a light reserve fleet and pour credits directly into forward-spawned combat armies.
 					wantedWaveFerries = std::clamp(2 + ownedRealCombatUnits / 24, 2, 6);
 				}
 				else
 				{
-					// No forward factory on the enemy island yet: scale up a large simultaneous transport
-					// armada (up to 18 ferries/carryalls) so amphibious landings overwhelm island defenses.
+					// Either no forward factory on the enemy island yet OR >= 20 ground combat units remain
+					// stranded on the home island: scale up a large transport armada (up to 18) to evacuate them.
+					const int ferryDemandUnits = std::max(strandedHomeGroundCombat, ownedRealCombatUnits);
 					wantedWaveFerries = std::clamp(
-						3 + ownedRealCombatUnits / 8
+						3 + ferryDemandUnits / 8
 							+ (money >= 10000 ? 4 : 0)
 							+ (money >= 25000 ? 4 : 0),
 						3, 18);
@@ -6470,7 +6547,8 @@ namespace NeuralAIv2
 		const bool needMoreWaveFerries = (wantedWaveFerries > 0)
 			&& (totalOwnedWaveFerries < wantedWaveFerries)
 			&& (waitingWaterTotalSize > totalOwnedFerrySeats
-				|| (!anyGroundReachFront && !hasEnemyIslandWarFactory && ownedRealCombatUnits >= 14
+				|| (!anyGroundReachFront && (!hasEnemyIslandWarFactory || strandedHomeGroundCombat >= 20)
+					&& ownedRealCombatUnits >= 14
 					&& (idleWaterAirTransTotal < 2 || totalOwnedWaveFerries * 2 < wantedWaveFerries))
 				|| (!anyGroundReachFront && ownedRealCombatUnits >= 20 && idleWaterAirTransTotal == 0))
 			&& (ownNavalPower * 2 >= knownEnemyNavalVal || ownedWaterSurfaceTrans < 2
