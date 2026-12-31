@@ -11095,6 +11095,11 @@ namespace NeuralAIv2
 			}
 		}
 
+		const bool runUrbanTopupThisTick = (now < pState->LastUrbanTopupFrame || now - pState->LastUrbanTopupFrame >= 45);
+
+		if (runUrbanTopupThisTick)
+			pState->LastUrbanTopupFrame = now;
+
 		for (auto& task : pState->ActiveTasks)
 		{
 			if (task.State == V2TaskState::Completed || task.State == V2TaskState::Aborted)
@@ -12435,7 +12440,7 @@ namespace NeuralAIv2
 			{
 				// Periodically top up partially-filled own garrisons (and open urban strongholds on non-aggressive
 				// defends) using idle occupier infantry assigned to this DefendOrInterceptZone task via Mission::Capture.
-				if (task.AnchorCell != CellStruct::Empty && (now + pHouse->ArrayIndex * 11 + static_cast<int>(task.TaskId)) % 45 == 0)
+				if (task.AnchorCell != CellStruct::Empty && runUrbanTopupThisTick)
 				{
 					const bool allowEmpty = (task.Posture != static_cast<uint8_t>(V2Posture::Aggressive));
 
@@ -13703,8 +13708,10 @@ namespace NeuralAIv2
 		// transport is idle in Guard/Sleep with passengers aboard (e.g. miners, MCVs, or vehicles trapped
 		// after an ended/stalled transport op or failed beach-lip unload), drive it to flat clear shore
 		// with open adjacent land and unload so cargo is never permanently entombed.
-		if ((now + pHouse->ArrayIndex * 11) % 15 == 0)
+		if (now < pState->LastOrphanTransSweepFrame || now - pState->LastOrphanTransSweepFrame >= 15)
 		{
+			pState->LastOrphanTransSweepFrame = now;
+
 			auto rescueOrphanTransport = [&](FootClass* pTrans) noexcept
 			{
 				if (!pTrans || pTrans->Owner != pHouse || !pTrans->IsAlive || pTrans->InLimbo
@@ -14905,8 +14912,10 @@ namespace NeuralAIv2
 		// Blowup_All + MPlayer_Defeated deterministically on all clients.
 		if (!SessionClass::IsCampaign() && !pHouse->Defeated && !pHouse->IsNeutral()
 			&& !pHouse->IsHumanPlayer && !pHouse->IsInitiallyObserver() && now >= 1800
-			&& (now + pHouse->ArrayIndex * 17) % 60 == 0 && HasUndefeatedHostileV2(pHouse))
+			&& (now < pState->LastHelplessCheckFrame || now - pState->LastHelplessCheckFrame >= 60)
+			&& HasUndefeatedHostileV2(pHouse))
 		{
+			pState->LastHelplessCheckFrame = now;
 			bool hasAliveBuilding = false;
 
 			for (auto const pBld : pHouse->Buildings)
@@ -14958,16 +14967,19 @@ namespace NeuralAIv2
 						}
 					}
 
-					for (int w = 0; w < 2; ++w)
+					if (!IsHarvesterUnit(pFoot))
 					{
-						const WeaponTypeClass* const pW = pFT->GetWeapon(w, false).WeaponType;
-
-						if (pW && !pW->NeverUse && !pW->Camera
-							&& (pW->Damage > 0 || pW->Spawner
-								|| (pW->Warhead && (pW->Warhead->MindControl || pW->Warhead->IvanBomb))))
+						for (int w = 0; w < 2; ++w)
 						{
-							hasCapableUnit = true;
-							break;
+							const WeaponTypeClass* const pW = pFT->GetWeapon(w, false).WeaponType;
+
+							if (pW && !pW->NeverUse && !pW->Camera
+								&& (pW->Damage > 0 || pW->Spawner
+									|| (pW->Warhead && (pW->Warhead->MindControl || pW->Warhead->IvanBomb))))
+							{
+								hasCapableUnit = true;
+								break;
+							}
 						}
 					}
 
@@ -16323,10 +16335,11 @@ namespace NeuralAIv2
 		// when macro production accumulates >= 24 idle/reassignable combat units while < 2 offensive
 		// waves are active and home base is safe, launch aggressive multi-front AttackZone waves against
 		// the highest-value reachable known enemy base nodes.
-		if (now > 0 && (now + pHouse->ArrayIndex * 13) % 90 == 0
+		if (now > 0 && (now < pState->LastArmySurgeFrame || now - pState->LastArmySurgeFrame >= 90)
 			&& pState->ActiveTasks.size() < V2MaxActiveTasks
 			&& !IsUrgentOwnThreatNodeV2(graph, 0u))
 		{
+			pState->LastArmySurgeFrame = now;
 			bool anyKnownEnemyNodeBld = false;
 
 			for (uint8_t ni = 1u; ni < graph.NodeCount && ni < MAX_SPATIAL_NODES; ++ni)
@@ -16591,9 +16604,10 @@ namespace NeuralAIv2
 		// wait until a cohesive fleet (>= 7 combat warships with >= 80% parity vs known enemy navy,
 		// or >= 12 idle warships) is assembled while 0 NavalStrikeZone tasks are active, then commit
 		// the full fleet (Pct100) rather than feeding 4 stragglers piecemeal into defending fleets.
-		if (now >= 450 && (now + pHouse->ArrayIndex * 17) % 90 == 0
+		if (now >= 450 && (now < pState->LastNavalSurgeFrame || now - pState->LastNavalSurgeFrame >= 90)
 			&& pState->ActiveTasks.size() < V2MaxActiveTasks)
 		{
+			pState->LastNavalSurgeFrame = now;
 			int activeNavalTasks = 0;
 
 			for (auto const& t : pState->ActiveTasks)
@@ -16740,9 +16754,10 @@ namespace NeuralAIv2
 		// Opportunistic exposed enemy Harvester sniping (100% fog-fair, deterministic):
 		// when home base is not under urgent threat, send idle attack aircraft or fast raiders
 		// to punish exposed enemy harvesters operating away from heavy escort or base defenses.
-		if (now >= 1200 && (now + pHouse->ArrayIndex * 19) % 90 == 0
+		if (now >= 1200 && (now < pState->LastHarvSnipeFrame || now - pState->LastHarvSnipeFrame >= 90)
 			&& !IsUrgentOwnThreatNodeV2(graph, 0u))
 		{
+			pState->LastHarvSnipeFrame = now;
 			const int coalTarget = NeuralAIv1Muscles::GetCoalitionTargetHouseForV2(pHouse);
 			UnitClass* pExposedHarv = nullptr;
 			int32_t bestHarvScore = INT32_MIN;
@@ -17126,8 +17141,9 @@ namespace NeuralAIv2
 		// Periodic bridge demolition sweep (100% fog-fair, deterministic):
 		// dispatches C4 commandos or bridge-destroying specialists to the bridge repair hut, or
 		// coordinates idle/routine-defend combat units and ready attack aircraft to drop the bridge deck.
-		if (now > 0 && (now + pHouse->ArrayIndex * 5) % 45 == 0)
+		if (now > 0 && (now < pState->LastBridgeDemoFrame || now - pState->LastBridgeDemoFrame >= 45))
 		{
+			pState->LastBridgeDemoFrame = now;
 			CellStruct deckCell = CellStruct::Empty;
 			BuildingClass* pHut = nullptr;
 			bool isLow = false;
@@ -17641,9 +17657,10 @@ namespace NeuralAIv2
 		// Active Subterranean transport backline tunnel raids (100% fog-fair, deterministic):
 		// loads eligible subterranean APCs with C4 commandos, Engineers, or anti-structure strike teams
 		// and tunnels them under enemy frontlines to unload beside undefended rear structures.
-		if (now >= 1800 && (now + pHouse->ArrayIndex * 23) % 90 == 0
+		if (now >= 1800 && (now < pState->LastSubRaidFrame || now - pState->LastSubRaidFrame >= 90)
 			&& !IsUrgentOwnThreatNodeV2(graph, 0u))
 		{
+			pState->LastSubRaidFrame = now;
 			struct SubTransEntry
 			{
 				UnitClass* Unit { nullptr };
@@ -18221,8 +18238,9 @@ namespace NeuralAIv2
 			const bool oxygenCrateMode = oreDepletedNoTrees || lowCashEmergency;
 			const int crateCadence = oxygenCrateMode ? 30 : 45;
 
-			if ((Unsorted::CurrentFrame + pHouse->ArrayIndex * 7) % crateCadence == 0)
+			if (now < pState->LastCrateSweepFrame || now - pState->LastCrateSweepFrame >= crateCadence)
 			{
+				pState->LastCrateSweepFrame = now;
 				std::vector<CellStruct> visibleCrates;
 				const bool fogMatch = IsFogOfWarMatchV2();
 

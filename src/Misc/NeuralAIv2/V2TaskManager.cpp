@@ -233,6 +233,15 @@ namespace NeuralAIv2
 			st.LastKnownHostileBldFrame = -1;
 			st.LastKnownHostileAnyFrame = -1;
 			st.HelplessSinceFrame = -1;
+			st.LastUrbanTopupFrame = -100000;
+			st.LastOrphanTransSweepFrame = -100000;
+			st.LastHelplessCheckFrame = -100000;
+			st.LastArmySurgeFrame = -100000;
+			st.LastNavalSurgeFrame = -100000;
+			st.LastHarvSnipeFrame = -100000;
+			st.LastBridgeDemoFrame = -100000;
+			st.LastSubRaidFrame = -100000;
+			st.LastCrateSweepFrame = -100000;
 			st.McvTransportWaitStartFrame = -1;
 			st.McvTransportWaitCooldownUntilFrame = -1;
 			st.McvFerrySaveStartFrame = -1;
