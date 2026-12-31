@@ -15675,11 +15675,14 @@ namespace NeuralAIv2
 					}
 				}
 
-				if (activeOffensiveTasks < 2)
+				if (activeOffensiveTasks < 6)
 				{
+					const int surgeHomeZone = (graph.NodeCount > 0u) ? graph.NodeMeta[0].GroundZone : -1;
 					int idleCombatUnits = 0;
+					int idleStrandedHomeUnits = 0;
 					bool hasIdleSelfWaterUnit = false;
 					std::vector<const TechnoTypeClass*> idleGroundCombatTypes;
+					std::vector<const TechnoTypeClass*> idleStrandedHomeTypes;
 
 					for (auto const pFoot : FootClass::Array)
 					{
@@ -15744,12 +15747,32 @@ namespace NeuralAIv2
 						++idleCombatUnits;
 
 						if (pFoot->WhatAmI() == AbstractType::Aircraft || IsOrConvertsToSelfWaterCrosserV2(pType))
+						{
 							hasIdleSelfWaterUnit = true;
-						else if (std::find(idleGroundCombatTypes.begin(), idleGroundCombatTypes.end(), pType) == idleGroundCombatTypes.end())
-							idleGroundCombatTypes.push_back(pType);
+						}
+						else
+						{
+							if (std::find(idleGroundCombatTypes.begin(), idleGroundCombatTypes.end(), pType) == idleGroundCombatTypes.end())
+								idleGroundCombatTypes.push_back(pType);
+
+							if (surgeHomeZone > 1
+								&& MapClass::Instance.GetMovementZoneType(pFoot->GetMapCoords(), MovementZone::Normal, pFoot->OnBridge) == surgeHomeZone)
+							{
+								++idleStrandedHomeUnits;
+
+								if (std::find(idleStrandedHomeTypes.begin(), idleStrandedHomeTypes.end(), pType) == idleStrandedHomeTypes.end())
+									idleStrandedHomeTypes.push_back(pType);
+							}
+						}
 					}
 
-					if (idleCombatUnits >= 24)
+					const bool normalSurgeReady = activeOffensiveTasks < 2 && idleCombatUnits >= 24;
+					const bool strandedSealiftSurge = activeOffensiveTasks >= 2
+						&& idleStrandedHomeUnits >= 16
+						&& !idleStrandedHomeTypes.empty()
+						&& homeAnchor != CellStruct::Empty;
+
+					if (normalSurgeReady || strandedSealiftSurge)
 					{
 						struct SurgeTargetCand
 						{
@@ -15771,22 +15794,45 @@ namespace NeuralAIv2
 								continue;
 
 							const bool groundReach = (graph.EdgeMatrix[0][ni] & (EdgeBit::SameGroundZone | EdgeBit::IntactBridge)) != 0u;
-							bool ferryReach = false;
 
-							if (!groundReach && !hasIdleSelfWaterUnit && homeAnchor != CellStruct::Empty)
+							if (strandedSealiftSurge)
 							{
-								for (auto const pIdleType : idleGroundCombatTypes)
+								if (groundReach || graph.NodeMeta[ni].GroundZone <= 1)
+									continue;
+
+								bool ownedFerryReach = false;
+
+								for (auto const pIdleType : idleStrandedHomeTypes)
 								{
-									if (NeuralAIv1Muscles::CanHouseCarryNow(pHouse, pIdleType, homeAnchor, nc))
+									if (NeuralAIv1Muscles::CanHouseCarryWithOwnedTransport(pHouse, pIdleType, homeAnchor, nc))
 									{
-										ferryReach = true;
+										ownedFerryReach = true;
 										break;
 									}
 								}
-							}
 
-							if (!groundReach && !ferryReach && !hasIdleSelfWaterUnit)
-								continue;
+								if (!ownedFerryReach)
+									continue;
+							}
+							else
+							{
+								bool ferryReach = false;
+
+								if (!groundReach && !hasIdleSelfWaterUnit && homeAnchor != CellStruct::Empty)
+								{
+									for (auto const pIdleType : idleGroundCombatTypes)
+									{
+										if (NeuralAIv1Muscles::CanHouseCarryNow(pHouse, pIdleType, homeAnchor, nc))
+										{
+											ferryReach = true;
+											break;
+										}
+									}
+								}
+
+								if (!groundReach && !ferryReach && !hasIdleSelfWaterUnit)
+									continue;
+							}
 
 							const int dist = (homeAnchor != CellStruct::Empty) ? ManhattanDist(homeAnchor, nc) : 0;
 							const int32_t baseBonus = ((graph.NodeMeta[ni].AnchorFlags & AnchorEnemyBase) != 0u) ? 5000 : 0;
@@ -15808,7 +15854,7 @@ namespace NeuralAIv2
 							return a.NodeId < b.NodeId;
 						});
 
-						const int maxWavesToLaunch = 2 - activeOffensiveTasks;
+						const int maxWavesToLaunch = normalSurgeReady ? (2 - activeOffensiveTasks) : 1;
 						int wavesLaunched = 0;
 						V2SpatialGraph& mutGraph = GetSpatialGraphMutable(pHouse);
 
