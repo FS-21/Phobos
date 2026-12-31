@@ -601,7 +601,9 @@ namespace NeuralAIv2
 					hasAG = true;
 			}
 
-			return hasAA && !hasAG;
+			const bool cannotTargetSurface = pType->LandTargeting == LandTargetingType::Land_Not_OK
+				&& pType->NavalTargeting == NavalTargetingType::Naval_None;
+			return hasAA && (!hasAG || cannotTargetSurface);
 		}
 
 		bool IsDogInfantryV2(const InfantryTypeClass* pInf) noexcept
@@ -1683,7 +1685,7 @@ namespace NeuralAIv2
 
 		// Best affordable legal wave transport in a queue (preferring SizeLimit >= reqSizeLimit, then cheapest).
 		int16_t PickWaveFerryCandidateV2(const std::vector<V2CandEntry>& legal, int reqSizeLimit,
-			int money, bool allowSurface) noexcept
+			int money, bool allowSurface, bool hasActiveIncome = false) noexcept
 		{
 			int16_t bestIdx = -1;
 			bool bestMeetsSize = false;
@@ -1691,8 +1693,14 @@ namespace NeuralAIv2
 
 			for (auto const& e : legal)
 			{
-				if (!e.Type || e.EngineTypeIdx < 0 || e.Cost > money)
+				if (!e.Type || e.EngineTypeIdx < 0)
 					continue;
+
+				if ((!hasActiveIncome && e.Cost > money)
+					|| (hasActiveIncome && money < std::min(e.Cost, 250)))
+				{
+					continue;
+				}
 
 				bool isWaveFerry = false;
 				bool isAirOrSub = false;
@@ -3002,6 +3010,7 @@ namespace NeuralAIv2
 		}
 
 		int ownedGroundStealthVehs = 0;
+		int ownedAntiShipNavalUnits = 0;
 
 		for (auto const pOwnU : UnitClass::Array)
 		{
@@ -3013,6 +3022,14 @@ namespace NeuralAIv2
 
 			if (IsGroundStealthCombatVehV2(pOwnU->Type))
 				++ownedGroundStealthVehs;
+
+			if (pOwnU->Type->Naval && !IsTransportUnitV2(pOwnU->Type) && !pOwnU->Type->DeploysInto
+				&& IsArmedNavalUnitV2(pOwnU->Type)
+				&& !IsAAOnlyTechnoTypeV2(pOwnU->Type)
+				&& pOwnU->Type->NavalTargeting != NavalTargetingType::Naval_None)
+			{
+				++ownedAntiShipNavalUnits;
+			}
 
 			if (!pOwnU->Type->Naval || IsTransportUnitV2(pOwnU->Type) || pOwnU->Type->DeploysInto
 				|| IsAmphibiousLandCapableNavalV2(pOwnU->Type))
@@ -3157,6 +3174,7 @@ namespace NeuralAIv2
 		int ownedAAOnlyInf = 0;
 		int ownedMobileAAInf = 0;
 		int ownedCombatInf = 0;
+		int ownedGroundOnlyCombatInf = 0;
 
 		for (auto const pInf : InfantryClass::Array)
 		{
@@ -3211,6 +3229,9 @@ namespace NeuralAIv2
 			{
 				ownedCombatInf++;
 
+				if (!CanInfantryCrossWaterSelfV2(pInf->Type))
+					ownedGroundOnlyCombatInf++;
+
 				if (CanUnitShootAirV2(pInf->Type))
 				{
 					ownedMobileAAInf++;
@@ -3231,6 +3252,7 @@ namespace NeuralAIv2
 		int ownedAAOnlyNavalUnits = 0;
 		int ownedMobileAAVehs = 0;
 		int ownedCombatVehs = 0;
+		int ownedGroundOnlyCombatVehs = 0;
 		int ownedBunkerableTanks = 0;
 		int mobileRefineryUnits = 0;
 		int waitingFerryMcvSize = 0;
@@ -3370,6 +3392,9 @@ namespace NeuralAIv2
 			else if (!isHarv && !isMcv && !IsBaseDeployerUnitV2(pUnit->Type))
 			{
 				ownedCombatVehs++;
+
+				if (!pUnit->Type->Naval && !CanVehicleCrossWaterSelfV2(pUnit->Type))
+					ownedGroundOnlyCombatVehs++;
 
 				if (pUnit->Type->Bunkerable && !pUnit->Type->Naval)
 				{
@@ -4116,6 +4141,17 @@ namespace NeuralAIv2
 			}
 		}
 
+		// Isolated home-island status: while no enemy is ground-reachable and we have not yet
+		// established a forward War Factory on an enemy island, cap home-island ground factories
+		// and ground-only troop mass proportionally to real ferry capacity so cash flows into
+		// transports, warships, and water-crossing flyers/amphibians instead of saturating the island.
+		const int totalFerriesOwnedNow = ownedWaterSurfaceTrans + ownedAirTransports + ownedCarryalls;
+		const bool islandWithoutForwardFactory = graphNodes > 1u
+			&& !anyGroundReachFront
+			&& !hasEnemyIslandWarFactory
+			&& (mapNeedsWaterTransport || hasActiveWaterCrossingNeed)
+			&& (graphNodes == 0u || graph.NodeStats[0].OwnUnderAttackUrgency == 0);
+
 		// Fog-fair Remnant-Cleanup Production mode: once every known hostile production/defense
 		// structure is gone (neutral captures like oil derricks do not block cleanup), focus
 		// production onto anti-sub/amphibious hunters, uncovered-basin Naval Yards, or AA.
@@ -4735,6 +4771,9 @@ namespace NeuralAIv2
 								ecoBarCap = std::min(ecoBarCap, std::max(2, pHouse->NumWarFactories + 1 + capBarBonus));
 
 							effCatCap = std::min(effCatCap, ecoBarCap);
+
+							if (islandWithoutForwardFactory && !enemyIslandNeedsBar)
+								effCatCap = std::min(effCatCap, 4);
 						}
 						else if (cat == 1)
 						{
@@ -4747,6 +4786,9 @@ namespace NeuralAIv2
 							const int ecoWfCap = std::max(2,
 								effectiveRefineries + ownedCashProduces + extraOutposts + bankWfBonus);
 							effCatCap = std::min(effCatCap, ecoWfCap);
+
+							if (islandWithoutForwardFactory && !enemyIslandNeedsWf)
+								effCatCap = std::min(effCatCap, 5);
 						}
 						else if (cat == 2)
 						{
@@ -5774,13 +5816,17 @@ namespace NeuralAIv2
 				&& ((money < 2000)
 					|| (effectiveRefineries >= 1 && ownedHarvesters < 2 && money < 2400));
 			const bool shipyardIdleNeedsCash = !needObjectiveEngineer
-				&& (pHouse->NumWarFactories == 0)
 				&& (pHouse->NumShipyards > 0)
-				&& (inProg[3] < 0)
 				&& anyShipyardUseful
 				&& (ownedCombatInf >= 10)
-				&& (ownedNavalCombatShips < 8)
-				&& (money < 1600);
+				&& (((pHouse->NumWarFactories == 0)
+						&& (inProg[3] < 0)
+						&& (ownedNavalCombatShips < 8)
+						&& (money < 1600))
+					|| (islandWithoutForwardFactory
+						&& !homeUnderUrgentAttack
+						&& (totalFerriesOwnedNow < 6 || ownedAntiShipNavalUnits < 6)
+						&& ((inProg[3] < 0 && money < 1600) || (inProg[3] >= 0 && money < 400))));
 
 			int16_t bestObjEngIdx = -1;
 
@@ -6092,10 +6138,18 @@ namespace NeuralAIv2
 								continue;
 						}
 
-						if (throttleStrandedGroundSpam && ownedCombatInf >= 18
-							&& !pInf->Engineer && !CanInfantryCrossWaterSelfV2(pInf))
+						if (!pInf->Engineer && !CanInfantryCrossWaterSelfV2(pInf))
 						{
-							continue;
+							if (throttleStrandedGroundSpam && ownedGroundOnlyCombatInf >= 18)
+								continue;
+
+							if (islandWithoutForwardFactory)
+							{
+								const int maxIslandStrandedInf = std::clamp(16 + totalFerriesOwnedNow * 5, 16, 48);
+
+								if (ownedGroundOnlyCombatInf >= maxIslandStrandedInf)
+									continue;
+							}
 						}
 					}
 
@@ -6349,7 +6403,7 @@ namespace NeuralAIv2
 						&& ((pHouse->NumWarFactories == 0 && ownedCombatInf < 16 && money >= 1200)
 							|| (ownedCombatInf < 8 && money >= 1600));
 					const bool storageOrBankBurnInfNoWait = hasCashOrIncome && !outPool.InBlackout && !savingForSoleMcv
-						&& !earlyRefExpandReserve && !throttleStrandedGroundSpam
+						&& !earlyRefExpandReserve && !throttleStrandedGroundSpam && !islandWithoutForwardFactory
 						&& minInfCost <= money
 						&& (storageBurnPressure || (money >= 8000 && pHouse->NumWarFactories >= 2));
 					const bool floatingCashNoWait = airEmergencyInfNoWait || earlyInfNoWait || storageOrBankBurnInfNoWait;
@@ -6759,11 +6813,30 @@ namespace NeuralAIv2
 							continue;
 						}
 
-						if (!isNaval && throttleStrandedGroundSpam && ownedCombatVehs >= 14
-							&& !IsUnitCarryallV2(pUnit) && pUnit->DeploysInto == nullptr
+						if (!isNaval && !isHarvUnit && !IsTransportUnitV2(pUnit) && !IsUnitCarryallV2(pUnit)
+							&& !IsBaseDeployerUnitV2(pUnit) && pUnit->DeploysInto == nullptr
 							&& !CanVehicleCrossWaterSelfV2(pUnit))
 						{
-							continue;
+							if (throttleStrandedGroundSpam && ownedGroundOnlyCombatVehs >= 14)
+								continue;
+
+							if (islandWithoutForwardFactory)
+							{
+								const int maxIslandStrandedVeh = std::clamp(12 + totalFerriesOwnedNow * 4, 12, 40);
+
+								if (ownedGroundOnlyCombatVehs >= maxIslandStrandedVeh)
+									continue;
+
+								if (pHouse->NumShipyards > 0 && anyShipyardUseful
+									&& ownedGroundOnlyCombatVehs >= 10
+									&& !needSoleMcv && !savingForSoleMcv && !harvStarveUnlockQ2
+									&& (totalFerriesOwnedNow < 4
+										|| (seaBlockadedOrContested && ownedAntiShipNavalUnits < 4))
+									&& ((inProg[3] < 0 && money < 1400) || (inProg[3] >= 0 && money < 400)))
+								{
+									continue;
+								}
+							}
 						}
 					}
 
@@ -6822,6 +6895,7 @@ namespace NeuralAIv2
 			}
 
 			bool hasArmedNavalCombatInQ3 = false;
+			bool hasAntiShipEscortInQ3 = false;
 
 			for (auto const& e : shipLegal)
 			{
@@ -6831,13 +6905,19 @@ namespace NeuralAIv2
 					&& IsArmedNavalUnitV2(pShipType))
 				{
 					hasArmedNavalCombatInQ3 = true;
-					break;
+
+					if (!IsAAOnlyTechnoTypeV2(pShipType)
+						&& pShipType->NavalTargeting != NavalTargetingType::Naval_None)
+					{
+						hasAntiShipEscortInQ3 = true;
+					}
 				}
 			}
 
 			const bool deferSurfaceFerryForEscorts = seaBlockadedOrContested
-				&& ownedNavalCombatShips < 4
-				&& hasArmedNavalCombatInQ3;
+				&& ownedWaterSurfaceTrans >= 2
+				&& ownedAntiShipNavalUnits < 4
+				&& hasAntiShipEscortInQ3;
 			const bool highSeaDangerPreferAir = crossingSurfaceDanger >= 600
 				&& crossingAirDanger * 2 < crossingSurfaceDanger
 				&& ferryCtx.HasBuildableAirOrSubForReq;
@@ -6848,7 +6928,7 @@ namespace NeuralAIv2
 			const int16_t q3WaveFerryIdx = (needWaveFerryForce && !savingForMcvFerry && q3McvFerryPreview < 0
 					&& !deferSurfaceFerryForEscorts && !highSeaDangerPreferAir
 					&& pHouse->NumShipyards > 0 && !lockQ3SoleMcv && !lockBusyQ3 && inProg[3] < 0)
-				? PickWaveFerryCandidateV2(shipLegal, reqSizeLimit, money, true)
+				? PickWaveFerryCandidateV2(shipLegal, reqSizeLimit, money, true, hasActiveIncome)
 				: static_cast<int16_t>(-1);
 
 			if (pHouse->NumWarFactories > 0)
@@ -6863,7 +6943,7 @@ namespace NeuralAIv2
 						&& needWaveFerryForce && !earlyRefExpandReserve && !lockBusyQ2 && !needSoleMcv
 						&& !savingForSoleMcv && !savingForMcvFerry && !harvStarveUnlockQ2 && inProg[2] < 0)
 					? PickWaveFerryCandidateV2(vehLegal, reqSizeLimit, money,
-						!deferSurfaceFerryForEscorts && !highSeaDangerPreferAir)
+						!deferSurfaceFerryForEscorts && !highSeaDangerPreferAir, hasActiveIncome)
 					: static_cast<int16_t>(-1);
 				// Scale Construction Yards under silo-overflow pressure, large bank surpluses,
 				// distant uncolonized ore expansion (especially once home ore thins or on derrick maps),
@@ -7499,6 +7579,7 @@ namespace NeuralAIv2
 					}
 
 					if (severeAirDeficit && !(remnantNeedAntiSub && homeQuietForRemnant)
+						&& !(seaBlockadedOrContested && ownedAntiShipNavalUnits < 4 && ownedNavalAABoats >= 2)
 						&& ownedNavalAABoats < desiredNavalAABoats
 						&& !shipLegal.empty())
 					{
@@ -7722,7 +7803,7 @@ namespace NeuralAIv2
 
 				const int16_t q4WaveFerryIdx = (!waveFerryForced && needWaveFerryForce
 						&& !savingForMcvFerry && !legal.empty())
-					? PickWaveFerryCandidateV2(legal, reqSizeLimit, money, false)
+					? PickWaveFerryCandidateV2(legal, reqSizeLimit, money, false, hasActiveIncome)
 					: static_cast<int16_t>(-1);
 
 				if (q4WaveFerryIdx >= 0)
