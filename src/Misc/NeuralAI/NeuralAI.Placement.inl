@@ -7193,7 +7193,7 @@ namespace NeuralAIv1Muscles
 		::UpdateBridgePlanner(pHouse);
 		::UpdateAirWings(pHouse);
 		::UpdateTacitCoalition(pHouse);
-		::UpdateCounterComposition(pHouse);
+		::UpdateCounterComposition(pHouse, true);
 	}
 
 	void RunSurvivalMicroAndWatchdogs(HouseClass* pHouse) noexcept

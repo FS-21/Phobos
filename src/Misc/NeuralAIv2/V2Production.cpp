@@ -342,7 +342,7 @@ namespace NeuralAIv2
 			{
 				auto const* const pWep = pBld->GetWeapon(i, false).WeaponType;
 
-				if (!pWep || pWep->Damage <= 0)
+				if (GetEffectiveWeaponDamageV2(pWep) <= 0)
 					continue;
 
 				if (pWep->Projectile && pWep->Projectile->AA)
@@ -364,7 +364,7 @@ namespace NeuralAIv2
 			{
 				auto const* const pWep = pBld->GetWeapon(i, false).WeaponType;
 
-				if (pWep && pWep->Damage > 0 && pWep->Projectile && pWep->Projectile->AA)
+				if (GetEffectiveWeaponDamageV2(pWep) > 0 && pWep->Projectile && pWep->Projectile->AA)
 					return true;
 			}
 
@@ -591,7 +591,7 @@ namespace NeuralAIv2
 			{
 				auto const* const pWep = pType->GetWeapon(i, false).WeaponType;
 
-				if (!pWep || pWep->Damage <= 0)
+				if (GetEffectiveWeaponDamageV2(pWep) <= 0)
 					continue;
 
 				if (pWep->Projectile && pWep->Projectile->AA)
@@ -644,7 +644,7 @@ namespace NeuralAIv2
 
 		bool IsRealOffensiveWeaponV2(const WeaponTypeClass* pWep) noexcept
 		{
-			return pWep && pWep->Damage > 0 && !pWep->NeverUse && !pWep->Camera;
+			return pWep && GetEffectiveWeaponDamageV2(pWep) > 0 && !pWep->NeverUse && !pWep->Camera;
 		}
 
 		bool IsHealerInfantryV2(const InfantryTypeClass* pInf) noexcept
@@ -680,6 +680,36 @@ namespace NeuralAIv2
 			return pExt && pExt->Carryall;
 		}
 
+		// Generic INI-driven detector for armed ground IFV/AA combat vehicles with passenger seats
+		// (e.g. HTK Flak Track: ground non-amphibious/non-flyer/non-subterranean/non-Carryall vehicle
+		// carrying real offensive weapons with effective damage > 1). Treated as frontline combat units
+		// instead of unarmed land APCs while still allowed to serve as optional land taxis when empty.
+		bool IsArmedGroundCombatTransportV2(const UnitTypeClass* pUnit) noexcept
+		{
+			if (!pUnit || pUnit->Naval || pUnit->OpenTopped || pUnit->Passengers < 3
+				|| pUnit->Harvester || pUnit->ResourceGatherer || pUnit->Weeder
+				|| pUnit->Enslaves != nullptr || pUnit->DeploysInto != nullptr
+				|| IsUnitCarryallV2(pUnit)
+				|| NeuralAIv1Muscles::HasNoManualTransportTags(pUnit)
+				|| NeuralAIv1Muscles::IsWaterOrAirPassengerTransportTypeForV2(pUnit))
+			{
+				return false;
+			}
+
+			for (int i = 0; i < 2; ++i)
+			{
+				const WeaponTypeClass* const pW = pUnit->GetWeapon(i, false).WeaponType;
+
+				if (pW && !pW->NeverUse && !pW->Camera && !pW->Suicide
+					&& GetEffectiveWeaponDamageV2(pW) > 1)
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
+
 		bool IsTransportUnitV2(const UnitTypeClass* pUnit) noexcept
 		{
 			if (!pUnit || pUnit->Harvester || pUnit->ResourceGatherer || pUnit->Weeder
@@ -690,7 +720,8 @@ namespace NeuralAIv2
 			}
 
 			if (pUnit->Passengers >= 3 && !pUnit->OpenTopped
-				&& !NeuralAIv1Muscles::HasNoManualTransportTags(pUnit))
+				&& !NeuralAIv1Muscles::HasNoManualTransportTags(pUnit)
+				&& !IsArmedGroundCombatTransportV2(pUnit))
 			{
 				return true;
 			}
@@ -830,13 +861,51 @@ namespace NeuralAIv2
 				if (!hitsGround)
 					continue;
 
-				if (pW->Spawner || pW->Range >= 10 * Unsorted::LeptonsPerCell)
+				if (pW->Spawner || pW->Range >= 10 * Unsorted::LeptonsPerCell
+					|| (pUnit->Category == Category::LRFS && pW->Range >= 8 * Unsorted::LeptonsPerCell))
 				{
 					if (pW->Spawner || IsRealOffensiveWeaponV2(pW)
 						|| (pW->Warhead && pW->Warhead->IsLocomotor))
 					{
 						return true;
 					}
+				}
+			}
+
+			return false;
+		}
+
+		// Generic INI-driven non-naval hover/amphibious combat vehicle detector (e.g. TSHVR, SHATTERER):
+		// self-water-crossing assault vehicles that can raid/flank directly across water on mixed/island maps.
+		bool IsHoverOrAmphibCombatVehV2(const UnitTypeClass* pUnit) noexcept
+		{
+			if (!pUnit || pUnit->Naval || pUnit->Harvester || pUnit->ResourceGatherer || pUnit->Weeder
+				|| pUnit->Enslaves != nullptr || IsBaseDeployerUnitV2(pUnit)
+				|| (pUnit->DeploysInto && pUnit->DeploysInto->ConstructionYard)
+				|| IsTransportUnitV2(pUnit) || IsUnitCarryallV2(pUnit)
+				|| pUnit->ConsideredAircraft || pUnit->BalloonHover || pUnit->JumpJet
+				|| pUnit->MovementZone == MovementZone::Fly)
+			{
+				return false;
+			}
+
+			const bool waterCapableHoverOrAmphib = pUnit->SpeedType == SpeedType::Hover
+				|| pUnit->SpeedType == SpeedType::Amphibious
+				|| pUnit->MovementZone == MovementZone::Amphibious
+				|| pUnit->MovementZone == MovementZone::AmphibiousCrusher
+				|| pUnit->MovementZone == MovementZone::AmphibiousDestroyer;
+
+			if (!waterCapableHoverOrAmphib)
+				return false;
+
+			for (int i = 0; i < 2; ++i)
+			{
+				const WeaponTypeClass* const pW = pUnit->GetWeapon(i, false).WeaponType;
+
+				if (pW && !pW->NeverUse && !pW->Camera && !pW->Suicide
+					&& (pW->Spawner || GetEffectiveWeaponDamageV2(pW) > 1))
+				{
+					return true;
 				}
 			}
 
@@ -1059,7 +1128,7 @@ namespace NeuralAIv2
 					continue;
 				}
 
-				if (pW->Damage <= 0)
+				if (GetEffectiveWeaponDamageV2(pW) <= 0)
 					continue;
 
 				if (pW->Projectile && !pW->Projectile->AG && pW->Projectile->AA)
@@ -1090,7 +1159,7 @@ namespace NeuralAIv2
 			auto const slotArmed = [pType](int slot) noexcept -> bool
 			{
 				const WeaponTypeClass* const pW = pType->GetWeapon(slot, false).WeaponType;
-				return pW && (pW->Damage > 0 || pW->Spawner);
+				return pW && (GetEffectiveWeaponDamageV2(pW) > 0 || pW->Spawner);
 			};
 
 			switch (nt)
@@ -1144,7 +1213,7 @@ namespace NeuralAIv2
 
 				const WeaponTypeClass* const pW = pUnit->GetWeapon(slot, false).WeaponType;
 
-				if (!pW || pW->Spawner || pW->Damage <= 1)
+				if (!pW || pW->Spawner || GetEffectiveWeaponDamageV2(pW) <= 1)
 					continue;
 
 				if (pW->Projectile && pW->Projectile->AA && !pW->Projectile->AG)
@@ -1179,7 +1248,7 @@ namespace NeuralAIv2
 
 				const WeaponTypeClass* const pW = pUnit->GetWeapon(slot, false).WeaponType;
 
-				if (!pW || pW->Damage <= 1)
+				if (!pW || GetEffectiveWeaponDamageV2(pW) <= 1)
 					continue;
 
 				if (pW->Projectile && pW->Projectile->AA && !pW->Projectile->AG)
@@ -1201,7 +1270,7 @@ namespace NeuralAIv2
 			{
 				const WeaponTypeClass* const pW = pAir->GetWeapon(slot, false).WeaponType;
 
-				if (!pW || (pW->Damage <= 0 && !pW->Spawner))
+				if (!pW || (GetEffectiveWeaponDamageV2(pW) <= 0 && !pW->Spawner))
 					continue;
 
 				if (pW->Projectile && pW->Projectile->AA && !pW->Projectile->AG)
@@ -1245,7 +1314,7 @@ namespace NeuralAIv2
 			{
 				const WeaponTypeClass* const pW = pUnit->GetWeapon(slot, false).WeaponType;
 
-				if (pW && pW->Damage > 0 && pW->Projectile && pW->Projectile->AA)
+				if (GetEffectiveWeaponDamageV2(pW) > 0 && pW->Projectile && pW->Projectile->AA)
 					return true;
 			}
 
@@ -3010,6 +3079,7 @@ namespace NeuralAIv2
 		}
 
 		int ownedGroundStealthVehs = 0;
+		int ownedHoverAmphibCombatVehs = 0;
 		int ownedAntiShipNavalUnits = 0;
 
 		for (auto const pOwnU : UnitClass::Array)
@@ -3022,6 +3092,9 @@ namespace NeuralAIv2
 
 			if (IsGroundStealthCombatVehV2(pOwnU->Type))
 				++ownedGroundStealthVehs;
+
+			if (IsHoverOrAmphibCombatVehV2(pOwnU->Type))
+				++ownedHoverAmphibCombatVehs;
 
 			if (pOwnU->Type->Naval && !IsTransportUnitV2(pOwnU->Type) && !pOwnU->Type->DeploysInto
 				&& IsArmedNavalUnitV2(pOwnU->Type)
@@ -7405,6 +7478,52 @@ namespace NeuralAIv2
 						}
 					}
 
+					// Amphibious/Hover Raider Pack Floor (water/river/island maps): once a frontline vehicle
+					// core exists (>= 6 combat vehicles) on any map with usable water/islands/enemy navy,
+					// maintain 3..10 hover/amphibious combat vehicles (e.g. TSHVR, SHATTERER, <= 25% of fleet)
+					// so factions actively exploit direct over-water flanking & long-range standoff harassment
+					// even before bridges are destroyed.
+					bool hoverPackFocused = false;
+					const bool waterHoverMap = mapNeedsWaterTransport || anyShipyardUseful || knownHostileNavalUnits > 0;
+					const int desiredHoverPack = (waterHoverMap && ownedCombatVehs >= 6
+							&& !activeCombatNeedArty && !stealthPackFocused)
+						? std::clamp(3 + ownedCombatVehs / 8, 3, std::max(3, std::min(10, ownedCombatVehs / 4)))
+						: 0;
+					const bool activeNeedHoverPack = desiredHoverPack > 0
+						&& !needSoleMcv && !savingForSoleMcv && !harvStarveUnlockQ2
+						&& !(remnantNeedAntiSub && homeQuietForRemnant)
+						&& !(remnantNeedAntiAir && homeQuietForRemnant)
+						&& !activeCombatNeedAAVeh
+						&& !homeUnderHeavyThreat
+						&& ownedHoverAmphibCombatVehs < desiredHoverPack;
+
+					if (activeNeedHoverPack && !vehLegal.empty())
+					{
+						bool hasBuildHoverVeh = false;
+
+						for (auto const& e : vehLegal)
+						{
+							if (e.Type && e.Type->WhatAmI() == AbstractType::UnitType
+								&& IsHoverOrAmphibCombatVehV2(static_cast<const UnitTypeClass*>(e.Type))
+								&& e.Cost <= std::max(money, 1800))
+							{
+								hasBuildHoverVeh = true;
+								break;
+							}
+						}
+
+						if (hasBuildHoverVeh)
+						{
+							hoverPackFocused = true;
+							std::erase_if(vehLegal, [](const V2CandEntry& e)
+							{
+								return !e.IsInProgress
+									&& (!e.Type || e.Type->WhatAmI() != AbstractType::UnitType
+										|| !IsHoverOrAmphibCombatVehV2(static_cast<const UnitTypeClass*>(e.Type)));
+							});
+						}
+					}
+
 					// Q2 Fog-Fair Counter-Unit Cohort & Multi-Counter Rotation: uses NeuralAI.Counters.inl's
 					// Warhead.Versus + Phobos Shield + UnderAttack evaluation to keep ALL valid counters for
 					// the spotted enemy army while pruning clearly counter-ineffective vehicles, and rotates
@@ -7416,6 +7535,7 @@ namespace NeuralAIv2
 						&& !activeCombatNeedAAVeh
 						&& !activeCombatNeedArty
 						&& !stealthPackFocused
+						&& !hoverPackFocused
 						&& vehLegal.size() > 1u)
 					{
 						auto isMonotonyCombatVeh = [](const UnitTypeClass* pUT) noexcept -> bool

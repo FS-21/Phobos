@@ -21,6 +21,7 @@
 #include <Unsorted.h>
 #include <WarheadTypeClass.h>
 #include <WeaponTypeClass.h>
+#include <Ext/WeaponType/Body.h>
 #include <Utilities/GeneralUtils.h>
 
 #include <algorithm>
@@ -83,12 +84,14 @@ namespace NeuralAIv2
 
 		inline int32_t ComputeWeaponRate(const WeaponTypeClass* pWeapon) noexcept
 		{
-			if (!pWeapon || pWeapon->Damage <= 0)
+			const int32_t effDmg = GetEffectiveWeaponDamageV2(pWeapon);
+
+			if (effDmg <= 0)
 				return 0;
 
 			const int32_t burst = pWeapon->Burst > 1 ? pWeapon->Burst : 1;
 			const int32_t rof = pWeapon->ROF > 1 ? pWeapon->ROF : 1;
-			return pWeapon->Damage * burst * 60 / rof;
+			return effDmg * burst * 60 / rof;
 		}
 
 		inline int32_t ComputeEffectiveWeaponRate(const TechnoTypeClass* pType, const WeaponTypeClass* pWeapon) noexcept
@@ -121,16 +124,16 @@ namespace NeuralAIv2
 
 				if (mDmg <= 0)
 				{
-					if (auto const* pSW = pSpawn->GetWeapon(0, false).WeaponType; pSW && pSW->Damage > 0)
-						mDmg = pSW->Damage;
+					if (auto const* pSW = pSpawn->GetWeapon(0, false).WeaponType; GetEffectiveWeaponDamageV2(pSW) > 0)
+						mDmg = GetEffectiveWeaponDamageV2(pSW);
 					else
-						mDmg = std::max(pWeapon->Damage, 150);
+						mDmg = std::max(GetEffectiveWeaponDamageV2(pWeapon), 150);
 				}
 
 				const int32_t effRof = std::max<int32_t>(30, std::max(pWeapon->ROF, pType->SpawnRegenRate / nSpawns));
 				spawnRate = static_cast<int32_t>(static_cast<int64_t>(mDmg) * nSpawns * 60 / effRof);
 			}
-			else if (auto const* pSW = pSpawn->GetWeapon(0, false).WeaponType; pSW && pSW->Damage > 0)
+			else if (auto const* pSW = pSpawn->GetWeapon(0, false).WeaponType; GetEffectiveWeaponDamageV2(pSW) > 0)
 			{
 				// Scale aircraft spawner fire rate conservatively (/2) for sortie flight turnaround
 				spawnRate = (ComputeWeaponRate(pSW) * nSpawns) / 2;
@@ -187,7 +190,12 @@ namespace NeuralAIv2
 			if (pW->Range <= 2 * Unsorted::LeptonsPerCell)
 				return false;
 
-			if (pW->Damage <= 5 || (pUnitType->OpenTopped && pUnitType->Passengers > 0))
+			const int32_t effDmg = GetEffectiveWeaponDamageV2(pW);
+
+			if (effDmg <= 0 && !(pUnitType->OpenTopped && pUnitType->Passengers > 0))
+				return false;
+
+			if (effDmg <= 5 || (pUnitType->OpenTopped && pUnitType->Passengers > 0))
 				return true;
 
 			// Heavy armor index is Armor::Heavy; 0.50 in IEEE-754 double is 0x3FE0000000000000.
@@ -217,7 +225,7 @@ namespace NeuralAIv2
 				{
 					const auto* pDW0 = pUnit->GetWeapon(0, false).WeaponType;
 					const auto* pDW1 = pUnit->GetWeapon(1, false).WeaponType;
-					const bool hasWeapon = (pDW0 && pDW0->Damage > 0) || (pDW1 && pDW1->Damage > 0);
+					const bool hasWeapon = GetEffectiveWeaponDamageV2(pDW0) > 0 || GetEffectiveWeaponDamageV2(pDW1) > 0;
 
 					if (pUnit->DeploysInto->ConstructionYard || !hasWeapon)
 						return V2RoleId::HarvesterMCV;
@@ -228,7 +236,7 @@ namespace NeuralAIv2
 				{
 					const auto* pW0 = pUnit->GetWeapon(0, false).WeaponType;
 					const auto* pW1 = pUnit->GetWeapon(1, false).WeaponType;
-					const bool hasCombatWeapon = (pW0 && pW0->Damage > 1) || (pW1 && pW1->Damage > 1);
+					const bool hasCombatWeapon = GetEffectiveWeaponDamageV2(pW0) > 1 || GetEffectiveWeaponDamageV2(pW1) > 1;
 
 					if (!hasCombatWeapon)
 						return V2RoleId::TransportCarryall;
@@ -243,10 +251,12 @@ namespace NeuralAIv2
 					{
 						auto isHeavyGunshipWeapon = [](const WeaponTypeClass* pW) noexcept -> bool
 						{
-							if (!pW || pW->Damage <= 1)
+							const int32_t effDmg = GetEffectiveWeaponDamageV2(pW);
+
+							if (effDmg <= 1)
 								return false;
 
-							if (pW->Damage >= 50 || pW->Range >= 7 * Unsorted::LeptonsPerCell)
+							if (effDmg >= 50 || pW->Range >= 7 * Unsorted::LeptonsPerCell)
 								return true;
 
 							if (pW->Warhead)
@@ -280,7 +290,7 @@ namespace NeuralAIv2
 				{
 					const auto* pW0 = pAir->GetWeapon(0, false).WeaponType;
 					const auto* pW1 = pAir->GetWeapon(1, false).WeaponType;
-					const bool hasCombatWeapon = (pW0 && pW0->Damage > 0) || (pW1 && pW1->Damage > 0);
+					const bool hasCombatWeapon = GetEffectiveWeaponDamageV2(pW0) > 0 || GetEffectiveWeaponDamageV2(pW1) > 0;
 
 					if (!hasCombatWeapon)
 						return V2RoleId::TransportCarryall;
@@ -298,7 +308,7 @@ namespace NeuralAIv2
 				{
 					const auto* pW = pType->GetWeapon(i, false).WeaponType;
 
-					if (!pW || pW->Damage <= 0)
+					if (GetEffectiveWeaponDamageV2(pW) <= 0)
 						continue;
 
 					const int32_t r = ComputeWeaponRate(pW);
@@ -323,7 +333,7 @@ namespace NeuralAIv2
 				const auto* pW1 = pType->GetWeapon(1, false).WeaponType;
 				auto surfaceWeaponRange = [](const WeaponTypeClass* pW) noexcept -> int32_t
 				{
-					if (!pW || pW->Damage <= 0)
+					if (GetEffectiveWeaponDamageV2(pW) <= 0)
 						return 0;
 
 					// Exclude AA-only weapons (AA=yes, AG=no) such as FlakWeapon / Medusa from NavalSiege range
@@ -542,6 +552,44 @@ namespace NeuralAIv2
 
 		for (auto& sum : HouseForceSummaries)
 			sum = V2OwnForceSummary {};
+	}
+
+	int32_t GetEffectiveWeaponDamageV2(const WeaponTypeClass* pWeapon) noexcept
+	{
+		if (!pWeapon)
+			return 0;
+
+		if (pWeapon->Damage < 0)
+			return pWeapon->Damage;
+
+		int32_t eff = pWeapon->Damage;
+
+		if (pWeapon->AmbientDamage > 0)
+		{
+			bool isClassicSonic = false;
+
+			if (auto const pExt = WeaponTypeExt::TryFetch(pWeapon))
+				isClassicSonic = pExt->IsClassicSonic.Get();
+
+			if (pWeapon->IsRailgun)
+			{
+				// Railguns (e.g. MechRailgun, LtRail) configure literal shot damage in AmbientDamage with Damage=0.
+				eff = std::max(eff, static_cast<int32_t>(pWeapon->AmbientDamage));
+			}
+			else if (pWeapon->IsSonic || isClassicSonic)
+			{
+				// Classic/YR sonic waves apply AmbientDamage across multiple pulse ticks along the beam.
+				eff = std::max(eff, std::clamp(static_cast<int32_t>(pWeapon->AmbientDamage) * 20, 40, 160));
+			}
+			else if (pWeapon->Damage == 0)
+			{
+				// Particle-stream weapons (e.g. FireballLauncher2) deal AmbientDamage across multiple particles.
+				const int32_t mult = pWeapon->AttachedParticleSystem != nullptr ? 3 : 1;
+				eff = std::max(eff, static_cast<int32_t>(pWeapon->AmbientDamage) * mult);
+			}
+		}
+
+		return eff;
 	}
 
 	V2RoleId GetCachedRoleId(const TechnoTypeClass* pType) noexcept

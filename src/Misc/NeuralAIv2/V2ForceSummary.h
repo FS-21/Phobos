@@ -8,6 +8,7 @@
 class HouseClass;
 class TechnoClass;
 class TechnoTypeClass;
+class WeaponTypeClass;
 
 namespace NeuralAIv2
 {
@@ -42,6 +43,7 @@ namespace NeuralAIv2
 	};
 
 	void ResetForceSummaryForMatch() noexcept;
+	int32_t GetEffectiveWeaponDamageV2(const WeaponTypeClass* pWeapon) noexcept;
 	V2RoleId GetCachedRoleId(const TechnoTypeClass* pType) noexcept;
 	int32_t GetCombatValueV2(const TechnoTypeClass* pType, bool requireAntiAir) noexcept;
 	V2CommitState ClassifyV2CommitState(const HouseClass* pHouse, const TechnoClass* pTechno) noexcept;

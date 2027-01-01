@@ -242,7 +242,7 @@ namespace NeuralAIv2
 			{
 				const WeaponTypeClass* const pW = pType->GetWeapon(slot, false).WeaponType;
 				return pW != nullptr && !pW->NeverUse && !pW->Camera
-					&& (pW->Damage > 0 || pW->Spawner);
+					&& (GetEffectiveWeaponDamageV2(pW) > 0 || pW->Spawner);
 			};
 
 			switch (pType->NavalTargeting)
@@ -402,7 +402,7 @@ namespace NeuralAIv2
 
 			const auto* pW0 = pType->GetWeapon(0, false).WeaponType;
 			const auto* pW1 = pType->GetWeapon(1, false).WeaponType;
-			const bool hasWeapon = (pW0 && pW0->Damage > 0) || (pW1 && pW1->Damage > 0);
+			const bool hasWeapon = GetEffectiveWeaponDamageV2(pW0) > 0 || GetEffectiveWeaponDamageV2(pW1) > 0;
 			return !hasWeapon;
 		}
 
@@ -442,7 +442,7 @@ namespace NeuralAIv2
 			{
 				const WeaponTypeClass* const pW = pType->GetWeapon(slot, false).WeaponType;
 
-				if (pW && pW->Damage > 0 && pW->Projectile && pW->Projectile->AA)
+				if (GetEffectiveWeaponDamageV2(pW) > 0 && pW->Projectile && pW->Projectile->AA)
 					return true;
 			}
 
@@ -1012,7 +1012,7 @@ namespace NeuralAIv2
 
 			const auto* const pW0 = pBldType->GetWeapon(0, false).WeaponType;
 			const auto* const pW1 = pBldType->GetWeapon(1, false).WeaponType;
-			const bool hasDamageWeapon = (pW0 && pW0->Damage > 0) || (pW1 && pW1->Damage > 0);
+			const bool hasDamageWeapon = GetEffectiveWeaponDamageV2(pW0) > 0 || GetEffectiveWeaponDamageV2(pW1) > 0;
 			return !hasDamageWeapon;
 		}
 
@@ -2055,7 +2055,7 @@ namespace NeuralAIv2
 
 				const WeaponTypeClass* const pW = pUT->GetWeapon(slot, false).WeaponType;
 
-				if (!pW || pW->Damage <= 1)
+				if (!pW || GetEffectiveWeaponDamageV2(pW) <= 1)
 					continue;
 
 				if (pW->Projectile && pW->Projectile->AA && !pW->Projectile->AG)
@@ -2066,6 +2066,43 @@ namespace NeuralAIv2
 			}
 
 			return false;
+		}
+
+		// Returns true when a passenger-capable unit should be withheld from general combat sweeps:
+		// unarmed APCs, water/air/sub transports, Carryalls, and currently loaded armed IFVs stay
+		// withheld, while EMPTY armed ground combat IFVs (e.g. HTK Flak Track) fight normally.
+		inline bool IsNonCombatTransportForSweepV2(const FootClass* pFoot, const TechnoTypeClass* pType) noexcept
+		{
+			if (!pFoot || !pType)
+				return true;
+
+			if (GetCachedRoleId(pType) == V2RoleId::TransportCarryall)
+				return true;
+
+			if (pType->Passengers <= 0 || pType->OpenTopped || pType->Gunner
+				|| NeuralAIv1Muscles::HasNoManualTransportTags(pType))
+			{
+				return false;
+			}
+
+			if (pFoot->Passengers.NumPassengers > 0)
+				return true;
+
+			if (pType->Naval || NeuralAIv1Muscles::IsWaterOrAirPassengerTransportTypeForV2(pType))
+				return true;
+
+			for (int slot = 0; slot < 2; ++slot)
+			{
+				const WeaponTypeClass* const pW = pType->GetWeapon(slot, false).WeaponType;
+
+				if (pW && !pW->NeverUse && !pW->Camera && !pW->Suicide
+					&& GetEffectiveWeaponDamageV2(pW) > 1)
+				{
+					return false;
+				}
+			}
+
+			return true;
 		}
 
 		inline bool IsClosedAssaultTransportTypeV2(const TechnoTypeClass* pType) noexcept
@@ -3992,7 +4029,7 @@ namespace NeuralAIv2
 
 		bool WeaponCanDamageBuildingV2(const WeaponTypeClass* pW, const BuildingTypeClass* pBldType) noexcept
 		{
-			if (!pW || !pBldType || pW->Damage <= 0 || !pW->Warhead
+			if (!pW || !pBldType || GetEffectiveWeaponDamageV2(pW) <= 0 || !pW->Warhead
 				|| pW->Suicide || pW->NeverUse || pW->Camera || pW->DrainWeapon)
 			{
 				return false;
@@ -4120,7 +4157,7 @@ namespace NeuralAIv2
 
 		bool WeaponCanDamageGroundTechnoV2(const WeaponTypeClass* pW, const TechnoTypeClass* pTargetType) noexcept
 		{
-			if (!pW || !pTargetType || pW->Damage <= 0 || !pW->Warhead
+			if (!pW || !pTargetType || GetEffectiveWeaponDamageV2(pW) <= 0 || !pW->Warhead
 				|| pW->Suicide || pW->NeverUse || pW->Camera || pW->DrainWeapon)
 			{
 				return false;
@@ -4223,7 +4260,7 @@ namespace NeuralAIv2
 				auto const pWS = pTech->GetWeapon(slot);
 				const WeaponTypeClass* const pW = pWS ? pWS->WeaponType : nullptr;
 
-				if (pW && pW->Damage > 0 && !pW->NeverUse && !pW->Camera
+				if (GetEffectiveWeaponDamageV2(pW) > 0 && !pW->NeverUse && !pW->Camera
 					&& pW->Projectile && pW->Projectile->AA)
 				{
 					return true;
@@ -4360,7 +4397,7 @@ namespace NeuralAIv2
 					auto const pWS = pFoot->GetWeapon(slot);
 					const WeaponTypeClass* const pW = pWS ? pWS->WeaponType : nullptr;
 
-					if (pW && pW->Damage > 0 && !pW->NeverUse && !pW->Camera && !pW->DrainWeapon)
+					if (GetEffectiveWeaponDamageV2(pW) > 0 && !pW->NeverUse && !pW->Camera && !pW->DrainWeapon)
 					{
 						isCombat = true;
 						break;
@@ -11640,7 +11677,7 @@ namespace NeuralAIv2
 					auto const pTransType = pFoot->GetTechnoType();
 					const auto* pTW0 = pTransType ? pTransType->GetWeapon(0, false).WeaponType : nullptr;
 					const auto* pTW1 = pTransType ? pTransType->GetWeapon(1, false).WeaponType : nullptr;
-					const bool hasCombatWeapon = (pTW0 && pTW0->Damage > 0) || (pTW1 && pTW1->Damage > 0);
+					const bool hasCombatWeapon = GetEffectiveWeaponDamageV2(pTW0) > 0 || GetEffectiveWeaponDamageV2(pTW1) > 0;
 					const bool escortAfterDrop = hasCombatWeapon
 						&& task.Primitive != V2PrimitiveId::SpecOpsZone
 						&& !HealthBelowPercent(pFoot, 65);
@@ -14860,7 +14897,7 @@ namespace NeuralAIv2
 					const auto* const pW0 = pFoot->GetWeapon(0) ? pFoot->GetWeapon(0)->WeaponType : nullptr;
 					const auto* const pW1 = pFoot->GetWeapon(1) ? pFoot->GetWeapon(1)->WeaponType : nullptr;
 
-					if ((!pW0 || pW0->Damage <= 0 || pW0->NeverUse) && (!pW1 || pW1->Damage <= 0 || pW1->NeverUse))
+					if ((GetEffectiveWeaponDamageV2(pW0) <= 0 || pW0->NeverUse) && (GetEffectiveWeaponDamageV2(pW1) <= 0 || pW1->NeverUse))
 						continue;
 
 					if (!IsSelfWaterCrosser(pType))
@@ -15262,7 +15299,7 @@ namespace NeuralAIv2
 							const WeaponTypeClass* const pW = pFT->GetWeapon(w, false).WeaponType;
 
 							if (pW && !pW->NeverUse && !pW->Camera
-								&& (pW->Damage > 0 || pW->Spawner
+								&& (GetEffectiveWeaponDamageV2(pW) > 0 || pW->Spawner
 									|| (pW->Warhead && (pW->Warhead->MindControl || pW->Warhead->IvanBomb))))
 							{
 								hasCapableUnit = true;
@@ -15610,9 +15647,7 @@ namespace NeuralAIv2
 						continue;
 
 					// Never hijack troop/amphibious/airborne transports into solo remnant sweeping
-					if (GetCachedRoleId(pType) == V2RoleId::TransportCarryall
-						|| (pType->Passengers > 0 && !pType->OpenTopped && !pType->Gunner
-							&& !NeuralAIv1Muscles::HasNoManualTransportTags(pType)))
+					if (IsNonCombatTransportForSweepV2(pFoot, pType))
 					{
 						continue;
 					}
@@ -16006,9 +16041,7 @@ namespace NeuralAIv2
 							continue;
 						}
 
-						if (GetCachedRoleId(pHT) == V2RoleId::TransportCarryall
-							|| (pHT->Passengers > 0 && !pHT->OpenTopped && !pHT->Gunner
-								&& !NeuralAIv1Muscles::HasNoManualTransportTags(pHT)))
+						if (IsNonCombatTransportForSweepV2(pFoot, pHT))
 						{
 							continue;
 						}
@@ -16216,9 +16249,7 @@ namespace NeuralAIv2
 							continue;
 						}
 
-						if (GetCachedRoleId(pHT) == V2RoleId::TransportCarryall
-							|| (pHT->Passengers > 0 && !pHT->OpenTopped && !pHT->Gunner
-								&& !NeuralAIv1Muscles::HasNoManualTransportTags(pHT)))
+						if (IsNonCombatTransportForSweepV2(pFoot, pHT))
 						{
 							continue;
 						}
@@ -16416,7 +16447,7 @@ namespace NeuralAIv2
 									{
 										const WeaponTypeClass* const pW = pHT->GetWeapon(w, false).WeaponType;
 
-										if (pW && pW->Damage > 0 && !pW->NeverUse && !pW->Camera)
+										if (GetEffectiveWeaponDamageV2(pW) > 0 && !pW->NeverUse && !pW->Camera)
 										{
 											sensorArmed = true;
 											break;
@@ -16457,7 +16488,7 @@ namespace NeuralAIv2
 					{
 						const WeaponTypeClass* const pW = pT->GetWeapon(w, false).WeaponType;
 
-						if (pW && pW->Damage > 0 && pW->Projectile && !pW->NeverUse && !pW->Camera
+						if (GetEffectiveWeaponDamageV2(pW) > 0 && pW->Projectile && !pW->NeverUse && !pW->Camera
 							&& (targetAir ? pW->Projectile->AA : pW->Projectile->AG))
 						{
 							return true;
@@ -16708,8 +16739,7 @@ namespace NeuralAIv2
 							continue;
 						}
 
-						if (pType->Passengers > 0 && !pType->OpenTopped && !pType->Gunner
-							&& !NeuralAIv1Muscles::HasNoManualTransportTags(pType))
+						if (IsNonCombatTransportForSweepV2(pFoot, pType))
 						{
 							continue;
 						}
@@ -16933,8 +16963,7 @@ namespace NeuralAIv2
 					if (!pType || !pType->Naval || pFoot->SlaveOwner != nullptr || pType->Slaved || pType->Insignificant)
 						continue;
 
-					if (pType->Passengers > 0 && !pType->OpenTopped && !pType->Gunner
-						&& !NeuralAIv1Muscles::HasNoManualTransportTags(pType))
+					if (IsNonCombatTransportForSweepV2(pFoot, pType))
 					{
 						continue;
 					}
@@ -17300,8 +17329,7 @@ namespace NeuralAIv2
 							continue;
 						}
 
-						if (pType->Passengers > 0 && !pType->OpenTopped && !pType->Gunner
-							&& !NeuralAIv1Muscles::HasNoManualTransportTags(pType))
+						if (IsNonCombatTransportForSweepV2(pFoot, pType))
 						{
 							continue;
 						}
@@ -17776,8 +17804,7 @@ namespace NeuralAIv2
 								if (role == V2RoleId::TransportCarryall || role == V2RoleId::HarvesterMCV)
 									continue;
 
-								if (pType->Passengers > 0 && !pType->OpenTopped && !pType->Gunner
-									&& !NeuralAIv1Muscles::HasNoManualTransportTags(pType))
+								if (IsNonCombatTransportForSweepV2(pFoot, pType))
 								{
 									continue;
 								}
@@ -17867,7 +17894,7 @@ namespace NeuralAIv2
 											auto const pWS = pFoot->GetWeapon(w);
 											const WeaponTypeClass* const pW = pWS ? pWS->WeaponType : nullptr;
 
-											if (pW && pW->Damage > 0 && !pW->NeverUse && !pW->Camera
+											if (GetEffectiveWeaponDamageV2(pW) > 0 && !pW->NeverUse && !pW->Camera
 												&& (!pW->Projectile || pW->Projectile->AG)
 												&& pW->Range > maxRangeLeptons)
 											{
@@ -18410,7 +18437,7 @@ namespace NeuralAIv2
 										auto const pWS = pInf->GetWeapon(w);
 										const WeaponTypeClass* const pW = pWS ? pWS->WeaponType : nullptr;
 
-										if (pW && pW->Damage > 0 && !pW->NeverUse && !pW->Camera
+										if (GetEffectiveWeaponDamageV2(pW) > 0 && !pW->NeverUse && !pW->Camera
 											&& (!pW->Projectile || pW->Projectile->AG))
 										{
 											hasGroundWeapon = true;
@@ -18857,7 +18884,7 @@ namespace NeuralAIv2
 				}
 
 				// Exclude transports & suicide units from manual-fire acquisition.
-				if (pType->Passengers > 0 && !pType->OpenTopped)
+				if (IsNonCombatTransportForSweepV2(pFoot, pType))
 					continue;
 
 				auto const pW0 = pType->GetWeapon(0, false).WeaponType;
@@ -18870,15 +18897,16 @@ namespace NeuralAIv2
 				const bool isNaval = pType->Naval;
 				const bool isGroundCloakRaider = !isNaval && pType->Cloakable
 					&& !IsFlyerFootV2(pFoot)
-					&& ((pW0 && (pW0->Damage > 0 || pW0->Spawner)) || (pW1 && (pW1->Damage > 0 || pW1->Spawner)));
+					&& ((pW0 && (GetEffectiveWeaponDamageV2(pW0) > 0 || pW0->Spawner))
+						|| (pW1 && (GetEffectiveWeaponDamageV2(pW1) > 0 || pW1->Spawner)));
 
 				const bool isDeployFireVeh = isVehicle && !isNaval && !IsFlyerFootV2(pFoot)
 					&& pType->DeployFire
 					&& (pType->Ammo <= 0 || pFoot->Ammo > 0);
 				const bool isManualFireCombat = !pType->CanPassiveAquire
 					&& !isDeployFireVeh
-					&& ((pW0 && (pW0->Damage > 0 || pW0->Spawner || (pW0->Warhead && pW0->Warhead->IsLocomotor)))
-						|| (pW1 && (pW1->Damage > 0 || pW1->Spawner || (pW1->Warhead && pW1->Warhead->IsLocomotor))));
+					&& ((pW0 && (GetEffectiveWeaponDamageV2(pW0) > 0 || pW0->Spawner || (pW0->Warhead && pW0->Warhead->IsLocomotor)))
+						|| (pW1 && (GetEffectiveWeaponDamageV2(pW1) > 0 || pW1->Spawner || (pW1->Warhead && pW1->Warhead->IsLocomotor))));
 
 				if (!isGroundCloakRaider && !isDeployFireVeh && !isManualFireCombat)
 					continue;
@@ -19062,7 +19090,7 @@ namespace NeuralAIv2
 						if (!pW || pW->NeverUse || pW->Camera)
 							continue;
 
-						const bool armed = pW->Damage > 0 || pW->Spawner || (pW->Warhead && pW->Warhead->IsLocomotor);
+						const bool armed = GetEffectiveWeaponDamageV2(pW) > 0 || pW->Spawner || (pW->Warhead && pW->Warhead->IsLocomotor);
 
 						if (!armed)
 							continue;
