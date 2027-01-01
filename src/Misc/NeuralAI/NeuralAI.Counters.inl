@@ -66,7 +66,46 @@ namespace
 		Count
 	};
 
-	NeuralCounterView BuildCounterView(HouseClass* pHouse)
+	// Effective weapon damage for counter scoring. For Frozen v1 (v2AmbientMode == false),
+	// preserves legacy pWeapon->Damage behavior verbatim. For Neural AI v2 (v2AmbientMode == true),
+	// also resolves AmbientDamage-based weapons (railguns, classic/YR sonic waves, flame streams)
+	// that configure Damage=0 in INI so they are never scored as unarmed.
+	inline int EffectiveCounterWeaponDamage(const WeaponTypeClass* pWeapon, bool v2AmbientMode) noexcept
+	{
+		if (!pWeapon)
+			return 0;
+
+		if (!v2AmbientMode || pWeapon->Damage < 0)
+			return pWeapon->Damage;
+
+		int eff = pWeapon->Damage;
+
+		if (pWeapon->AmbientDamage > 0)
+		{
+			bool isClassicSonic = false;
+
+			if (auto const pExt = WeaponTypeExt::TryFetch(pWeapon))
+				isClassicSonic = pExt->IsClassicSonic.Get();
+
+			if (pWeapon->IsRailgun)
+			{
+				eff = std::max(eff, pWeapon->AmbientDamage);
+			}
+			else if (pWeapon->IsSonic || isClassicSonic)
+			{
+				eff = std::max(eff, std::clamp(pWeapon->AmbientDamage * 20, 40, 160));
+			}
+			else if (pWeapon->Damage == 0)
+			{
+				const int mult = pWeapon->AttachedParticleSystem != nullptr ? 3 : 1;
+				eff = std::max(eff, pWeapon->AmbientDamage * mult);
+			}
+		}
+
+		return eff;
+	}
+
+	NeuralCounterView BuildCounterView(HouseClass* pHouse, bool v2AmbientMode = false)
 	{
 		NeuralCounterView view {};
 		auto const& macro = GetMacroState(pHouse);
@@ -101,7 +140,7 @@ namespace
 			auto const pWS = const_cast<TechnoTypeClass*>(pEnemyType)->GetWeapon(0);
 			auto const pWpn = pWS ? pWS->WeaponType : nullptr;
 
-			if (!pWpn || !pWpn->Warhead || pWpn->Damage <= 0 || !CanWarheadDamageEnemy(pWpn->Warhead))
+			if (!pWpn || !pWpn->Warhead || EffectiveCounterWeaponDamage(pWpn, v2AmbientMode) <= 0 || !CanWarheadDamageEnemy(pWpn->Warhead))
 				return;
 
 			if (pWpn->Warhead->MindControl || pWpn->Warhead->PsychicDamage)
@@ -311,13 +350,13 @@ namespace
 	// The weapons a type fights with: primary and secondary, or for a carrier the weapons of the
 	// aircraft it launches (the launcher weapon itself deals no real damage). Healing, ally-only,
 	// fake-engineer capture and damage-less weapons do not count.
-	int CollectCounterWeapons(TechnoTypeClass* pType, std::array<CounterWeaponSlot, 4>& out)
+	int CollectCounterWeapons(TechnoTypeClass* pType, std::array<CounterWeaponSlot, 4>& out, bool v2AmbientMode = false)
 	{
 		int count = 0;
 
 		auto add = [&](WeaponTypeClass* pWeapon, const TechnoTypeClass* pPlatform, int slot)
 		{
-			if (pWeapon && !pWeapon->NeverUse && pWeapon->Warhead && pWeapon->Damage > 0
+			if (pWeapon && !pWeapon->NeverUse && pWeapon->Warhead && EffectiveCounterWeaponDamage(pWeapon, v2AmbientMode) > 0
 				&& CanWarheadDamageEnemy(pWeapon->Warhead) && count < 4)
 			{
 				out[count++] = { pWeapon, pPlatform, slot };
@@ -396,14 +435,14 @@ namespace
 
 	// Which production queue a type competes in as a combat unit, or -1 when it is no combat
 	// candidate (economy, deployers, engineers, spies, unarmed support).
-	int CounterQueueOf(TechnoTypeClass* pType)
+	int CounterQueueOf(TechnoTypeClass* pType, bool v2AmbientMode = false)
 	{
 		if (!pType)
 			return -1;
 
 		std::array<CounterWeaponSlot, 4> weapons {};
 
-		if (CollectCounterWeapons(pType, weapons) == 0)
+		if (CollectCounterWeapons(pType, weapons, v2AmbientMode) == 0)
 			return -1;
 
 		switch (pType->WhatAmI())
@@ -446,10 +485,10 @@ namespace
 	// its weapons against each seen custom armor and Phobos shield (0 where none of its weapons can
 	// hit that target), with area damage worth more against infantry, one-shot weapons worth half,
 	// and land units worth half against ships they can only reach from the shore.
-	int CounterFitOf(TechnoTypeClass* pType, const NeuralCounterView& view)
+	int CounterFitOf(TechnoTypeClass* pType, const NeuralCounterView& view, bool v2AmbientMode = false)
 	{
 		std::array<CounterWeaponSlot, 4> weapons {};
-		const int count = CollectCounterWeapons(pType, weapons);
+		const int count = CollectCounterWeapons(pType, weapons, v2AmbientMode);
 
 		if (count == 0 || view.TotalValue <= 0)
 			return 0;
@@ -511,7 +550,7 @@ namespace
 				// weak low-DPS gun with 100% Verses never beats a true high-DPS counter.
 				const int burst = std::clamp(pWeapon->Burst, 1, 12);
 				const int rof = std::max(10, pWeapon->ROF);
-				const int rawDps = pWeapon->Damage * burst * 60 / rof;
+				const int rawDps = EffectiveCounterWeaponDamage(pWeapon, v2AmbientMode) * burst * 60 / rof;
 				const int dpsPerCost = rawDps * 100 / std::max(20, costNorm / 10);
 				const int dpsScale = std::clamp(65 + dpsPerCost * 2 / 5, 65, 175);
 				pct = pct * dpsScale / 110;
@@ -658,7 +697,7 @@ namespace
 	// points better than any combat type we can build now (defenses: than any defense) gets 15
 	// points per fit point gained (up to 900) on top of its tech unlock priority. Respects the
 	// progressive tier: types above it are neither scored nor worth unlocking yet.
-	void UpdateCounterComposition(HouseClass* pHouse)
+	void UpdateCounterComposition(HouseClass* pHouse, bool v2AmbientMode = false)
 	{
 		if (!pHouse || !HouseExt::Fetch(pHouse))
 			return;
@@ -673,7 +712,7 @@ namespace
 		macro.CounterBonus.clear();
 		macro.CounterUnlockBonus.clear();
 
-		const NeuralCounterView view = BuildCounterView(pHouse);
+		const NeuralCounterView view = BuildCounterView(pHouse, v2AmbientMode);
 		macro.CounterUnderAttack = view.UnderAttack;
 		macro.CounterUnderGroundAttack = view.UnderGroundAttack;
 		// What attacks the base is certain, however little of the enemy army was seen.
@@ -698,12 +737,12 @@ namespace
 
 		auto consider = [&](TechnoTypeClass* pType)
 		{
-			const int queue = CounterQueueOf(pType);
+			const int queue = CounterQueueOf(pType, v2AmbientMode);
 
 			if (queue < 0 || (queue != defenseQueue && !IsUnitTierAllowed(pHouse, pType)) || !CanBuildUnderHumanRules(pHouse, pType))
 				return;
 
-			const int fit = CounterFitOf(pType, view);
+			const int fit = CounterFitOf(pType, view, v2AmbientMode);
 			candidates.push_back({ pType, queue, fit });
 			fitSum[queue] += fit;
 			fitCount[queue]++;
@@ -763,7 +802,7 @@ namespace
 
 			for (auto const pType : types)
 			{
-				const int queue = CounterQueueOf(pType);
+				const int queue = CounterQueueOf(pType, v2AmbientMode);
 
 				if (queue < 0 || (queue != defenseQueue && !IsUnitTierAllowed(pHouse, pType))
 					|| (queue == defenseQueue ? fitCount[defenseQueue] : combatCandidates) == 0)
@@ -771,7 +810,7 @@ namespace
 					continue;
 				}
 
-				const int gain = CounterFitOf(pType, view) - (queue == defenseQueue ? fitMax[defenseQueue] : bestCombatFit);
+				const int gain = CounterFitOf(pType, view, v2AmbientMode) - (queue == defenseQueue ? fitMax[defenseQueue] : bestCombatFit);
 
 				if (gain >= 10)
 					best = std::max(best, std::min(900, gain * 15));

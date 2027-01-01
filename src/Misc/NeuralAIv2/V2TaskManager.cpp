@@ -1,4 +1,5 @@
 #include "V2TaskManager.h"
+#include "V2ForceSummary.h"
 #include "V2Lifecycle.h"
 #include "V2Primitives.h"
 #include "V2SpatialGraph.h"
@@ -100,7 +101,7 @@ namespace NeuralAIv2
 
 				auto const pWS = const_cast<BuildingTypeClass*>(pBldType)->GetWeapon(0);
 				auto const pW = pWS ? pWS->WeaponType : nullptr;
-				return pW && pW->Damage > 0 && (!pW->Projectile || pW->Projectile->AG);
+				return GetEffectiveWeaponDamageV2(pW) > 0 && (!pW->Projectile || pW->Projectile->AG);
 			}
 			case V2BuildDirectiveKind::FortifyAA:
 			{
@@ -112,7 +113,7 @@ namespace NeuralAIv2
 					auto const pWS = const_cast<BuildingTypeClass*>(pBldType)->GetWeapon(i);
 					auto const pW = pWS ? pWS->WeaponType : nullptr;
 
-					if (pW && pW->Damage > 0 && pW->Projectile && pW->Projectile->AA)
+					if (GetEffectiveWeaponDamageV2(pW) > 0 && pW->Projectile && pW->Projectile->AA)
 						return true;
 				}
 

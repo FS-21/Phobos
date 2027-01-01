@@ -1,4 +1,5 @@
 #include "V2Observation.h"
+#include "V2ForceSummary.h"
 #include "V2TaskManager.h"
 
 #include <AircraftClass.h>
@@ -248,19 +249,21 @@ namespace NeuralAIv2
 
 		int32_t WeaponDpsScaled(const WeaponTypeClass* pWeapon) noexcept
 		{
-			if (!pWeapon || pWeapon->Damage <= 0)
+			const int32_t effDmg = GetEffectiveWeaponDamageV2(pWeapon);
+
+			if (effDmg <= 0)
 				return 0;
 
 			const int32_t burst = std::max(1, pWeapon->Burst);
 			const int32_t rof = std::max(1, pWeapon->ROF);
-			return static_cast<int32_t>(RoundDivide64(static_cast<int64_t>(pWeapon->Damage) * burst * 15, rof));
+			return static_cast<int32_t>(RoundDivide64(static_cast<int64_t>(effDmg) * burst * 15, rof));
 		}
 
 		void ResolveSpawnerWeaponStats(const TechnoTypeClass* pOwnerType, const WeaponTypeClass* pWeapon, bool isElite,
 			int32_t& outDamage, int32_t& outBurst, int32_t& outRof, int32_t& outDps,
 			const WarheadTypeClass*& outWarhead) noexcept
 		{
-			outDamage = pWeapon ? pWeapon->Damage : 0;
+			outDamage = GetEffectiveWeaponDamageV2(pWeapon);
 			outBurst = pWeapon ? std::max(1, pWeapon->Burst) : 1;
 			outRof = pWeapon ? std::max(1, pWeapon->ROF) : 1;
 			outDps = WeaponDpsScaled(pWeapon);
@@ -298,14 +301,14 @@ namespace NeuralAIv2
 
 				if (mDmg <= 0)
 				{
-					if (auto const* pSW = pSpawn->GetWeapon(0, isElite).WeaponType; pSW && pSW->Damage > 0)
+					if (auto const* pSW = pSpawn->GetWeapon(0, isElite).WeaponType; GetEffectiveWeaponDamageV2(pSW) > 0)
 					{
-						mDmg = pSW->Damage;
+						mDmg = GetEffectiveWeaponDamageV2(pSW);
 						mWh = pSW->Warhead;
 					}
 					else
 					{
-						mDmg = std::max(pWeapon->Damage, 150);
+						mDmg = std::max(GetEffectiveWeaponDamageV2(pWeapon), 150);
 					}
 				}
 
@@ -317,11 +320,11 @@ namespace NeuralAIv2
 				if (mWh)
 					outWarhead = mWh;
 			}
-			else if (auto const* pSW = pSpawn->GetWeapon(0, isElite).WeaponType; pSW && pSW->Damage > 0)
+			else if (auto const* pSW = pSpawn->GetWeapon(0, isElite).WeaponType; GetEffectiveWeaponDamageV2(pSW) > 0)
 			{
 				const int32_t swBurst = std::max(1, pSW->Burst);
 				const int32_t swDps = (WeaponDpsScaled(pSW) * nSpawns) / 2;
-				outDamage = std::max(std::abs(outDamage), std::abs(pSW->Damage) * swBurst);
+				outDamage = std::max(std::abs(outDamage), std::abs(GetEffectiveWeaponDamageV2(pSW)) * swBurst);
 				outBurst = std::max(outBurst, nSpawns);
 				outDps = std::max(outDps, swDps);
 

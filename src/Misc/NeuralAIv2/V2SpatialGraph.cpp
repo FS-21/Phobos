@@ -1612,7 +1612,7 @@ namespace NeuralAIv2
 				const auto& ws = pType->GetWeapon(i, false);
 				const auto* pW = ws.WeaponType;
 
-				if (!pW || pW->Damage <= 0)
+				if (GetEffectiveWeaponDamageV2(pW) <= 0)
 					continue;
 
 				const int32_t cells = std::clamp(pW->Range / Unsorted::LeptonsPerCell, 0, 16);
