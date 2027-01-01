@@ -8461,15 +8461,24 @@ namespace NeuralAIv2
 		const bool baseCanDeployerCrossWater = hasEligibleSelfWaterDeployer || hasNomadSelfWaterCy;
 
 		uint32_t hostileImmuneCapturableNodeMask = 0u;
+		uint32_t hostileDamageableBldNodeMask = 0u;
 
 		for (auto const pBld : BuildingClass::Array)
 		{
 			if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type
-				|| !pBld->Type->Immune || !pBld->Type->Capturable || pBld->Type->InvisibleInGame
+				|| pBld->Type->InvisibleInGame
 				|| !IsHostileHouse(pHouse, pBld->Owner) || !IsEnemyBuildingKnownToV2(pHouse, pBld))
 			{
 				continue;
 			}
+
+			const bool isImmuneCap = pBld->Type->Immune && pBld->Type->Capturable && !pBld->Type->Insignificant;
+			const bool isDamageableBld = !pBld->Type->Immune && !pBld->Type->Insignificant
+				&& !pBld->Type->Wall && !pBld->Type->FirestormWall && !pBld->Type->Gate
+				&& !pBld->Type->LaserFence && !pBld->Type->LaserFencePost;
+
+			if (!isImmuneCap && !isDamageableBld)
+				continue;
 
 			const CellStruct bc = pBld->GetMapCoords();
 
@@ -8478,7 +8487,13 @@ namespace NeuralAIv2
 				const CellStruct nc { graph.NodeMeta[ni].CellX, graph.NodeMeta[ni].CellY };
 
 				if (ManhattanDist(bc, nc) <= 18)
-					hostileImmuneCapturableNodeMask |= (1u << ni);
+				{
+					if (isImmuneCap)
+						hostileImmuneCapturableNodeMask |= (1u << ni);
+
+					if (isDamageableBld)
+						hostileDamageableBldNodeMask |= (1u << ni);
+				}
 			}
 		}
 
@@ -8804,7 +8819,11 @@ namespace NeuralAIv2
 				|| (isCrossWaterIslandNode
 					&& (directScoutReach > 0 || (!crossWaterSmallSquadThrottled && carriableScoutCount >= 1)));
 
-			if (n > 0u && canAttackReach)
+			const bool immuneOnlyClearNode = (hostileImmuneCapturableNodeMask & bit) != 0u
+				&& (hostileDamageableBldNodeMask & bit) == 0u
+				&& stats.EnemyGroundArmyVal == 0 && stats.EnemyAirVal == 0 && stats.EnemyNavalVal == 0;
+
+			if (n > 0u && canAttackReach && !immuneOnlyClearNode)
 			{
 				const bool immuneCapOnlyQuiet = NodeHasHostileCapturableTechOnlyV2(pHouse, graph, n, nodeCell)
 					&& stats.EnemyGroundArmyVal == 0 && stats.EnemyAirVal == 0 && stats.EnemyNavalVal == 0;
@@ -8823,7 +8842,7 @@ namespace NeuralAIv2
 				}
 			}
 
-			if (n > 0u && canHarassReach && activeHarassCount < 2 && (activeHarassNodeMask & bit) == 0u)
+			if (n > 0u && canHarassReach && !immuneOnlyClearNode && activeHarassCount < 2 && (activeHarassNodeMask & bit) == 0u)
 			{
 				if (stats.EnemyEcoVal > 0 || stats.EnemyBuildingCost > 0 || (meta.AnchorFlags & AnchorEnemyBase) != 0u)
 					harassNodes |= bit;
@@ -8958,14 +8977,14 @@ namespace NeuralAIv2
 				&& (meta.AnchorFlags & AnchorEnemyBase) != 0u
 				&& hasSameLandAirliftReach;
 
-			if (n > 0u && activeAmphibCount < maxSimultaneousAmphib && (activeAmphibNodeMask & bit) == 0u
+			if (n > 0u && !immuneOnlyClearNode && activeAmphibCount < maxSimultaneousAmphib && (activeAmphibNodeMask & bit) == 0u
 				&& meta.GroundZone > 1 && (!exploredEmptyOrOwn || islandColonizeOrTech)
 				&& (crossWaterAssaultLegal || sameLandAirBackdoorLegal))
 			{
 				assaultNodes |= bit;
 			}
 
-			if (activeAirCount < maxSimultaneousAir && (activeAirNodeMask & bit) == 0u
+			if (!immuneOnlyClearNode && activeAirCount < maxSimultaneousAir && (activeAirNodeMask & bit) == 0u
 				&& (hasEnemy || stats.OwnUnderAttackUrgency > 0 || (enemySurfaceSiegeAirNodeMask & bit) != 0u))
 			{
 				airNodes |= bit;
@@ -14105,8 +14124,37 @@ namespace NeuralAIv2
 				continue;
 			}
 
-			// Idle Engineer Priority: same-zone hostile objective flag (e.g. CTF flag) comes first.
-			if (!hasActiveTaskLease && isIdleEngineer)
+			// Hostile Objective Flag Priority (e.g. CTF CAFLAG or Immune Derrick):
+			// allow up to 2 Engineers simultaneously to pursue an enemy Immune+Capturable objective,
+			// even diverting an Engineer currently walking toward a lower-priority neutral building.
+			bool alreadyTargetingHostileFlag = false;
+
+			if (auto* const pTgtBld = abstract_cast<BuildingClass*>(pInf->Target))
+			{
+				alreadyTargetingHostileFlag = pTgtBld->IsAlive && !pTgtBld->InLimbo && pTgtBld->Type && pTgtBld->Owner
+					&& pTgtBld->Type->Immune && pTgtBld->Type->Capturable && !pTgtBld->Type->Insignificant
+					&& IsHostileHouse(pHouse, pTgtBld->Owner);
+			}
+
+			if (!alreadyTargetingHostileFlag && pInf->Destination != nullptr)
+			{
+				const CellStruct dstC = CellClass::Coord2Cell(pInf->Destination->GetCoords());
+
+				if (auto* const pDstCell = MapClass::Instance.TryGetCellAt(dstC))
+				{
+					if (auto* const pDstBld = pDstCell->GetBuilding();
+						pDstBld && pDstBld->IsAlive && !pDstBld->InLimbo && pDstBld->Type && pDstBld->Owner
+						&& pDstBld->Type->Immune && pDstBld->Type->Capturable && !pDstBld->Type->Insignificant
+						&& IsHostileHouse(pHouse, pDstBld->Owner))
+					{
+						alreadyTargetingHostileFlag = true;
+					}
+				}
+			}
+
+			if (!alreadyTargetingHostileFlag && (!hasActiveTaskLease || isIdleEngineer)
+				&& !IsFootLeavingFactory(pInf)
+				&& !NeuralAIv1Muscles::IsFootInTransportOp(pHouse, pInf->UniqueID))
 			{
 				BuildingClass* pBestFlagTarget = nullptr;
 				int bestFlagDist = INT32_MAX;
@@ -14128,7 +14176,10 @@ namespace NeuralAIv2
 						continue;
 					}
 
-					if (std::find(sweepClaimedCapUids.begin(), sweepClaimedCapUids.end(), pBld->UniqueID) != sweepClaimedCapUids.end())
+					const int existingFlagClaims = static_cast<int>(
+						std::count(sweepClaimedCapUids.begin(), sweepClaimedCapUids.end(), pBld->UniqueID));
+
+					if (existingFlagClaims >= 2)
 						continue;
 
 					const int capZone = BuildingGroundZoneV2(pBld);
@@ -14838,6 +14889,243 @@ namespace NeuralAIv2
 					{
 						for (size_t i = 0u; i < sendCount; ++i)
 							NeuralAIv1Muscles::OrderFootToAttackMove(helpers[i], pHelpCell);
+					}
+				}
+			}
+		}
+
+		// Immune-Building Ceasefire & Capture-Corridor Clearance (100% generic, fog-fair, deterministic):
+		// 1) Strip useless attack orders against Immune=yes buildings (e.g. CTF CAFLAG or Immune Derricks)
+		//    so splash/toxin units (BIO, VIRUS, DESO, FLAMETANK, DISK, etc.) never team-kill friendly
+		//    Engineers trying to capture them.
+		// 2) Once the area around a hostile Immune+Capturable building has 0 visible enemy defenders and
+		//    0 damageable enemy buildings, step friendly combat units out of the <= 5-cell ring to 8-11c
+		//    standoff cells so Engineers have an unblocked path straight into the capture door.
+		if (now < pState->LastImmuneClearFrame || now - pState->LastImmuneClearFrame >= 30)
+		{
+			pState->LastImmuneClearFrame = now;
+
+			auto findStandoffCellFrom = [&](FootClass* pUnit, CellStruct avoidCell) noexcept -> CellClass*
+			{
+				if (!pUnit)
+					return nullptr;
+
+				auto const pUT = pUnit->GetTechnoType();
+
+				if (!pUT)
+					return nullptr;
+
+				const CellStruct cur = pUnit->GetMapCoords();
+				const bool canCross = IsAmphibiousLandAndWaterV2(pUT) || IsFlyerFootV2(pUnit);
+				const int uZone = canCross
+					? -1
+					: MapClass::Instance.GetMovementZoneType(cur, MovementZone::Normal, pUnit->OnBridge);
+				int dirX = static_cast<int>(cur.X) - static_cast<int>(avoidCell.X);
+				int dirY = static_cast<int>(cur.Y) - static_cast<int>(avoidCell.Y);
+
+				if (dirX == 0 && dirY == 0)
+				{
+					dirX = (static_cast<int>(pUnit->UniqueID % 3u) - 1);
+					dirY = (static_cast<int>((pUnit->UniqueID / 3u) % 3u) - 1);
+
+					if (dirX == 0 && dirY == 0)
+						dirX = 1;
+				}
+
+				const int mag = std::max(1, std::abs(dirX) + std::abs(dirY));
+				const int prefX = static_cast<int>(avoidCell.X) + (dirX * 10) / mag;
+				const int prefY = static_cast<int>(avoidCell.Y) + (dirY * 10) / mag;
+				CellClass* pBest = nullptr;
+				int bestScore = INT32_MAX;
+
+				for (int ring = 8; ring <= 11 && !pBest; ++ring)
+				{
+					for (int dy = -ring; dy <= ring; dy += 2)
+					{
+						for (int dx = -ring; dx <= ring; dx += 2)
+						{
+							const int md = std::abs(dx) + std::abs(dy);
+
+							if (md < ring || md > ring + 2)
+								continue;
+
+							const CellStruct cand {
+								static_cast<short>(avoidCell.X + dx),
+								static_cast<short>(avoidCell.Y + dy)
+							};
+
+							if (!MapClass::Instance.IsWithinUsableArea(cand, true))
+								continue;
+
+							auto const pCell = MapClass::Instance.TryGetCellAt(cand);
+
+							if (!pCell || pCell->GetBuilding() != nullptr || pCell->LandType == LandType::Rock)
+								continue;
+
+							if (!canCross && pCell->LandType == LandType::Water)
+								continue;
+
+							if (!canCross && uZone > 1)
+							{
+								const int cz = MapClass::Instance.GetMovementZoneType(cand, MovementZone::Normal, false);
+
+								if (cz < 0 || !IsFootSameGroundCellV2(pHouse, pUnit, cand, uZone, cz))
+									continue;
+							}
+
+							const int score = std::abs(static_cast<int>(cand.X) - prefX)
+								+ std::abs(static_cast<int>(cand.Y) - prefY);
+
+							if (score < bestScore)
+							{
+								bestScore = score;
+								pBest = pCell;
+							}
+						}
+					}
+				}
+
+				return pBest;
+			};
+
+			std::vector<BuildingClass*> clearImmuneCaps;
+
+			for (auto const pBld : BuildingClass::Array)
+			{
+				if (!pBld || !pBld->IsAlive || pBld->InLimbo || !pBld->Type || !pBld->Owner
+					|| !pBld->Type->Immune || !pBld->Type->Capturable || pBld->Type->Insignificant
+					|| pBld->Type->InvisibleInGame || pBld->Type->CanBeOccupied)
+				{
+					continue;
+				}
+
+				if (!IsHostileHouse(pHouse, pBld->Owner) || !IsEnemyBuildingKnownToV2(pHouse, pBld))
+					continue;
+
+				const CellStruct bc = pBld->GetMapCoords();
+				bool hasNearHostileDefenderOrBld = false;
+
+				for (auto const pOtherBld : BuildingClass::Array)
+				{
+					if (!pOtherBld || pOtherBld == pBld || !pOtherBld->IsAlive || pOtherBld->InLimbo
+						|| !pOtherBld->Type || pOtherBld->Type->Immune || pOtherBld->Type->Insignificant
+						|| !IsHostileHouse(pHouse, pOtherBld->Owner) || !IsEnemyBuildingKnownToV2(pHouse, pOtherBld))
+					{
+						continue;
+					}
+
+					if (ManhattanDist(pOtherBld->GetMapCoords(), bc) <= 14)
+					{
+						hasNearHostileDefenderOrBld = true;
+						break;
+					}
+				}
+
+				if (!hasNearHostileDefenderOrBld)
+				{
+					for (auto const pET : TechnoClass::Array)
+					{
+						if (!pET || !pET->IsAlive || pET->InLimbo || !pET->Owner
+							|| pET->WhatAmI() == AbstractType::Building
+							|| !IsHostileHouse(pHouse, pET->Owner)
+							|| IsHostileTechnoHiddenV2(pHouse, pET))
+						{
+							continue;
+						}
+
+						if (ManhattanDist(pET->GetMapCoords(), bc) <= 14)
+						{
+							hasNearHostileDefenderOrBld = true;
+							break;
+						}
+					}
+				}
+
+				if (!hasNearHostileDefenderOrBld)
+					clearImmuneCaps.push_back(pBld);
+			}
+
+			int clearedFromRings = 0;
+
+			for (auto const pFoot : FootClass::Array)
+			{
+				if (!pFoot || pFoot->Owner != pHouse || !pFoot->IsAlive || pFoot->InLimbo
+					|| pFoot->Transporter || pFoot->BunkerLinkedItem || pFoot->Deactivated
+					|| pFoot->IsUnderEMP() || pFoot->WhatAmI() == AbstractType::Aircraft)
+				{
+					continue;
+				}
+
+				auto const pFT = pFoot->GetTechnoType();
+
+				if (!pFT)
+					continue;
+
+				if (pFoot->WhatAmI() == AbstractType::Infantry)
+				{
+					auto const pInfT = static_cast<const InfantryTypeClass*>(pFT);
+
+					if (pInfT->Engineer || (pInfT->Infiltrate && pInfT->Agent) || pInfT->VehicleThief)
+						continue;
+				}
+
+				bool steppedBack = false;
+
+				if (auto* const pTgtBld = abstract_cast<BuildingClass*>(pFoot->Target);
+					pTgtBld && pTgtBld->Type && pTgtBld->Type->Immune && !pTgtBld->Type->BridgeRepairHut)
+				{
+					const bool isC4OnC4Bld = pFoot->WhatAmI() == AbstractType::Infantry
+						&& static_cast<const InfantryTypeClass*>(pFT)->C4
+						&& pTgtBld->Type->CanC4;
+
+					if (!isC4OnC4Bld)
+					{
+						pFoot->SetTarget(nullptr);
+
+						if (pTgtBld->Type->Capturable
+							&& ManhattanDist(pFoot->GetMapCoords(), pTgtBld->GetMapCoords()) <= 6
+							&& clearedFromRings < 32)
+						{
+							if (CellClass* const pStand = findStandoffCellFrom(pFoot, pTgtBld->GetMapCoords()))
+							{
+								pFoot->ClearMegaMissionData();
+								V2SyncArchiveTarget(pFoot, pStand->MapCoords);
+								NeuralAIv1Muscles::IssueMoveOrder(pFoot, pStand, 1.5);
+								++clearedFromRings;
+								steppedBack = true;
+							}
+						}
+						else if (pFoot->CurrentMission == Mission::Attack)
+						{
+							pFoot->QueueMission(Mission::Guard, false);
+						}
+					}
+				}
+
+				if (steppedBack || clearedFromRings >= 32 || clearImmuneCaps.empty()
+					|| IsHarvesterUnit(pFoot) || IsDeployerVehicle(pFoot))
+				{
+					continue;
+				}
+
+				if (pFoot->Target != nullptr)
+					continue;
+
+				const CellStruct fc = pFoot->GetMapCoords();
+
+				for (auto const pImmCap : clearImmuneCaps)
+				{
+					if (ManhattanDist(fc, pImmCap->GetMapCoords()) <= 5)
+					{
+						if (CellClass* const pStand = findStandoffCellFrom(pFoot, pImmCap->GetMapCoords()))
+						{
+							pFoot->ClearMegaMissionData();
+							V2SyncArchiveTarget(pFoot, pStand->MapCoords);
+							NeuralAIv1Muscles::IssueMoveOrder(pFoot, pStand, 1.5);
+							++clearedFromRings;
+						}
+
+						break;
 					}
 				}
 			}
