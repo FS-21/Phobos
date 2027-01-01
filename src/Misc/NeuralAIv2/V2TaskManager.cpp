@@ -242,6 +242,7 @@ namespace NeuralAIv2
 			st.LastBridgeDemoFrame = -100000;
 			st.LastSubRaidFrame = -100000;
 			st.LastCrateSweepFrame = -100000;
+			st.LastImmuneClearFrame = -100000;
 			st.McvTransportWaitStartFrame = -1;
 			st.McvTransportWaitCooldownUntilFrame = -1;
 			st.McvFerrySaveStartFrame = -1;

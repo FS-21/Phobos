@@ -41,6 +41,7 @@ namespace NeuralAIv2
 		int32_t LastBridgeDemoFrame { -100000 };
 		int32_t LastSubRaidFrame { -100000 };
 		int32_t LastCrateSweepFrame { -100000 };
+		int32_t LastImmuneClearFrame { -100000 };
 		int32_t McvTransportWaitStartFrame { -1 };
 		int32_t McvTransportWaitCooldownUntilFrame { -1 };
 		int32_t McvFerrySaveStartFrame { -1 };
